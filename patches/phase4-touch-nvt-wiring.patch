@@ -1,0 +1,34 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/annibale/annibale_input.c		standard
+ bsd/dev/annibale/annibale_threads.c	standard
+ bsd/dev/annibale/annibale_virtio_input.c	standard
+ bsd/dev/annibale/annibale_goodix.c	standard
++bsd/dev/annibale/annibale_nvt.c		standard	# onyx Novatek NT38771 (touchscreen=3)
+ bsd/dev/annibale/annibale_battery_state.c	standard
+ bsd/dev/annibale/annibale_ufs.c	standard
+ bsd/dev/annibale/annibale_ufshc.c	standard
+diff --git a/xnu/files/bsd/dev/annibale/annibale_input.c b/xnu/files/bsd/dev/annibale/annibale_input.c
+--- a/xnu/files/bsd/dev/annibale/annibale_input.c
++++ b/xnu/files/bsd/dev/annibale/annibale_input.c
+@@ -427,6 +427,7 @@
+ 	}
+ 	annibale_virtio_input_init();
+ 	annibale_goodix_init();
++	annibale_nvt_init();           /* onyx Novatek NT38771, boot-arg touchscreen=3 */
+ 	annibale_ufs_init();
+ 	annibale_net_init();
+ 	annibale_bt_probe_init();
+diff --git a/xnu/files/bsd/sys/annibale_input.h b/xnu/files/bsd/sys/annibale_input.h
+--- a/xnu/files/bsd/sys/annibale_input.h
++++ b/xnu/files/bsd/sys/annibale_input.h
+@@ -58,6 +58,7 @@
+ void annibale_input_init(void);
+ void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
++void annibale_nvt_init(void);            /* boot-arg touchscreen=3: onyx Novatek NT38771 touch screen */
+ void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */

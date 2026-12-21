@@ -1,0 +1,30 @@
+# 固件与镜像（版权/体积，不入库）
+*.ipsw
+*.img
+*.mbn
+*.bin
+*.fw
+*.apfs
+firmware/
+fw-gpu/
+fw-assemble/
+super.img
+
+# 内核与 loader 二进制产物
+kernel-run88*
+hakios-kernel*
+mach.development*
+*.o
+BUILD/
+
+# 真机日志大文件与截图
+logs/
+*shots/
+*.png
+*.mp4
+run*-log-t*.txt
+
+# 本地环境
+.DS_Store
+*.pyc
+__pycache__/

@@ -1,0 +1,19 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_cx.c b/xnu/files/bsd/dev/adreno8/adreno8_cx.c
+--- a/xnu/files/bsd/dev/adreno8/adreno8_cx.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_cx.c
+@@ -1,4 +1,13 @@
+-	/* Live K90 DT: Apps RSC reg[2], DRV2, eight TCS at d00 + n*2a0.
++	/* Apps RSC reg[2], DRV2, eight TCS at d00 + n*2a0.
+ 	 * rpmh-rsc.c selects the register layout from ID, never from DRV number.
+-	 * This observation does not claim ownership and performs no MMIO writes. */
+-	static struct adreno8_block rsc = { "apps-rsc-drv2", 0x16520000, 0x10000 };+	 * This observation does not claim ownership and performs no MMIO writes.
++	 *
++	 * --- onyx Phase 2 (GPU first-frame): Apps RSC base -------------------------------
++	 * The K90 mother fork (SM8750, "sun") puts its Apps RSC at rsc@16500000, so
++	 * DRV2 is the third reg bank at 0x16520000. onyx (SM8735, "tuna") puts its
++	 * Apps RSC at rsc@17a00000: reg = <0x17a00000>, <0x17a10000>, <0x17a20000>,
++	 * with the same drv@2 at qcom,tcs-offset 0xd00 / distance 0x2a0. Reading the
++	 * K90 address on onyx hits an unmapped hole and faults with a Synchronous
++	 * external abort (esr=0x96000010) in adreno8_rd before step 1 can finish.
++	 * Use the onyx DRV2 base; the TCS layout below is identical on both SoCs. */
++	static struct adreno8_block rsc = { "apps-rsc-drv2", 0x17a20000, 0x10000 };

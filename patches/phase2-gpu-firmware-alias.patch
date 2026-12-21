@@ -1,0 +1,28 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_gmu.c b/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
+--- a/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
+@@ -302,6 +302,24 @@
+ 	int disk = -1;
+ 	const uint8_t *data = annibale_image_file(directory, name, size, &disk);  /* (annibale_image.c) */
+ 
++	/* --- onyx Phase 2 (GPU first-frame): firmware name alias ------------------------------
++	 * The K90 mother fork asks for "gen80000_gmu.bin" (its Adreno 830 is gen8.0.0).
++	 * onyx carries an Adreno 825 (gen8_6_0, chip_id 0x44030000); its live DTB says
++	 * qcom,gpu-model = "Adreno825" and defixoff's real-device driver loads
++	 * "gen80600_gmu.bin". Without this alias the file is not found and step 10
++	 * (adreno8_step_firmware) fails, so no first frame can ever be produced.
++	 * Try the onyx name only when the mother name is absent, so K90 behaviour is
++	 * unchanged when gen80000_gmu.bin is present. Match without strcmp to avoid
++	 * adding a header dependency to this overlay file. */
++	if (data == NULL) {
++		const char *onyx = "gen80600_gmu.bin";
++		const char *a = name, *b = onyx;
++		while (*a != '\0' && *a == *b) { a++; b++; }
++		if (*a == '\0' && *b == '\0') {
++			data = annibale_image_file(directory, onyx, size, &disk);
++		}
++	}
++
+ 	if (data != NULL) {
+ 		if (!adreno8_image_asked_quietly) {
+ 			printf("adreno8: %u: %s/%s: %llu bytes in the image of /dev/md%d\n", adreno8_step, directory, name, *size, disk);

@@ -1,0 +1,226 @@
+--- a/xnuloader/platform_private.h
++++ b/xnuloader/platform_private.h
+@@ -54,13 +54,47 @@
+ };
+ 
+ /*
++ * onyx (REDMI Turbo 4 Pro / POCO F7, SM8735 "tuna"): values from the official
++ * MIUI/HyperOS 4 fastboot images (OS4.0.2.0.XOLMIXM), not from guesswork:
++ *   - GICv3 intc@17100000: dist 0x17100000/0x10000, redist 0x17180000/0x200000,
++ *     redistributor stride 0x40000, ITS 0x17140000 (vendor_boot base DTB).
++ *   - 8 cores, "1+3+2+2": cpu@0 (0x0) .. cpu@700 (0x700). Prime = 0x700 (X4,
++ *     capacity-dmips 0x485); the other seven (A720) are 0x400 -> small_cores 0x7f.
++ *     freq-domains: cpu0-1 -> 0, cpu2-4 -> 3, cpu5-6 -> 1, cpu7 -> 2.
++ *   - fb_base 0xFC800000 is the LK splash region (same address as annibale);
++ *     onyx is selected at build time, see DIRECT_PHONE_PLAT in loader_06_usb_entry.inc.
++ * See phase0-地址校验报告.md in the parent workspace for the DTB evidence.
++ */
++static const struct platform platform_onyx = {
++	.name = "onyx", .io_base = 0x00400000, .io_size = 0x3FC00000,
++	.gic_dist = 0x17100000, .gic_redist = 0x17180000,
++	.gic_redist_size = 0x200000, .gic_redist_stride = 0x40000,
++	/* GENI UART 0xa9c000 is present but QUP-gated; keep uart=0 (no serial= in cmdline). */
++	.uart = 0, .log_other_cpu = 1,
++	.cores = 8, .core_mpidr = {0x0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700},
++	.small_cores = 0x7f,   /* seven A720 cores; bit7 (0x700) is the X4 prime */
++	.fb_base = 0xFC800000,
++};
++
++/*
+  * The devices the loader knows, told apart by the framebuffer base their UEFI reports. A port to another
+  * device adds its description here (common/new-device.sh writes a starting point, docs/PORTING.md says
+  * where each value comes from); a display that matches none is QEMU's ramfb.
+  */
+ static const struct platform *const platforms[] = {
++#ifdef PLATFORM_ONYX
++	&platform_onyx,
++#else
+ 	&platform_annibale,
++#endif
+ };
++
++/* Both phones need the same "native device" handling (UFS arbitration, reset takeback,
++ * resident-image size, quiet-screen logging). Keep the existing annibale special cases
++ * working for onyx too without touching each one: they become plat_is_phone(). */
++static inline int plat_is_phone(const struct platform *p) {
++	return p == &platform_annibale || p == &platform_onyx;
++}
+ 
+ static int
+ platform_core_index(const struct platform *plat, uint64_t mpidr)
+--- a/xnuloader/loader_02_platform_cpu_ufs_survey.inc
++++ b/xnuloader/loader_02_platform_cpu_ufs_survey.inc
+@@ -22,7 +22,7 @@
+ static void
+ reboot(void)
+ {
+-	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
++	if (plat_is_phone(PLAT) || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
+ 		/* the direct door first: takeback, log flush and the UEFI reset callbacks could all
+ 		 * reach storage while the kernel may still own it */
+ 		int64_t status = psci_reset_attempt();
+--- a/xnuloader/loader_03_ufs_block_watch.inc
++++ b/xnuloader/loader_03_ufs_block_watch.inc
+@@ -705,7 +705,7 @@
+ 	static const efi_guid qcom_charger_guid = QCOM_CHARGER_GUID;
+ 	efi_status ex_status, qcom_status, init_status = 0;
+ 
+-	if (charger_enabled || PLAT == &platform_annibale) {
++	if (charger_enabled || plat_is_phone(PLAT)) {
+ 		return;
+ 	}
+ 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
+@@ -934,7 +934,7 @@
+ 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
+ 	/* annibale uses polled USB; keep firmware IRQ handlers out of XNU's GIC setup. The mask
+ 	 * records the state the release point hands back, and a refused request restores it below. */
+-	if (PLAT == &platform_annibale) {
++	if (plat_is_phone(PLAT)) {
+ 		watching_only = 1;
+ 		held_irq_mask();
+ 	}
+@@ -962,7 +962,7 @@
+ 	/* LC-ENTER-END */
+ 	uint64_t saved_cntkctl = 0;
+ 	int evnten_on = 0;
+-	if (status == 0 && PLAT == &platform_annibale) {
++	if (status == 0 && plat_is_phone(PLAT)) {
+ 		saved_cntkctl = READ_SYSREG(CNTKCTL_EL1);
+ 		/* EVNTEN=1 (bit 2), EVNTDIR=0 (bit 3), EVNTI=14 (bits 7:4) -> ~1.71 ms at 19.2 MHz. */
+ 		uint64_t v = (saved_cntkctl & ~((0xfull << 4) | (1ull << 3))) | (1ull << 2) | (14ull << 4);
+--- a/xnuloader/loader_04_fault_payload_nvram.inc
++++ b/xnuloader/loader_04_fault_payload_nvram.inc
+@@ -75,7 +75,7 @@
+ {
+ 	uint64_t ctl = 0, since = 0;
+ 
+-	if (PLAT != &platform_annibale) {
++	if (!plat_is_phone(PLAT)) {
+ 		return; /* SMC is not routed anywhere useful on QEMU virt */
+ 	}
+ 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
+@@ -111,7 +111,7 @@
+ 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
+ 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
+ 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+-	if (PLAT == &platform_annibale && screen_quiet) {
++	if (plat_is_phone(PLAT) && screen_quiet) {
+ 		/*
+ 		 * Preserve the fault for USB retrieval; a new kernel needs a host-requested reboot.
+ 		 * This branch is the fault state itself, so it records one before it starts serving.
+@@ -371,7 +371,7 @@
+ 				bad = 1;
+ 				break;
+ 			}
+-			if (PLAT == &platform_annibale) {
++			if (plat_is_phone(PLAT)) {
+ 				print("rdfile is disabled on annibale: mount the system volume from UFS\n");
+ 				bad = 1;
+ 				break;
+--- a/xnuloader/loader_05_layout_run_kernel.inc
++++ b/xnuloader/loader_05_layout_run_kernel.inc
+@@ -171,7 +171,7 @@
+ 	L->res_pa = 0;
+ 	L->res_size = 0;
+ 	L->rd_resident = 0;
+-	if (PLAT == &platform_annibale &&
++	if (plat_is_phone(PLAT) &&
+ 	    (resident_rd > MAX_RESIDENT_BOOT_SIZE || resident_source_size > MAX_RESIDENT_BOOT_SIZE)) {
+ 		print("resident boot image exceeds the %d-byte limit\n", (uint64_t)MAX_RESIDENT_BOOT_SIZE);
+ 		return 0;
+--- a/xnuloader/loader_06_usb_entry.inc
++++ b/xnuloader/loader_06_usb_entry.inc
+@@ -748,7 +748,7 @@
+ 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET + ramdisk_transfer.received);
+ 			} else if (to_ramdisk) {
+ 				limit = win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE;
+-				if (PLAT == &platform_annibale && limit > MAX_RESIDENT_BOOT_SIZE) {
++				if (plat_is_phone(PLAT) && limit > MAX_RESIDENT_BOOT_SIZE) {
+ 					limit = MAX_RESIDENT_BOOT_SIZE;
+ 				}
+ 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
+@@ -939,7 +939,7 @@
+ 			}
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
+-			if (PLAT == &platform_annibale &&
++			if (plat_is_phone(PLAT) &&
+ 			    (str_eq(cmd, "reboot-bootloader") || str_eq(cmd, "oem reboot-lk"))) {
+ 				if (!spmi_reboot_lk_prepare()) {
+ 					fb_reply("FAIL", "LK reboot target preparation failed");
+@@ -949,7 +949,7 @@
+ 				(void)nvram_fastboot_set();
+ 			}
+ 			fb_reply("OKAY", "");
+-			if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {
++			if (plat_is_phone(PLAT) || kernel_resources_held || firmware_fault) {
+ 				/* annibale matches ArmPsciResetSystemLib; on any platform a held or faulted
+ 				 * state takes the same direct door before the stall and the callbacks. A
+ 				 * return means no reset: the loop below stays usable and owns the cable. */
+@@ -1114,12 +1114,19 @@
+ 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
+ 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
+ #ifdef DIRECT_PHONE_PLAT
+-		/* A phone build selects annibale even without GOP (splash_region 0xfc800000+0x2b00000, P11 1156x2510). */
++		/* A phone build selects its platform even without GOP (LK splash_region at 0xfc800000).
++		 * onyx and annibale share that fb_base, so the build target decides: -DPLATFORM_ONYX. */
++#ifdef PLATFORM_ONYX
++		PLAT = &platform_onyx;
++		SCREEN.width = 1280;
++		SCREEN.height = 2772;   /* onyx CSOT O10U panel */
++#else
+ 		PLAT = &platform_annibale;
+-		SCREEN.base = platform_annibale.fb_base;
+ 		SCREEN.width = 1156;
+-		SCREEN.height = 2510;
+-		SCREEN.stride = 1156 * 4;
++		SCREEN.height = 2510;   /* annibale P11 */
++#endif
++		SCREEN.base = PLAT->fb_base;
++		SCREEN.stride = SCREEN.width * 4;
+ 		print("display assumed at %x: LK splash region\n", SCREEN.base);
+ #endif
+ 	} else {
+@@ -1133,7 +1140,11 @@
+ #ifdef DIRECT_PHONE_PLAT
+ 		/* built for one phone: a framebuffer none of the known ones matches is ours */
+ 		if (PLAT == &platform_qemu_virt)
++#ifdef PLATFORM_ONYX
++			PLAT = &platform_onyx;
++#else
+ 			PLAT = &platform_annibale;
++#endif
+ #else
+ 		if (PLAT == &platform_qemu_virt)
+ 			ramfb_phone_screen();
+@@ -1141,7 +1152,7 @@
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
+-	skip_ufs_arbitration = (PLAT == &platform_annibale); /* Native UFS driver owns controller setup on K90. */
++	skip_ufs_arbitration = (plat_is_phone(PLAT)); /* Native UFS driver owns controller setup on K90. */
+ 	install_exception_hook();
+ 	wdt_arm();
+ 	screen_quiet = 1;
+--- a/xnuloader/loader_06b_android_slot.inc
++++ b/xnuloader/loader_06b_android_slot.inc
+@@ -14,7 +14,7 @@
+ slot_set_active_other(void)
+ {
+ 	if (!android_slot) return NULL;
+-	if (PLAT != &platform_annibale)
++	if (!plat_is_phone(PLAT))
+ 		return slot_apply_active(android_slot) ? NULL : "Android slot GPT update failed";
+ 
+ 	static const efi_guid guid = { 0x85c1f7d2, 0xbce6, 0x4f31,
+--- a/xnuloader/loader_ramdisk.inc
++++ b/xnuloader/loader_ramdisk.inc
+@@ -60,7 +60,7 @@
+ 
+ 	if (!ramdisk_hex(&arguments, &total) || *arguments++ != ' ' ||
+ 	    !ramdisk_hex(&arguments, &window) || *arguments || !total ||
+-	    (PLAT == &platform_annibale && total > MAX_RESIDENT_BOOT_SIZE) ||
++	    (plat_is_phone(PLAT) && total > MAX_RESIDENT_BOOT_SIZE) ||
+ 	    window > MAX_MEM_SIZE_LIMIT || (window & (BASE_ALIGN - 1)) ||
+ 	    window <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE ||
+ 	    total > window - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {

@@ -1,0 +1,14 @@
+--- a/tools/release/build-release.py
++++ b/tools/release/build-release.py
+@@ -77,7 +77,10 @@
+ COMM_CENTER_REF = "os:System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter"
+ # fw/ files a release may carry: the GPU firmware of firmware-gen8/ (Qualcomm's redistribution
+ # licence beside it) and package.py's own InterfaceNamer preference
+-RELEASE_FIRMWARE = {"gen80000_aqe.fw", "gen80000_gmu.bin", "gen80000_sqe.fw", "LICENSE.qcom.txt", "NOTICE.qcom.txt",
++RELEASE_FIRMWARE = {"gen80000_aqe.fw", "gen80000_gmu.bin", "gen80000_sqe.fw", "gen80600_gmu.bin",
++                    "novatek_nt38771_o10u_fw_csot.bin", "novatek_nt38771_o10u_fw_tm.bin",
++                    "novatek_nt38771_o10u_mp_csot.bin", "novatek_nt38771_o10u_mp_tm.bin",
++                    "LICENSE.qcom.txt", "NOTICE.qcom.txt",
+                     "com.apple.InterfaceNamer.control.plist"}
+ # the scripts assemble.py runs and the files they read, at their workspace paths; mkstandalone.py
+ # reads the kernel's boot-args defaults to refuse a kernel built without them
