@@ -8,7 +8,7 @@
 
 Porting [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel) (XNU + unmodified iOS userland) to the **Redmi Turbo 4 Pro / POCO F7（Snapdragon 8s Gen 4 / SM8735, codename `onyx`)**, keeping Android in its original slot.
 
-[![status](https://img.shields.io/badge/status-bring--up-orange)]() ![iOS](https://img.shields.io/badge/iOS-26.6.2%20(23G90)-lightgrey) ![kernel](https://img.shields.io/badge/XNU-12377.121.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![status](https://img.shields.io/badge/status-bring--up-orange) ![iOS](https://img.shields.io/badge/iOS-26.6.2%20(23G90)-lightgrey) ![kernel](https://img.shields.io/badge/XNU-12377.121.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [Status](#1-status) · [Support matrix](#2-support-matrix) · [Reproduce on your device](#3-reproduce-on-your-device) · [FAQ](#4-faq) · [How it works](#5-how-it-works) · [Development](#6-development) · [Disclaimer](#7-disclaimer)
 
