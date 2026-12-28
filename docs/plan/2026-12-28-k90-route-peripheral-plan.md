@@ -35,7 +35,7 @@
 
 - **B1 触摸多点与手势**：用 `touchscreen=3` 现行驱动录 `input_fps` / 手势；对齐 K90 的 `gestures.py` 判据；不改硬件值。验收：5 点、≥120Hz、Back/Home/CC 手势生效。
 - **B2 亮度 / 原彩 / 手电**：量程真值已改（diag28，`0x0f..0x3fff`，见 `docs/progress/2026-12-28-b2-backlight-onyx-range.md`），待上机；原彩/手电未做，下一步核 DTS `led/flash` 节点决定 `annibale_torch.c` 复用还是新写。
-- **B3 震动 + 音频**：新写 AW8697 I2C 驱动（按 DTS `aw8697_haptic@5A`、`i2c@a94000` 与固件），保留 K90 `/dev/annibale-haptic` 面向 iOS 的 HAL 契约；音频先做 SIA91xx 双功放 + ADSP 路径调研，`annibale_speaker` 暂不动。
+- **B3 震动 + 音频**：AW8697 I2C 驱动**阶段 1 已完成**（diag29：探测/初始化/RAM 波形/`/dev/onyx-haptic` 增益播放，待上机，见 `docs/progress/2026-12-28-b3-aw8697-driver.md`）；阶段 2 接 iOS `/dev/annibale-haptic` 契约；音频 SIA91xx 双功放调研未开始。
 - **B4 传感器**：按 5 颗芯片逐颗接入 `annibale_sensors` → `input26_service` → IOHID；先 accel/gyro/ALS/prox 四类，再磁力计/后置光感。
 - **B5 指纹**：按 `全硬件与短焦指纹优化方案.md` 阶段 1–4：`/dev/turbo-fp` 骨架 → Goodix QTEE TA 桥 → FOD/LHBM 联动 → MiniAKS/MiniACM 接入；AOI 用已标定值。
 - **B6 Wi-Fi / BT**：先 DTS + `wcn7750` 固件清单核对 PCIe/MHI 与 UART HS0 参数，再决定 ath12k 改 WCN7750 或另选 LinuxKPI 驱动；BT 先让 HCI 能收包（当前 `bt_probe=1` 0 connects）。
