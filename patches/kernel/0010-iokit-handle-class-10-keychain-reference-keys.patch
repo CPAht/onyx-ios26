@@ -1,0 +1,760 @@
+From 19b901a5dbebd67a12dcda5b0d0a8df1c36a7a5a Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sun, 20 Dec 2026 11:23:42 +0800
+Subject: [PATCH 10/23] iokit: handle class 10 keychain reference keys
+
+A background keychain add repeatedly requested the device passcode.
+Honor explicit boolean ACLs for key operations and implement the
+software reference key flow for securityd after first unlock.
+Bind the metadata and encrypted key to a random Data volume secret.
+Reject unsupported conditions without requesting a new credential.
+
+Tested: mini-acm, mini-aks, mc_ce_crypto and XNU build passed.
+Tested: K90 ref2 background insert and relocked round trip passed.
+Not tested: final unsupported status on device, cross-boot reads.
+Refs: S34
+
+(cherry picked from commit a542e38ca741fe7f4f2905d8bb931441a270b93d)
+---
+ tools/tests/test-mini-acm.py                  |  22 ++
+ tools/tests/test-mini-aks.py                  |  92 ++++++
+ xnu/files/iokit/Kernel/MiniAKSRefKey.h        | 284 ++++++++++++++++++
+ xnu/files/iokit/Kernel/MiniAKSRefStorage.h    | 114 +++++++
+ .../Kernel/MiniAppleCredentialManagerCore.h   |  21 +-
+ xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp  |  59 +++-
+ .../iokit/Kernel/MiniAppleKeyStoreCore.h      |   2 +
+ 7 files changed, 589 insertions(+), 5 deletions(-)
+ create mode 100644 xnu/files/iokit/Kernel/MiniAKSRefKey.h
+ create mode 100644 xnu/files/iokit/Kernel/MiniAKSRefStorage.h
+
+diff --git a/tools/tests/test-mini-acm.py b/tools/tests/test-mini-acm.py
+index 44fd281..a39d87d 100644
+--- a/tools/tests/test-mini-acm.py
++++ b/tools/tests/test-mini-acm.py
+@@ -324,6 +324,28 @@ int main(void) {
+ 		olen = sizeof(resp);
+ 		rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
+ 		assert(rc == 0 && olen == 24 && mini_acm_rd32(resp) == 0);
++
++		mini_acm_wr32(acl32 + 16, 3);
++		memset(acl32 + 20, 1, 3);
++		mini_acm_wr32(acl32 + 23, 2);
++		memcpy(acl32 + 27, "oe", 2);
++		auto check_acl = [&](size_t size) {
++			rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, size);
++			olen = sizeof(resp);
++			return mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++		};
++		assert(check_acl(sizeof(acl32)) == 0 && mini_acm_rd32(resp) == 1);
++		assert(check_acl(sizeof(acl32) - 1) == kACMStatusInvalidParam);
++		acl32[28] = 'd';
++		assert(check_acl(sizeof(acl32)) == 0 && mini_acm_rd32(resp) == 1);
++		acl32[28] = 'x';
++		assert(check_acl(sizeof(acl32)) == kACMStatusAccessDenied);
++		acl32[28] = 'e';
++		memcpy(acl32, h1, 16);
++		acl32[22] = 0;
++		assert(check_acl(sizeof(acl32)) == kACMStatusAccessDenied);
++		acl32[21] = 2;
++		assert(check_acl(sizeof(acl32)) == kACMStatusInvalidParam);
+ 	}
+ 
+ 	/* 9. Context SetData / GetData (flags=1 size probe + flags=0 read) / CopyData */
+diff --git a/tools/tests/test-mini-aks.py b/tools/tests/test-mini-aks.py
+index 7d81e3d..92e0ad0 100644
+--- a/tools/tests/test-mini-aks.py
++++ b/tools/tests/test-mini-aks.py
+@@ -16,6 +16,9 @@ HARNESS = r'''
+ #include <string.h>
+ 
+ #include "MiniAppleKeyStoreCore.h"
++#include "MiniAKSRefKey.h"
++#include <CommonCrypto/CommonCryptor.h>
++#include <vector>
+ 
+ static uint8_t gRngSeed = 1;
+ static void test_rng(void * ctx, uint8_t * buf, size_t len) {
+@@ -65,7 +68,96 @@ static uint64_t find_der_val(const uint8_t * der, size_t len, const char * targe
+ 	return 0;
+ }
+ 
++using Buffer = std::vector<uint8_t>;
++
++static Buffer tlv(uint8_t tag, Buffer value) {
++	assert(value.size() < 256);
++	Buffer encoded{tag};
++	if (value.size() > 127) encoded.push_back(0x81);
++	encoded.push_back(value.size());
++	encoded.insert(encoded.end(), value.begin(), value.end());
++	return encoded;
++}
++
++static Buffer dictionary(std::initializer_list<std::pair<const char *, Buffer>> fields) {
++	Buffer body;
++	for (auto &field : fields) {
++		Buffer pair = tlv(12, Buffer(field.first, field.first + strlen(field.first)));
++		pair.insert(pair.end(), field.second.begin(), field.second.end());
++		Buffer sequence = tlv(48, pair);
++		body.insert(body.end(), sequence.begin(), sequence.end());
++	}
++	return tlv(49, body);
++}
++
++static bool host_ctr(const uint8_t *key, const uint8_t *iv, MiniAKSRef::Bytes input, uint8_t *output) {
++	CCCryptorRef cipher = nullptr;
++	assert(CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding,
++	    iv, key, 32, nullptr, 0, 0, kCCModeOptionCTR_BE, &cipher) == kCCSuccess);
++	size_t bytes = 0;
++	assert(CCCryptorUpdate(cipher, input.data, input.len, output, input.len, &bytes) == kCCSuccess);
++	CCCryptorRelease(cipher);
++	return bytes == input.len;
++}
++
++static void test_ref_key() {
++	using namespace MiniAKSRef;
++	uint8_t root[32], output[320];
++	test_rng(nullptr, root, sizeof(root));
++	Writer reply = {output, sizeof(output), 0};
++	auto call = [&](Buffer wire) -> int32_t {
++		Request request = {};
++		reply.used = 0;
++		int32_t status = request.parse({wire.data(), wire.size()});
++		return status ? status : process(request, root, kCB, host_ctr, reply);
++	};
++	Buffer allow{1,1,1}, deny{1,1,0}, op{12,2,'o','c'};
++	Buffer external = dictionary({{"acl", dictionary({{"dacl", allow}})}});
++	Buffer create = dictionary({{"acmh",tlv(4,Buffer(16,1))}, {"bc",{2,1,10}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}});
++	assert(create.size() == 83 && external.size() == 22);
++	assert(call(create) == 0);
++	Buffer blob(output, output + reply.used);
++	Buffer plain(32, 42);
++	Buffer encrypt = dictionary({{"rk",blob}, {"o", {12,2,'o','e'}}, {"d",tlv(4,plain)}});
++	assert(call(encrypt) == 0);
++	Buffer cipher(output, output + reply.used);
++	assert(call(encrypt) == 0 && memcmp(output, cipher.data(), cipher.size()));
++	auto read = [&]() { return call(dictionary({{"rk",blob}, {"o", {12,2,'o','d'}}, {"d",cipher}})); };
++	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
++	assert(call(dictionary({{"rk",blob}, {"o", {12,4,'o','d','e','l'}}})) == 0 && !reply.used);
++	assert(call(dictionary({{"o",{12,4,'o','c','w','e'}}, {"bc",{2,1,10}}, {"kt",{2,1,0}},
++	    {"ed",external}, {"d",tlv(4,plain)}})) == 0);
++	Bytes pair, sealed, created;
++	Bytes combined{output, reply.used};
++	assert(combined.unpack(48, pair) && pair.take(4, sealed) && pair.take(4, created) && !pair.len);
++	blob.assign(created.data, created.data + created.len);
++	cipher.assign(sealed.data, sealed.data + sealed.len);
++	assert(read() == 0 && Buffer(output, output + reply.used) == tlv(4,plain));
++	root[0] ^= 1;
++	assert(read() == decodeError && !reply.used);
++	root[0] ^= 1;
++	for (size_t index = 2; index < cipher.size(); index++) {
++		cipher[index] ^= 1;
++		assert(read() == decodeError && !reply.used);
++		cipher[index] ^= 1;
++	}
++	blob.back() ^= 1;
++	assert(read() == decodeError);
++	assert(call(create) == 0);
++	blob.assign(output, output + reply.used);
++	assert(read() == decodeError);
++	for (auto acl : {dictionary({{"dacl",deny}}), dictionary({{"dacl",allow},{"od",deny}}),
++	    dictionary({{"dacl",allow},{"dacl",allow}}), dictionary({{"od",allow}}), dictionary({{"prp",allow}}),
++	    dictionary({{"oe", dictionary({{"pk",allow}})}})}) {
++		assert(call(dictionary({{"bc",{2,1,10}}, {"ed",dictionary({{"acl",acl}})}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
++	}
++	assert(call(dictionary({{"bc",{2,1,12}}, {"ed",external}, {"kt",{2,1,0}}, {"o",op}})) == unsupported);
++	create.pop_back();
++	assert(call(create) == invalid);
++}
++
+ int main(void) {
++	test_ref_key();
+ 	/* 1. SHA-256 ("abc") RFC 6234 vector */
+ 	uint8_t h[32];
+ 	mini_aks_sha256((const uint8_t *)"abc", 3, h);
+diff --git a/xnu/files/iokit/Kernel/MiniAKSRefKey.h b/xnu/files/iokit/Kernel/MiniAKSRefKey.h
+new file mode 100644
+index 0000000..f1811a4
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/MiniAKSRefKey.h
+@@ -0,0 +1,284 @@
++#pragma once
++
++#include "MiniAppleKeyStoreCore.h"
++
++namespace MiniAKSRef {
++
++enum : int32_t {
++	unsupported = (int32_t)0xe00002c7,
++	invalid = (int32_t)0xe00002c2,
++	decodeError = (int32_t)0xe007c013,
++};
++
++struct Bytes {
++	const uint8_t *data;
++	size_t len;
++
++	bool equals(const char *text) const
++	{
++		return len == strlen(text) && data && !memcmp(data, text, len);
++	}
++
++	bool take(uint8_t tag, Bytes &part)
++	{
++		size_t offset = 1, length = 0;
++		if (len < 2 || data[0] != tag || !mini_aks_der_read_len(data, len, &offset, &length) ||
++		    (offset > 2 && (length < 128 || !data[2]))) {
++			return false;
++		}
++		part = { data + offset, length };
++		data += offset + length;
++		len -= offset + length;
++		return true;
++	}
++
++	bool unpack(uint8_t tag, Bytes &part) const
++	{
++		Bytes copy = *this;
++		return copy.take(tag, part) && !copy.len;
++	}
++
++	bool number(uint8_t value) const
++	{
++		Bytes body;
++		return unpack(2, body) && body.len == 1 && body.data[0] == value;
++	}
++};
++
++struct Dict {
++	struct Entry {
++		Bytes key, value;
++	};
++	Entry entries[10];
++	size_t count;
++
++	Bytes get(const char *key) const
++	{
++		for (size_t index = 0; index < count; index++) {
++			if (entries[index].key.equals(key)) {
++				return entries[index].value;
++			}
++		}
++		return {};
++	}
++
++	bool parse(Bytes encoded)
++	{
++		Bytes body;
++		count = 0;
++		if (!encoded.unpack(0x31, body)) {
++			return false;
++		}
++		while (body.len) {
++			Bytes pair, key, value;
++			if (count == 10 || !body.take(0x30, pair) || !pair.take(0x0c, key) || !key.len ||
++			    key.len > 16 || !pair.len || !pair.unpack(pair.data[0], value)) {
++				return false;
++			}
++			for (size_t index = 0; index < count; index++) {
++				Bytes previous = entries[index].key;
++				if (key.len == previous.len && !memcmp(key.data, previous.data, key.len)) {
++					return false;
++				}
++			}
++			entries[count++] = {key, pair};
++		}
++		return true;
++	}
++};
++
++static inline bool
++allows(Bytes external, const char *operation)
++{
++	Dict fields;
++	if (!fields.parse(external) || fields.count != 1 || !fields.parse(fields.get("acl"))) {
++		return false;
++	}
++	for (size_t index = 0; index < fields.count; index++) {
++		Bytes key = fields.entries[index].key, flag;
++		if (!(key.equals("dacl") || key.equals("oe") || key.equals("od") || key.equals("odel")) ||
++		    !fields.entries[index].value.unpack(1, flag) || flag.len != 1 ||
++		    (flag.data[0] != 1 && flag.data[0] != 0xff)) {
++			return false;
++		}
++	}
++	return fields.get(operation).data || fields.get("dacl").data;
++}
++
++struct Writer {
++	uint8_t *data;
++	size_t capacity;
++	size_t used;
++
++	bool put(Bytes bytes)
++	{
++		if (!bytes.len || bytes.len > capacity - used) {
++			return false;
++		}
++		memcpy(data + used, bytes.data, bytes.len);
++		used += bytes.len;
++		return true;
++	}
++
++	bool header(uint8_t tag, size_t length)
++	{
++		if (length > 255 || capacity - used < length + (length > 127 ? 3 : 2)) {
++			return false;
++		}
++		data[used++] = tag;
++		if (length > 127) {
++			data[used++] = 0x81;
++		}
++		data[used++] = (uint8_t)length;
++		return true;
++	}
++
++	bool octet(Bytes bytes)
++	{
++		return header(4, bytes.len) && put(bytes);
++	}
++};
++
++struct Request {
++	Bytes external, input, identity;
++	bool create, encrypt, remove;
++
++	int32_t parse(Bytes request)
++	{
++		Dict fields;
++		Bytes operation;
++		if (!fields.parse(request) || !fields.get("o").unpack(0x0c, operation)) {
++			return invalid;
++		}
++		create = operation.equals("oc") || operation.equals("ocwe");
++		encrypt = operation.equals("oe") || operation.equals("ocwe");
++		remove = operation.equals("odel");
++		if (!create && !encrypt && !remove && !operation.equals("od")) {
++			return unsupported;
++		}
++		if (encrypt || operation.equals("od")) {
++			if (!fields.get("d").unpack(4, input) || !input.len ||
++			    (encrypt ? input.len > 64 : input.len <= 48 || input.len > 112)) {
++				return invalid;
++			}
++		}
++		if (create) {
++			if (fields.get("rk").data || !fields.get("bc").number(10) || !fields.get("kt").number(0)) {
++				return unsupported;
++			}
++			external = fields.get("ed");
++			if (fields.get("ad").data) {
++				return invalid;
++			}
++		} else {
++			Bytes blob = fields.get("rk");
++			if (!fields.parse(blob) || fields.count != 2) {
++				return decodeError;
++			}
++			external = fields.get("ed");
++			if (!fields.parse(fields.get("rk")) || fields.count != 4 || !fields.get("bc").number(10) ||
++			    !fields.get("kv").number(1) || !fields.get("kt").number(0) ||
++			    !fields.get("id").unpack(4, identity) || identity.len != 48) {
++				return decodeError;
++			}
++		}
++		if (external.len > 48 || !allows(external, remove ? "odel" : (encrypt || create) ? "oe" : "od")) {
++			return unsupported;
++		}
++		return 0;
++	}
++};
++
++static inline bool
++makeBlob(Writer &blob, Bytes external, Bytes identity)
++{
++	static const uint8_t ed[] = { 12, 2, 'e', 'd' };
++	static const uint8_t rk[] = { 12, 2, 'r', 'k' };
++	static const uint8_t id[] = { 12, 2, 'i', 'd' };
++	uint8_t inner[96];
++	size_t used = mini_aks_der_put_u64(inner, sizeof(inner), 0, "bc", 10);
++	used = mini_aks_der_put_u64(inner, sizeof(inner), used, "kt", 0);
++	used = mini_aks_der_put_u64(inner, sizeof(inner), used, "kv", 1);
++	size_t innerSize = used + 8 + identity.len;
++	return blob.header(0x31, 6 + external.len + 8 + innerSize) &&
++	       blob.header(0x30, 4 + external.len) && blob.put({ed, sizeof(ed)}) && blob.put(external) &&
++	       blob.header(0x30, 6 + innerSize) && blob.put({rk, sizeof(rk)}) && blob.header(0x31, innerSize) &&
++	       blob.put({inner, used}) && blob.header(0x30, 6 + identity.len) && blob.put({id, sizeof(id)}) && blob.octet(identity);
++}
++
++struct Material {
++	uint8_t encryption[32], authentication[32];
++	~Material() { mini_aks_zero(this, sizeof(*this)); }
++};
++
++using Cipher = bool (*)(const uint8_t *, const uint8_t *, Bytes, uint8_t *);
++
++static inline int32_t
++process(const Request &request, const uint8_t root[32], const MiniAKSCallbacks &callbacks, Cipher crypt, Writer &reply)
++{
++	uint8_t identity[48];
++	if (request.create) {
++		callbacks.fill_random(NULL, identity, 16);
++	} else {
++		memcpy(identity, request.identity.data, 16);
++	}
++	static const uint8_t domain[] = "HKRK-v1:bag0:cku:sym";
++	Material keys;
++	mini_aks_hmac_sha256(root, 32, domain, sizeof(domain), identity, 16, keys.authentication);
++	mini_aks_hmac_sha256(keys.authentication, 32, request.external.data, request.external.len, NULL, 0, identity + 16);
++	if (!request.create && !mini_aks_ct_eq(identity, request.identity.data, sizeof(identity))) {
++		return decodeError;
++	}
++	if (request.remove) {
++		return 0;
++	}
++	uint8_t encoded[160];
++	Writer blob = {encoded, sizeof(encoded), 0};
++	if (request.create) {
++		if (!makeBlob(blob, request.external, {identity, sizeof(identity)})) {
++			return kMiniAKSReturnNoSpace;
++		}
++		if (!request.encrypt) {
++			return reply.put({encoded, blob.used}) ? 0 : kMiniAKSReturnNoSpace;
++		}
++	}
++	static const uint8_t enc[] = "HKRK-CTR", mac[] = "HKRK-MAC";
++	mini_aks_hmac_sha256(root, 32, enc, sizeof(enc), identity, sizeof(identity), keys.encryption);
++	mini_aks_hmac_sha256(root, 32, mac, sizeof(mac), identity, sizeof(identity), keys.authentication);
++	Bytes input = request.input;
++	uint8_t tag[32];
++	if (!request.encrypt) {
++		mini_aks_hmac_sha256(keys.authentication, 32, input.data, input.len - 32, NULL, 0, tag);
++		if (!mini_aks_ct_eq(tag, input.data + input.len - 32, 32)) {
++			return decodeError;
++		}
++		if (!reply.header(4, input.len - 48)) {
++			return kMiniAKSReturnNoSpace;
++		}
++		if (!crypt(keys.encryption, input.data, {input.data + 16, input.len - 48}, reply.data + reply.used)) {
++			return kMiniAKSReturnError;
++		}
++		reply.used += input.len - 48;
++		return 0;
++	}
++	uint8_t cipher[114];
++	Writer payload = {cipher, sizeof(cipher), 0};
++	if (!payload.header(4, input.len + 48)) {
++		return kMiniAKSReturnNoSpace;
++	}
++	uint8_t *iv = cipher + payload.used;
++	callbacks.fill_random(NULL, iv, 16);
++	if (!crypt(keys.encryption, iv, input, iv + 16)) {
++		return kMiniAKSReturnError;
++	}
++	mini_aks_hmac_sha256(keys.authentication, 32, iv, input.len + 16, NULL, 0, iv + 16 + input.len);
++	payload.used += input.len + 48;
++	if (!request.create) {
++		return reply.put({cipher, payload.used}) ? 0 : kMiniAKSReturnNoSpace;
++	}
++	size_t total = payload.used + blob.used + 4 + (blob.used > 127);
++	return reply.header(0x30, total) && reply.octet({cipher, payload.used}) && reply.octet({encoded, blob.used}) ?
++	       0 : kMiniAKSReturnNoSpace;
++}
++
++}
+diff --git a/xnu/files/iokit/Kernel/MiniAKSRefStorage.h b/xnu/files/iokit/Kernel/MiniAKSRefStorage.h
+new file mode 100644
+index 0000000..54c9c91
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/MiniAKSRefStorage.h
+@@ -0,0 +1,114 @@
++#pragma once
++
++#include <sys/fcntl.h>
++#include <sys/mount.h>
++#include <sys/proc_private.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_if.h>
++#include <corecrypto/ccmode.h>
++#include <corecrypto/ccmode_impl.h>
++
++extern "C" const struct ccmode_ctr mc_aes_ctr_crypt;
++
++namespace MiniAKSRef {
++
++static bool
++cryptCTR(const uint8_t *key, const uint8_t *iv, Bytes input, uint8_t *output)
++{
++	alignas(16) uint8_t storage[512];
++	ccctr_ctx *context = (ccctr_ctx *)storage;
++	const struct ccmode_ctr *mode = &mc_aes_ctr_crypt;
++	bool success = mode->size <= sizeof(storage) && !mode->init(mode, context, 32, key, iv) &&
++	    !mode->ctr(context, input.len, input.data, output);
++	mini_aks_zero(storage, sizeof(storage));
++	return success;
++}
++
++static bool
++isKeychainService()
++{
++	vnode_t actual = proc_getexecutablevnode(current_proc());
++	if (!actual) {
++		return false;
++	}
++	vnode_t expected = NULLVP;
++	bool matches = false;
++	if (!vnode_lookup("/usr/libexec/securityd", VNODE_LOOKUP_NOFOLLOW_ANY, &expected, vfs_context_kernel())) {
++		matches = actual == expected;
++		vnode_put(expected);
++	}
++	vnode_put(actual);
++	return matches;
++}
++
++static int
++transferKey(vnode_t file, vnode_t directory, bool create, uint8_t key[32])
++{
++	vfs_context_t context = vfs_context_kernel();
++	struct vnode_attr attributes = {};
++	VATTR_INIT(&attributes);
++	VATTR_WANTED(&attributes, va_uid);
++	VATTR_WANTED(&attributes, va_mode);
++	VATTR_WANTED(&attributes, va_nlink);
++	VATTR_WANTED(&attributes, va_data_size);
++	if (!vnode_isreg(file) || vnode_mount(file) != vnode_mount(directory) ||
++	    vnode_getattr(file, &attributes, context) || !VATTR_IS_SUPPORTED(&attributes, va_uid) ||
++	    !VATTR_IS_SUPPORTED(&attributes, va_mode) || !VATTR_IS_SUPPORTED(&attributes, va_nlink) ||
++	    !VATTR_IS_SUPPORTED(&attributes, va_data_size) || attributes.va_uid ||
++	    (attributes.va_mode & 07777) != 0600 || attributes.va_nlink != 1 ||
++	    attributes.va_data_size != (create ? 0 : 32)) {
++		return EACCES;
++	}
++	if (create) {
++		read_random(key, 32);
++	}
++	int residual = 0;
++	int error = vn_rdwr(create ? UIO_WRITE : UIO_READ, file, (caddr_t)key, 32, 0, UIO_SYSSPACE,
++	    create ? IO_SYNC | IO_UNIT : 0, vfs_context_ucred(context), &residual, vfs_context_proc(context));
++	static const uint8_t zero[32] = {};
++	if (error || residual || mini_aks_ct_eq(key, zero, 32)) {
++		return EIO;
++	}
++	if (create) {
++		error = VNOP_FSYNC(file, MNT_WAIT, context);
++		if (!error) {
++			error = VNOP_FSYNC(directory, MNT_WAIT, context);
++		}
++	}
++	return error;
++}
++
++static int
++loadKey(uint8_t key[32], bool allowCreate)
++{
++	static const char path[] = "/private/var/.mini-aks-ref-v1";
++	vfs_context_t context = vfs_context_kernel();
++	vnode_t directory = NULLVP, file = NULLVP;
++	int error = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW_ANY, &directory, context);
++	if (error) {
++		return error;
++	}
++	if (!vnode_isdir(directory) || !vnode_isvroot(directory)) {
++		vnode_put(directory);
++		return EXDEV;
++	}
++	bool create = false;
++	error = vnode_open(path, FREAD | O_NONBLOCK, 0, VNODE_LOOKUP_NOFOLLOW_ANY, &file, context);
++	if (error == ENOENT && allowCreate) {
++		create = true;
++		error = vnode_open(path, FWRITE | O_NONBLOCK | O_CREAT | O_EXCL, 0600,
++		    VNODE_LOOKUP_NOFOLLOW_ANY, &file, context);
++	}
++	if (!error) {
++		error = transferKey(file, directory, create, key);
++		int closeError = vnode_close(file, create ? FWRITE : FREAD, context);
++		if (!error) {
++			error = closeError;
++		}
++	}
++	vnode_put(directory);
++	return error;
++}
++
++}
+diff --git a/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h b/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
+index 3b49300..6265543 100644
+--- a/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
++++ b/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
+@@ -579,6 +579,8 @@ mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void
+ 	if (clen > len - off) {
+ 		return kACMStatusInvalidParam;
+ 	}
++	const uint8_t *constraint = payload + off;
++	bool key_operation = false;
+ 	off += clen;
+ 	if (has_op) {
+ 		if (off + 4 > len) {
+@@ -589,20 +591,33 @@ mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void
+ 		if (olen > len - off) {
+ 			return kACMStatusInvalidParam;
+ 		}
++		const uint8_t *operation = payload + off;
++		key_operation = (olen == 2 && (!memcmp(operation, "oe", 2) || !memcmp(operation, "od", 2))) ||
++		    (olen == 4 && !memcmp(operation, "odel", 4));
+ 		off += olen;
+ 	}
+ 	if (off + 5 > len) {
+ 		return kACMStatusInvalidParam;
+ 	}
+ 	off += 5; /* u8 preflight + u32 purpose */
+-	if (!mini_acm_skip_params(payload, len, &off)) {
++	if (!mini_acm_skip_params(payload, len, &off) || off != len) {
+ 		return kACMStatusInvalidParam;
+ 	}
+ 
++	bool unconditional = false;
++	if (clen >= 2 && constraint[0] == 1) {
++		if (clen != 3 || constraint[1] != 1) {
++			return kACMStatusInvalidParam;
++		}
++		if (!key_operation || (constraint[2] != 1 && constraint[2] != 0xff)) {
++			return kACMStatusAccessDenied;
++		}
++		unconditional = true;
++	}
+ 	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
+ 	bool has_cred = false;
+-	bool ok = false;
+-	if (ctx != NULL) {
++	bool ok = unconditional;
++	if (!ok && ctx != NULL) {
+ 		ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
+ 	}
+ 	if (!ok) {
+diff --git a/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp b/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
+index c82736c..9ac3a50 100644
+--- a/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
++++ b/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
+@@ -21,6 +21,9 @@
+ 
+ extern "C" void read_random(void * buffer, unsigned int numBytes);
+ 
++#include "MiniAKSRefKey.h"
++#include "MiniAKSRefStorage.h"
++
+ enum {
+ 	kAKSOpenCheck           = 0x00,
+ 	kAKSCreateBag           = 0x02,         /* in: 7 scalars; out: handle */
+@@ -46,6 +49,7 @@ enum {
+ 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
+ 	kAKSGeneration          = 0x28,
+ 	kAKSVerifyPasswordOpts  = 0x2a,         /* in: handle, isMemento, packedPtr, packedLen, isACM */
++	kAKSRefKey              = 0x2b,
+ 	kAKSAssertPromote       = 0x64,
+ 	kAKSAssertConsume       = 0x65,
+ 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
+@@ -55,6 +59,7 @@ enum {
+ };
+ 
+ static IOLock *gAKSLock;
++static IOLock *gRefLock;
+ static MiniAKSState *gAKSState;
+ static uint64_t gAKSLogged[4];   /* selectors already reported */
+ 
+@@ -228,8 +233,11 @@ AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t
+ 		}
+ 		ret = out->prepare();
+ 		if (ret == kIOReturnSuccess) {
+-			out->writeBytes(0, bytes, length);
++			size_t written = out->writeBytes(0, bytes, length);
+ 			out->complete();
++			if (written != length) {
++				return kIOReturnIOError;
++			}
+ 			args->structureOutputDescriptorSize = (uint32_t) length;
+ 		}
+ 		return ret;
+@@ -257,8 +265,11 @@ AppleKeyStoreUserClient::readStructInput(IOExternalMethodArguments * args,
+ 		if (ret != kIOReturnSuccess) {
+ 			return ret;
+ 		}
+-		desc->readBytes(0, dst, len);
++		size_t actual = desc->readBytes(0, dst, len);
+ 		desc->complete();
++		if (actual != len) {
++			return kIOReturnIOError;
++		}
+ 		*outLen = len;
+ 		return kIOReturnSuccess;
+ 	}
+@@ -677,6 +688,47 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		IOLockUnlock(gAKSLock);
+ 		return kIOReturnSuccess;
+ 
++	case kAKSRefKey: {
++		if (args->scalarInputCount != 1 || !in || in[0] != 0 || !gRefLock || !MiniAKSRef::isKeychainService()) {
++			return kIOReturnUnsupported;
++		}
++		uint8_t input[768], output[320], root[32];
++		size_t length = 0;
++		MiniAKSRef::Writer reply = {output, sizeof(output), 0};
++		MiniAKSRef::Request request = {};
++		IOReturn result = readStructInput(args, input, sizeof(input), &length);
++		if (!result) {
++			result = request.parse({input, length});
++		}
++		if (!result) {
++			IOLockLock(gRefLock);
++			IOLockLock(gAKSLock);
++			bool available = gAKSState->sys_loaded && gAKSState->bags[0].unlocked_since_boot;
++			IOLockUnlock(gAKSLock);
++			if (!available) {
++				result = kMiniAKSReturnNoPermission;
++			} else if (MiniAKSRef::loadKey(root, request.create)) {
++				result = kIOReturnIOError;
++			} else {
++				IOLockLock(gAKSLock);
++				result = gAKSState->bags[0].unlocked_since_boot ?
++				    MiniAKSRef::process(request, root, gAKSCallbacks, MiniAKSRef::cryptCTR, reply) : kMiniAKSReturnNoPermission;
++				IOLockUnlock(gAKSLock);
++			}
++			IOLockUnlock(gRefLock);
++		}
++		if (!result && reply.used) {
++			result = answer(args, output, reply.used);
++		} else {
++			args->structureOutputSize = 0;
++			args->structureOutputDescriptorSize = 0;
++		}
++		mini_aks_zero(root, sizeof(root));
++		mini_aks_zero(input, sizeof(input));
++		mini_aks_zero(output, sizeof(output));
++		return result;
++	}
++
+ 	case kAKSWrapKey: {
+ 		uint8_t wrapped[8 + 64];
+ 		size_t length = args->structureInputSize;
+@@ -767,6 +819,9 @@ MiniAppleKeyStoreStart(void)
+ 	if (gAKSLock == NULL) {
+ 		gAKSLock = IOLockAlloc();
+ 	}
++	if (gRefLock == NULL) {
++		gRefLock = IOLockAlloc();
++	}
+ 	if (gAKSState == NULL) {
+ 		gAKSState = (MiniAKSState *)IOMallocData(sizeof(MiniAKSState));
+ 		if (gAKSState != NULL) {
+diff --git a/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h b/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
+index 6b5ff7a..f568d58 100644
+--- a/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
++++ b/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
+@@ -294,6 +294,8 @@ mini_aks_hmac_sha256(const uint8_t * key, size_t key_len,
+ 	mini_aks_zero(kbuf, sizeof(kbuf));
+ 	mini_aks_zero(pad, sizeof(pad));
+ 	mini_aks_zero(inner, sizeof(inner));
++	mini_aks_zero(&ictx, sizeof(ictx));
++	mini_aks_zero(&octx, sizeof(octx));
+ }
+ 
+ static inline void

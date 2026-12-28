@@ -1,0 +1,709 @@
+From 5328e775bc5eaf1c5583c0f5f687bb5abaa72f30 Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sun, 20 Dec 2026 12:24:05 +0800
+Subject: [PATCH 12/23] bluetooth: recover the WCN7850 ROM link before WLAN
+ boot
+
+A stalled ROM probe received 15 controller dump events while CTS
+blocked TX. Set the K90 pin biases before BT_EN, stop both GENI
+sequencers and verify the reset before retrying the handshake.
+Keep firmware downloads asynchronous and never pulse BT_EN from
+the late PCIe entry point.
+
+Tested: five Bluetooth host suites and ARM64 build passed.
+K90 forced recovered a natural TX timeout; pins and pinsb booted
+on the first attempt with no UART overruns. Wi-Fi stayed usable.
+Refs: P6, S11
+
+(cherry picked from commit 9ff16cf344f19020bf01c7431c13b2294fd13714)
+---
+ tools/tests/test-bt-startup-event.py          | 32 ++++++++-
+ tools/tests/test-bt-startup-state.py          | 40 +++++++++--
+ tools/tests/test-bt-uart-fifo.py              | 54 ++++++++++++---
+ xnu/files/bsd/dev/annibale/annibale_bt_hci.c  | 65 +++++++++++-------
+ .../bsd/dev/annibale/annibale_bt_private.h    |  1 +
+ xnu/files/bsd/dev/annibale/annibale_bt_uart.c | 66 ++++++++++++++-----
+ xnu/files/bsd/dev/mhi/mhi_pcie.c              |  2 +-
+ xnu/files/bsd/dev/mhi/mhi_pcie_fw.c           |  2 +-
+ xnu/files/bsd/dev/mhi/mhi_pcie_power.c        | 40 ++++++++---
+ xnu/files/bsd/dev/mhi/mhi_pcie_private.h      |  5 +-
+ 10 files changed, 241 insertions(+), 66 deletions(-)
+
+diff --git a/tools/tests/test-bt-startup-event.py b/tools/tests/test-bt-startup-event.py
+index cb18926..3de154a 100644
+--- a/tools/tests/test-bt-startup-event.py
++++ b/tools/tests/test-bt-startup-event.py
+@@ -11,6 +11,7 @@ STUBS = r"""
+ #include <assert.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ #define H4_EVENT 4
+@@ -20,7 +21,8 @@ STUBS = r"""
+ #define BT_UART_RX_BYTES 4096
+ #define NSEC_PER_MSEC 1000000
+ #define NSEC_PER_USEC 1000
+-#define bt_say(...) ((void)0)
++static char message[256];
++#define bt_say(...) ((void)snprintf(message, sizeof(message), __VA_ARGS__))
+ #define annibale_bt_hex(...) ((void)0)
+ 
+ static uint8_t buffer[BT_UART_RX_BYTES], later[BT_UART_RX_BYTES];
+@@ -50,7 +52,32 @@ static bool annibale_bt_uart_write(const uint8_t *data, uint32_t n) {
+ }
+ """
+ TEST = r"""
++static void check_report(void) {
++    const uint8_t stream[] = {
++        4, 0xff, 8, 0, 0, 4, 0xff, 5, 1, 8, 0,
++        4, 0xff, 5, 1, 8, 0x12, 1, 0,
++        4, 0xff, 5, 1, 8, 0xff, 0xff, 0,
++        4, 0xff, 246, 1, 8, 0, 0, 0
++    };
++    memcpy(buffer, stream, sizeof(stream));
++    for (unsigned split = 0; split <= sizeof(stream); split++) {
++        available = split;
++        report_rom_events();
++        assert(available == split && !memcmp(buffer, stream, sizeof(stream)));
++        unsigned events = (split >= 11) + (split >= 19) + (split >= 27);
++        char expected[256];
++        snprintf(expected, sizeof(expected), "bt: ROM RX events=%u vendor=%u qca-dump=%u first-seq=%u last-seq=%u unparsed=%u\n",
++                 events, events, events ? events - 1 : 0, events >= 2 ? 274 : 0,
++                 events == 3 ? 65535 : events == 2 ? 274 : 0, split - (events ? 3 + 8 * events : 0));
++        assert(!strcmp(message, expected));
++    }
++    buffer[0] = 2;
++    report_rom_events();
++    assert(strstr(message, "events=0 vendor=0 qca-dump=0"));
++}
++
+ int main(void) {
++    check_report();
+     uint8_t vendor[258] = {4, 0xff}, reply[] = {4, 0x0e, 4, 1, 0x00, 0xfc, 0};
+     uint8_t out[260];
+     const uint8_t lengths[] = {0, 198, 246, 255};
+@@ -93,7 +120,8 @@ def function(source, signature):
+ source = SOURCE.read_text()
+ parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
+          function(source, "static uint32_t\nhci_event("),
+-         function(source, "static void\ndiscard_startup_rx("), TEST]
++         function(source, "static void\ndiscard_startup_rx("),
++         function(source, "static void\nreport_rom_events("), TEST]
+ with tempfile.TemporaryDirectory() as directory:
+     cfile = Path(directory) / "startup.c"
+     binary = cfile.with_suffix("")
+diff --git a/tools/tests/test-bt-startup-state.py b/tools/tests/test-bt-startup-state.py
+index 91fdbcd..9be9c77 100644
+--- a/tools/tests/test-bt-startup-state.py
++++ b/tools/tests/test-bt-startup-state.py
+@@ -34,6 +34,29 @@ struct proc;
+ static int bt_serving, bt_ended, bt_kctl_up;
+ static unsigned bt_kctl_unit, bt_opens, creates, waits, runs;
+ static bool allocation_ok, bringup_ok;
++static bool before_wlan, power_ok;
++static unsigned queries, resets, success_at, uart_opens, configurations;
++static bool annibale_bt_uart_open(void) {
++    assert(++uart_opens == 1);
++    return true;
++}
++static bool annibale_bt_uart_config(uint32_t sampling) {
++    assert(configurations == queries && sampling == (queries == (before_wlan ? 2u : 1u) ? 32u : 16u));
++    configurations++;
++    return true;
++}
++static bool annibale_bt_uart_reset(void) {
++    assert(before_wlan && ++resets == queries && !creates);
++    return power_ok;
++}
++static bool rom_version(const char *when) {
++    assert(!strcmp(when, "from ROM") && !creates);
++    return ++queries == success_at;
++}
++static void report_rom_events(void) {}
++static void annibale_bt_uart_status(const char *when) { (void)when; }
++static void discard_startup_rx(void) {}
++static unsigned annibale_bt_uart_poll(void) { return 0; }
+ static int current_thread(void) {
+     return 1;
+ }
+@@ -73,13 +96,17 @@ static bool PE_parse_boot_argn(const char *key, uint32_t *v, unsigned size) {
+ CASES = r"""
+ static void *start(void *ctx) {
+     (void)ctx;
+-    annibale_bt_start();
++    annibale_bt_start(before_wlan);
+     return NULL;
+ }
+ int main(int argc, char **argv) {
+     assert(argc == 2);
+     allocation_ok = strcmp(argv[1], "allocation-failure") != 0;
+-    bringup_ok = !strcmp(argv[1], "success");
++    before_wlan = strcmp(argv[1], "late") != 0;
++    power_ok = strcmp(argv[1], "reset-failure") != 0;
++    success_at = !strcmp(argv[1], "recover") ? 2 : !strcmp(argv[1], "fallback") ? 3 :
++                 !strcmp(argv[1], "rom-failure") || !before_wlan || !power_ok ? 0 : 1;
++    bringup_ok = success_at && allocation_ok && strcmp(argv[1], "download-failure");
+     pthread_t p[32];
+     for (unsigned i = 0; i < 32; i++) {
+         assert(!pthread_create(&p[i], NULL, start, NULL));
+@@ -87,13 +114,16 @@ int main(int argc, char **argv) {
+     for (unsigned i = 0; i < 32; i++) {
+         assert(!pthread_join(p[i], NULL));
+     }
++    assert(uart_opens == 1 && queries == (success_at ? success_at : !power_ok ? 1u : before_wlan ? 3u : 2u));
++    assert(resets == (!power_ok ? 1u : before_wlan ? queries - 1 : 0u) && waits == 50 * queries);
++    waits = 0;
+     void *ctx = NULL;
+     struct sockaddr_ctl addr = {8};
+     int err = bt_kctl_connect(0, &addr, &ctx);
+     int open_err = bt_dev_open(0, 0, 0, NULL);
+     printf("%s workers=%u executed=%u ready=%u ended=%u connect=%d open=%d up=%d waits_ms=%u\n",
+            argv[1], creates, runs, bt_serving, bt_ended, err, open_err, bt_kctl_up, waits);
+-    assert(creates == 1 && runs == (unsigned)allocation_ok);
++    assert(creates == !!success_at && runs == (success_at && allocation_ok));
+     assert(bt_serving == (int)bringup_ok);
+     assert((err == 0) == bringup_ok && (open_err == 0) == bringup_ok);
+     assert(bt_ended == !bringup_ok && bt_kctl_up == bringup_ok && waits == 0);
+@@ -104,6 +134,7 @@ int main(int argc, char **argv) {
+ hci = (DRIVERS / "annibale_bt_hci.c").read_text()
+ ios = (DRIVERS / "annibale_bt_ios.c").read_text()
+ functions = [
++    definition(hci, "rom_answers"),
+     definition(ios, "annibale_bt_ios_ended"),
+     definition(hci, "bt_thread"),
+     definition(hci, "annibale_bt_start"),
+@@ -117,5 +148,6 @@ with tempfile.TemporaryDirectory(prefix="bt-startup-state-") as tmp:
+     src.write_text("\n".join([STUBS, *functions, CASES]))
+     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                     "-pthread", str(src), "-o", str(exe)], check=True)
+-    for scenario in ("allocation-failure", "rom-failure", "success"):
++    for scenario in ("allocation-failure", "rom-failure", "download-failure", "reset-failure",
++                     "success", "recover", "fallback", "late"):
+         subprocess.run([str(exe), scenario], check=True, timeout=10)
+diff --git a/tools/tests/test-bt-uart-fifo.py b/tools/tests/test-bt-uart-fifo.py
+index efd894f..ce537a1 100644
+--- a/tools/tests/test-bt-uart-fifo.py
++++ b/tools/tests/test-bt-uart-fifo.py
+@@ -23,7 +23,7 @@ stub = r"""
+ """
+ model = r"""
+ typedef uintptr_t vm_offset_t;
+-static const uintptr_t se = 0x10000, gcc = 0x80000;
++static const uintptr_t se = 0x10000, gcc = 0x80000, tlmm = 0x20000;
+ static uint32_t rcg[64], rcg_writes, clock_writes, live_clock_writes;
+ static bool update_stuck;
+ static uint32_t reg[1024], rx_len, rx_fifo_overruns, pops, starts, fifo_word;
+@@ -35,6 +35,17 @@ static uint32_t uart_oversampling = 16, se_hz = 7372800, se_clock_select, curren
+ static uint32_t stuck_mask, config_writes, commands, aborts;
+ static uint64_t ticks = 1;
+ static bool emulate_timeout;
++static bool uart_pins = true, reset_ok, drain_fifo;
++static unsigned resets;
++static void annibale_bt_uart_status(const char *when);
++static void pins(vm_offset_t base, bool enabled) {
++    assert(base == tlmm && enabled != uart_pins && !(reg[SE_GENI_STATUS / 4] & (GENI_M_ACTIVE | GENI_S_ACTIVE)));
++    uart_pins = enabled;
++}
++static bool mhi_pcie_reset_bt(void) {
++    assert(!uart_pins && !resets++);
++    return reset_ok;
++}
+ static unsigned ios_reads, payload_writes, log_count;
+ static char messages[16][256];
+ static void us(unsigned n) { ticks += (uint64_t)n * 1000; }
+@@ -57,6 +68,10 @@ static uint32_t rd(uintptr_t addr) {
+         ios_reads++;
+     }
+     if (off == SE_GENI_RX_FIFO) {
++        if (drain_fifo) {
++            assert(!uart_pins && (reg[SE_GENI_RX_FIFO_STATUS / 4] & 0x1ffffffu));
++            reg[SE_GENI_RX_FIFO_STATUS / 4]--;
++        }
+         pops++;
+         return fifo_word;
+     }
+@@ -190,6 +205,19 @@ int main(int argc, char **argv) {
+         assert(annibale_bt_uart_poll() == 0);
+         assert(starts == 1 && rx_fifo_overruns == 1);
+         assert(annibale_bt_uart_poll() == 0 && starts == 1 && rx_fifo_overruns == 1);
++    } else if (!strncmp(argv[1], "reset-", 6)) {
++        reg[SE_GENI_STATUS / 4] = GENI_M_ACTIVE | GENI_S_ACTIVE;
++        stuck_mask = !strcmp(argv[1], "reset-m") ? GENI_M_ACTIVE : !strcmp(argv[1], "reset-s") ? GENI_S_ACTIVE : 0;
++        reg[SE_HW_PARAM_1 / 4] = 48u << 16;
++        reg[SE_GENI_RX_FIFO_STATUS / 4] = 0x9000002f;
++        reg[SE_GENI_TX_FIFO_STATUS / 4] = !strcmp(argv[1], "reset-tx");
++        rx_len = 4093;
++        reset_ok = strcmp(argv[1], "reset-power") != 0;
++        drain_fifo = strcmp(argv[1], "reset-rx") != 0;
++        assert(annibale_bt_uart_reset() == !strcmp(argv[1], "reset-ok"));
++        assert(uart_pins && resets == !stuck_mask && !starts);
++        assert(pops == (stuck_mask ? 0u : drain_fifo ? 47u : 48u));
++        assert(rx_len == (stuck_mask ? 4093u : 0u));
+     } else if (!strcmp(argv[1], "busy-tx")) {
+         const uint8_t version[] = {1, 0, 0xfc, 1, 0x19};
+         const uint8_t reset[] = {1, 3, 0x0c, 0};
+@@ -215,25 +243,30 @@ int main(int argc, char **argv) {
+         assert(ticks == (stuck_mask ? 2000001u : 1u));
+     } else if (!strcmp(argv[1], "trace")) {
+         uint8_t command[] = {1, 0, 0xfc, 1, 0x19};
+-        trace_next_rom_tx = true;
++        assert(annibale_bt_uart_config(16));
+         emulate_timeout = true;
+         rx_len = 4093;
+         assert(!annibale_bt_uart_write(command, sizeof(command)));
+-        assert(!trace_next_rom_tx && !tracing_rom_tx && ios_reads == 3 && payload_writes == 2);
++        assert(!trace_next_rom_tx && !tracing_rom_tx && ios_reads == 6 && payload_writes == 2);
++        assert(rom_tx_samples[ROM_RX_START].seen && rom_tx_samples[ROM_TX_QUEUED].ios == 2);
+         assert(rom_tx_samples[ROM_BEFORE_TX].ios == 0 && rom_tx_samples[ROM_RX_NO_ROOM].ios == 2);
+         assert(rom_tx_samples[ROM_RX_NO_ROOM].rx_fifo == 0x9000002f);
+         assert(rom_tx_samples[ROM_TX_DEADLINE].status & GENI_M_ACTIVE);
+         assert(rom_tx_samples[ROM_RX_NO_ROOM].ticks < rom_tx_samples[ROM_TX_DEADLINE].ticks);
+-        unsigned first = log_count - 3;
++        assert(rom_tx_samples[ROM_TX_STOPPED].seen && !(rom_tx_samples[ROM_TX_STOPPED].status & GENI_M_ACTIVE));
++        unsigned first = log_count - 5;
++        assert(strstr(messages[first-1], "ROM TX rx-start"));
+         assert(strstr(messages[first], "ROM TX before-tx") && strstr(messages[first], "cts=1"));
+-        assert(strstr(messages[first+1], "ROM TX rx-no-room") && strstr(messages[first+1], "cts=0"));
+-        assert(strstr(messages[first+2], "ROM TX tx-deadline") && strstr(messages[first+2], "buffered=4093"));
++        assert(strstr(messages[first+1], "ROM TX tx-queued") && strstr(messages[first+1], "cts=0"));
++        assert(strstr(messages[first+2], "ROM TX rx-no-room") && strstr(messages[first+2], "cts=0"));
++        assert(strstr(messages[first+3], "ROM TX tx-deadline") && strstr(messages[first+3], "buffered=4093"));
++        assert(strstr(messages[first+4], "ROM TX tx-stopped"));
+         emulate_timeout = false;
+-        assert(annibale_bt_uart_write(command, sizeof(command)) && ios_reads == 3);
+-        assert(log_count == first+3 && payload_writes == 4);
+-        trace_next_rom_tx = true;
++        assert(annibale_bt_uart_write(command, sizeof(command)) && ios_reads == 6);
++        assert(log_count == first+5 && payload_writes == 4);
++        assert(annibale_bt_uart_config(32));
+         assert(annibale_bt_uart_write(command, sizeof(command)));
+-        assert(log_count == first+4 && ios_reads == 4 && payload_writes == 6);
++        assert(log_count == first+7 && ios_reads == 9 && payload_writes == 6);
+         assert(!rom_tx_samples[ROM_RX_NO_ROOM].seen && !rom_tx_samples[ROM_TX_DEADLINE].seen);
+     } else {
+         for (unsigned room = 1; room <= 3; room++) {
+@@ -276,6 +309,7 @@ with tempfile.TemporaryDirectory() as tmp:
+                     str(unit), "-o", str(exe)], check=True)
+     failures = []
+     checks = ["cancel", "tail", "trace", "busy-tx", "configure-m", "configure-s", "configure-idle"]
++    checks.extend("reset-" + case for case in ("ok", "m", "s", "power", "rx", "tx"))
+     for rate in (115200, 3000000):
+         for dfs, statuses in ((0, (0, 1, 2, 4, 5)), (1, (0, 1, 2, 3, 5))):
+             for status in statuses:
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bt_hci.c b/xnu/files/bsd/dev/annibale/annibale_bt_hci.c
+index 894aa4f..d435f15 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_bt_hci.c
++++ b/xnu/files/bsd/dev/annibale/annibale_bt_hci.c
+@@ -549,17 +549,44 @@ discard_startup_rx(void)
+ 	}
+ }
+ 
+-/* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
+-static bool
+-rom_answers(void)
++static void
++report_rom_events(void)
+ {
+-	static const uint32_t oversampling[2] = { 16, 32 };
++	uint32_t have, used = 0, events = 0, vendors = 0, dumps = 0, first_seq = 0, last_seq = 0;
++	const uint8_t *rx = annibale_bt_uart_rx(&have);
+ 
+-	for (unsigned i = 0; i < 2; i++) {
+-		uint8_t ev[64];
+-		uint32_t n;
++	while (have - used >= 3 && rx[used] == H4_EVENT) {
++		const uint8_t *event = rx + used;
++		uint32_t size = 3u + event[2];
++		if (size > have - used) {
++			break;
++		}
++		if (event[1] == 0xff) {
++			vendors++;
++			if (size >= 8 && event[3] == 1 && event[4] == 8) {
++				last_seq = event[5] | (uint32_t)event[6] << 8;
++				if (dumps++ == 0) {
++					first_seq = last_seq;
++				}
++			}
++		}
++		events++;
++		used += size;
++	}
++	bt_say("bt: ROM RX events=%u vendor=%u qca-dump=%u first-seq=%u last-seq=%u unparsed=%u\n",
++	    events, vendors, dumps, first_seq, last_seq, have - used);
++}
+ 
+-		if (!annibale_bt_uart_config(oversampling[i])) {
++/* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
++static bool
++rom_answers(bool before_wlan_firmware)
++{
++	const unsigned last = before_wlan_firmware ? 2 : 1;
++	for (unsigned attempt = 0; attempt <= last; attempt++) {
++		if (attempt != 0 && before_wlan_firmware && !annibale_bt_uart_reset()) {
++			return false;
++		}
++		if (!annibale_bt_uart_config(attempt == last ? 32 : 16)) {
+ 			return false;
+ 		}
+ 		ms(50);
+@@ -568,11 +595,7 @@ rom_answers(void)
+ 		if (rom_version("from ROM")) {
+ 			return true;
+ 		}
+-		/* whether anything at all comes back: an HCI Reset is answered by any HCI controller */
+-		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), 500);
+-		if (n) {
+-			annibale_bt_hex("HCI Reset answer", ev, n);
+-		}
++		report_rom_events();
+ 		annibale_bt_uart_status("after no version");
+ 	}
+ 	bt_say("bt: stop: rom: no version answer at oversampling 16 or 32\n");
+@@ -614,14 +637,6 @@ bring_up(uint32_t steps)
+ 	uint32_t n, manufacturer = 0, devices;
+ 	static const uint8_t logging_off[2] = { 0x14, 0x00 };
+ 
+-	if (!annibale_bt_uart_open() || steps < 2) {
+-		bt_say("bt: end after step 1\n");
+-		return;
+-	}
+-	if (!rom_answers() || steps < 3) {
+-		bt_say("bt: end after step 2\n");
+-		return;
+-	}
+ 	if (!select_download_rate()) {
+ 		return;
+ 	}
+@@ -691,7 +706,7 @@ bt_thread(void *parameter, __unused wait_result_t result)
+ }
+ 
+ void
+-annibale_bt_start(void)
++annibale_bt_start(bool before_wlan_firmware)
+ {
+ 	static int bt_started;
+ 	uint32_t steps = 0, bt_en = 0;
+@@ -715,6 +730,12 @@ annibale_bt_start(void)
+ 		steps = 4;
+ 	}
+ 	bt_say("bt: start: steps 1 to %u on SE14\n", steps);
++	if (!annibale_bt_uart_open() || steps < 2 || !rom_answers(before_wlan_firmware) || steps < 3) {
++		if (steps >= 4) {
++			annibale_bt_ios_ended();
++		}
++		return;
++	}
+ 	kern_return_t error = kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread);
+ 	if (error == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bt_private.h b/xnu/files/bsd/dev/annibale/annibale_bt_private.h
+index 0de0f4c..05f3b35 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_bt_private.h
++++ b/xnu/files/bsd/dev/annibale/annibale_bt_private.h
+@@ -21,6 +21,7 @@
+ 
+ /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
+ bool annibale_bt_uart_open(void);
++bool annibale_bt_uart_reset(void);
+ /* 8N1, RTS/CTS flow control, BT_BAUD at that oversampling (16 or 32); the receiver started, the buffer emptied */
+ bool annibale_bt_uart_config(uint32_t oversampling);
+ /* dynamic baud rate switch (115200 <-> 3000000): reconfigures S6 RCG clock & GENI dividers */
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bt_uart.c b/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
+index ad96ea1..71fcdc2 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
++++ b/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
+@@ -42,8 +42,9 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
+ #define TLMM_PHYS               0x0f100000UL
+ #define PIN_FIRST               24
+ #define PIN_COUNT               4
+-#define PIN_CTL(p)              (tlmm + 0x1000UL * ((p) - PIN_FIRST))
++#define PIN_CTL(p)              (base + 0x1000UL * ((p) - PIN_FIRST))
+ #define PIN_FUNC1               (1u << 2)
++#define PIN_PULL_DOWN           1u
+ #define PIN_PULL_UP             3u
+ #define PIN_EGPIO               (1u << 11)      /* an eGPIO pad: bit 12 hands it to the application processor */
+ #define PIN_EGPIO_OURS          (1u << 12)
+@@ -128,7 +129,7 @@ static uint8_t rx_buf[BT_UART_RX_BYTES];
+ static uint32_t rx_len;
+ 
+ /* uart_config is only called for the ROM probe. Its first TX runs on the boot thread, before IRQ attach. */
+-enum rom_tx_point { ROM_BEFORE_TX, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_POINTS };
++enum rom_tx_point { ROM_RX_START, ROM_BEFORE_TX, ROM_TX_QUEUED, ROM_RX_NO_ROOM, ROM_TX_DEADLINE, ROM_TX_STOPPED, ROM_TX_POINTS };
+ static bool trace_next_rom_tx, tracing_rom_tx;
+ static struct rom_tx_sample {
+ 	bool seen;
+@@ -140,7 +141,7 @@ static void
+ sample_rom_tx(enum rom_tx_point point)
+ {
+ 	struct rom_tx_sample *s = &rom_tx_samples[point];
+-	if (!tracing_rom_tx || s->seen) {
++	if ((!tracing_rom_tx && point != ROM_RX_START) || s->seen) {
+ 		return;
+ 	}
+ 	s->seen = true;
+@@ -242,26 +243,29 @@ clock_rate(void)
+ }
+ 
+ static void
+-pins(void)
++pins(vm_offset_t base, bool uart)
+ {
+-	static const uint32_t config[PIN_COUNT] = {
+-		PIN_FUNC1,                      /* 24 CTS */
+-		PIN_FUNC1,                      /* 25 RFR */
+-		PIN_FUNC1 | PIN_PULL_UP,        /* 26 TX */
+-		PIN_FUNC1 | PIN_PULL_UP,        /* 27 RX */
+-	};
++	static const uint32_t parked[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, PIN_PULL_DOWN };
++	static const uint32_t active[PIN_COUNT] = { 0, PIN_PULL_DOWN, PIN_PULL_UP, 0 };
+ 	uint32_t before[PIN_COUNT];
+ 
+ 	for (unsigned i = 0; i < PIN_COUNT; i++) {
+ 		vm_offset_t ctl = PIN_CTL(PIN_FIRST + i);
+ 
+ 		before[i] = rd(ctl);
+-		wr(ctl, config[i] | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
++		uint32_t mode = uart ? PIN_FUNC1 | active[i] : parked[i];
++		wr(ctl, mode | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
+ 	}
+ 	bt_say("bt: pins: GPIO24-27 %#x %#x %#x %#x -> %#x %#x %#x %#x\n", before[0], before[1], before[2], before[3],
+ 	    rd(PIN_CTL(24)), rd(PIN_CTL(25)), rd(PIN_CTL(26)), rd(PIN_CTL(27)));
+ }
+ 
++void
++annibale_bt_uart_park(vm_offset_t tlmm_base)
++{
++	pins(tlmm_base + 0x1000UL * PIN_FIRST, false);
++}
++
+ #define SE14_GIC_SPI_ID 0x1cdu
+ #define SE14_GIC_INTID  (32u + SE14_GIC_SPI_ID)
+ 
+@@ -312,7 +316,7 @@ annibale_bt_uart_open(void)
+ 		bt_say("bt: stop: clock: s6 branch stays off (%#x)\n", rd(gcc + GCC_QUP2_S6_CBCR));
+ 		return false;
+ 	}
+-	pins();
++	pins(tlmm, true);
+ 	return true;
+ }
+ 
+@@ -348,6 +352,31 @@ stop_uart_commands(void)
+ 	return true;
+ }
+ 
++bool
++annibale_bt_uart_reset(void)
++{
++	if (!stop_uart_commands()) {
++		return false;
++	}
++	pins(tlmm, false);
++	bool reset = mhi_pcie_reset_bt();
++	uint32_t depth = rd(se + SE_HW_PARAM_1) >> 16 & 0x3f;
++	uint32_t drained = 0;
++	while (drained < depth && (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu)) {
++		(void)rd(se + SE_GENI_RX_FIFO);
++		drained++;
++	}
++	rx_len = 0;
++	pins(tlmm, true);
++	bt_say("bt: ROM reset drained %u RX words\n", drained);
++	if (!reset || (rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) ||
++	    (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu)) {
++		annibale_bt_uart_status("reset failed");
++		return false;
++	}
++	return true;
++}
++
+ /* geni_se_config_packing vectors for 8-bit characters, LSB first. At 3 Mbaud the
+  * last 1-3 bytes can stay in a four-character RX word until another event arrives. */
+ static void
+@@ -408,6 +437,8 @@ annibale_bt_uart_config(uint32_t oversampling)
+ 	wr(se + SE_GENI_S_CLK_CFG, divider << 4 | 1);
+ 	wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+ 	rx_len = 0;
++	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
++	sample_rom_tx(ROM_RX_START);
+ 	trace_next_rom_tx = true;
+ 	uart_oversampling = oversampling;
+ 	current_baud = BT_BAUD;
+@@ -624,6 +655,7 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
+ 		}
+ 		wr(se + SE_GENI_TX_FIFO, word);
+ 	}
++	sample_rom_tx(ROM_TX_QUEUED);
+ 	for (int t = 0;; t++) {
+ 		if (rd(se + SE_GENI_M_IRQ_STATUS) & CMD_DONE) {
+ 			wr(se + SE_GENI_M_IRQ_CLEAR, CMD_DONE);
+@@ -655,20 +687,24 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
+ bool
+ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
+ {
+-	static const char *const points[ROM_TX_POINTS] = { "before-tx", "rx-no-room", "tx-deadline" };
++	static const char *const points[ROM_TX_POINTS] = {
++		"rx-start", "before-tx", "tx-queued", "rx-no-room", "tx-deadline", "tx-stopped"
++	};
+ 
+ 	if (!trace_next_rom_tx) {
+ 		return uart_fifo_write(data, length);
+ 	}
+ 	trace_next_rom_tx = false;
+-	memset(rom_tx_samples, 0, sizeof(rom_tx_samples));
+ 	tracing_rom_tx = true;
+ 	sample_rom_tx(ROM_BEFORE_TX);
+ 	bool sent = uart_fifo_write(data, length);
++	if (!sent) {
++		sample_rom_tx(ROM_TX_STOPPED);
++	}
+ 	tracing_rom_tx = false;
+ 	for (unsigned i = 0; i < ROM_TX_POINTS; i++) {
+ 		const struct rom_tx_sample *s = &rom_tx_samples[i];
+-		if (s->seen) {
++		if (s->seen && (!sent || i == ROM_BEFORE_TX)) {
+ 			bt_say("bt: ROM TX %s ticks=%llu os=%u cts=%u status=%#x tx=%#x rx=%#x mi=%#x si=%#x buffered=%u\n",
+ 			    points[i], (unsigned long long)s->ticks, uart_oversampling, (s->ios & (1u << 1)) == 0,
+ 			    s->status, s->tx_fifo, s->rx_fifo, s->m_irq, s->s_irq, s->buffered);
+diff --git a/xnu/files/bsd/dev/mhi/mhi_pcie.c b/xnu/files/bsd/dev/mhi/mhi_pcie.c
+index a7fabe8..ec206e5 100644
+--- a/xnu/files/bsd/dev/mhi/mhi_pcie.c
++++ b/xnu/files/bsd/dev/mhi/mhi_pcie.c
+@@ -1132,7 +1132,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
+ 
+ out:
+ 	if (power && readable) {
+-		annibale_bt_start();
++		annibale_bt_start(false);
+ 	}
+ 	printf("pcie: the survey is over: %s%s; %s\n",
+ 	    link_up ? "the link is up" : "the link is down", ep_alive ? " and the card identified itself" : "",
+diff --git a/xnu/files/bsd/dev/mhi/mhi_pcie_fw.c b/xnu/files/bsd/dev/mhi/mhi_pcie_fw.c
+index 6abdbdd..ba03067 100644
+--- a/xnu/files/bsd/dev/mhi/mhi_pcie_fw.c
++++ b/xnu/files/bsd/dev/mhi/mhi_pcie_fw.c
+@@ -357,7 +357,7 @@ card_power_up(void)
+ 	ms(10);
+ 	printf("pcie: step 7: after the MHI reset: status %#x, execution environment %u\n", rd(bar + 0x48),
+ 	    rd(bar + rd(bar + 0x28) + 0x28));
+-	annibale_bt_start();
++	annibale_bt_start(true);
+ }
+ 
+ /* ASPM off while it loads; MSI on, its writes landing in SINK (UniXNU endpointLinkSetup) */
+diff --git a/xnu/files/bsd/dev/mhi/mhi_pcie_power.c b/xnu/files/bsd/dev/mhi/mhi_pcie_power.c
+index 5be56b0..ee00377 100644
+--- a/xnu/files/bsd/dev/mhi/mhi_pcie_power.c
++++ b/xnu/files/bsd/dev/mhi/mhi_pcie_power.c
+@@ -402,7 +402,7 @@ spmi_wait(vm_offset_t channel)
+ 	return status;
+ }
+ 
+-static void
++static bool
+ pmic_gpio_read(const struct pmic_gpio *pin, vm_offset_t obsrv, uint32_t channel, const char *when)
+ {
+ 	uint32_t status, data[2];
+@@ -416,10 +416,20 @@ pmic_gpio_read(const struct pmic_gpio *pin, vm_offset_t obsrv, uint32_t channel,
+ 	printf("pcie: power: %s %s, channel %u, status %#x: MODE_CTL %#x, DIG_VIN_CTL %#x, DIG_PULL_CTL %#x, "
+ 	    "DIG_OUT_SOURCE_CTL %#x, EN_CTL %#x\n", pin->name, when, channel, status, data[0] & 0xff, data[0] >> 8 & 0xff,
+ 	    data[0] >> 16 & 0xff, data[1] & 0xff, data[1] >> 16 & 0xff);
++	if ((status & 0xf) != 1) {
++		return false;
++	}
++	for (unsigned index = 0; index < sizeof(pin->writes) / sizeof(pin->writes[0]); index++) {
++		unsigned offset = pin->writes[index][0] - 0x40;
++		if ((uint8_t)(data[offset / 4] >> (8 * (offset % 4))) != pin->writes[index][1]) {
++			return false;
++		}
++	}
++	return true;
+ }
+ 
+ /* Read the pin, and with `set` configure it as `writes` says and read it again. */
+-static void
++static bool
+ pmic_gpio(const struct pmic_gpio *pin, bool set)
+ {
+ 	static vm_offset_t core, cnfg, obsrv;
+@@ -432,7 +442,7 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
+ 		obsrv = ml_io_map(ARB_OBSRV_PHYS, ARB_OBSRV_SIZE);
+ 	}
+ 	if (core == 0 || cnfg == 0 || obsrv == 0) {
+-		return;
++		return false;
+ 	}
+ 	for (channel = 0; channel < (ARB_CORE_SIZE - 0x2000) / 4; channel++) {
+ 		if ((rd(core + 0x2000 + 4 * channel) >> 8 & 0xfff) == pin->ppid) {
+@@ -441,16 +451,16 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
+ 	}
+ 	if (channel == (ARB_CORE_SIZE - 0x2000) / 4) {
+ 		printf("pcie: power: %s has no channel on the arbiter\n", pin->name);
+-		return;
++		return false;
+ 	}
+-	pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as found");
++	bool matched = pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as found");
+ 	if (!set) {
+-		return;
++		return matched;
+ 	}
+ 	if ((rd(cnfg + 4 * channel) & 7) != 0 || (out = ml_io_map(ARB_CHNLS_PHYS + 0x1000UL * channel, 0x1000)) == 0) {
+ 		printf("pcie: power: %s: channel %u is written by system %u; not set\n", pin->name, channel,
+ 		    rd(cnfg + 4 * channel) & 7);
+-		return;
++		return false;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(pin->writes) / sizeof(pin->writes[0]); i++) {
+ 		annibale_spmi_lock();
+@@ -461,10 +471,21 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
+ 		if ((status & 0xf) != 1) {
+ 			printf("pcie: power: %s: the write of %#x to register %#x ended with status %#x\n", pin->name,
+ 			    pin->writes[i][1], pin->writes[i][0], status);
+-			return;
++			return false;
+ 		}
+ 	}
+-	pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as set");
++	return pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as set");
++}
++
++bool
++mhi_pcie_reset_bt(void)
++{
++	bool low = pmic_gpio(&bt_en_pin_low, true);
++	delay_for_interval(100, NSEC_PER_MSEC);
++	bool high = pmic_gpio(&bt_en_pin, true);
++	delay_for_interval(60, NSEC_PER_MSEC);
++	printf("bt: BT_EN reset verified low=%u high=%u\n", low, high);
++	return low && high;
+ }
+ 
+ /* ---- B, H, J: pins ------------------------------------------------------------------------------ */
+@@ -722,6 +743,7 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
+ 		if (bt_en != 0) {
+ 			/* Pulse BT_EN low before WLAN_EN so warm reboots reset WCN7850 BT back to ROM 115200. */
+ 			pmic_gpio(&bt_en_pin_low, true);
++			annibale_bt_uart_park(w->tlmm);
+ 			delay_for_interval(20, NSEC_PER_MSEC);
+ 			pmic_gpio(&bt_en_pin, true);
+ 		} else {
+diff --git a/xnu/files/bsd/dev/mhi/mhi_pcie_private.h b/xnu/files/bsd/dev/mhi/mhi_pcie_private.h
+index 98815f4..94e4f14 100644
+--- a/xnu/files/bsd/dev/mhi/mhi_pcie_private.h
++++ b/xnu/files/bsd/dev/mhi/mhi_pcie_private.h
+@@ -29,8 +29,9 @@ bool mhi_pcie_ipcr(void);
+ void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
+ void mhi_pcie_wlfw(void);
+ void mhi_pcie_wake(void);
+-/* boot-arg bt=N: the chip's Bluetooth half over SE14 in a thread of its own (annibale_bt_hci.c), once powered */
+-void annibale_bt_start(void);
++void annibale_bt_uart_park(vm_offset_t tlmm_base);
++void annibale_bt_start(bool before_wlan_firmware);
++bool mhi_pcie_reset_bt(void);
+ void annibale_bt_ios_early(void);
+ 
+ /* step 10: the card for the Wi-Fi driver (annibale_lx.c), set up by mhi_pcie.c when pcie=10 starts it */

@@ -1,30 +1,29 @@
-# 固件与镜像（版权/体积，不入库）
-*.ipsw
-*.img
-*.mbn
-*.bin
-*.fw
-*.apfs
-firmware/
-fw-gpu/
-fw-assemble/
-super.img
-
-# 内核与 loader 二进制产物
-kernel-run88*
-hakios-kernel*
-mach.development*
-*.o
-BUILD/
-
-# 真机日志大文件与截图
+# 运行产物、日志、镜像与本地工作区
+out/
 logs/
-*shots/
-*.png
-*.mp4
-run*-log-t*.txt
-
-# 本地环境
+*.log
 .DS_Store
-*.pyc
 __pycache__/
+*.pyc
+
+# Apple 系统文件、厂商固件、成品镜像（不分发）
+*.ipsw
+*.dmg
+*.apfs
+*.img
+firmware/
+fw/
+ios26-iPhone18_2/
+ipsw-*/
+rootfs/
+
+# 本地凭据与配置
+.env
+.env.*
+*.env
+*.p12
+*.pem
+
+# 大体积分析中间产物
+/scratch/
+/tmp/

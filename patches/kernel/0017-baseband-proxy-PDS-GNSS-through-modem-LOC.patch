@@ -1,0 +1,2449 @@
+From f8b67d92525b0b0718e51f42fb25452054510a47 Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Tue, 22 Dec 2026 01:39:11 +0800
+Subject: [PATCH 17/23] baseband: proxy PDS GNSS through modem LOC
+
+V57 locationd selects CLEurekaController and claims QMI PDS service 6. The existing Annibale bridge only handled cellular services, while LOC service 16 already reaches the modem. Add a proxy that exposes PDS when MPSS LOC is available, forwards position and parsed measurements, and invalidates state on modem reset or service loss.
+
+Keep location data scoped to the owning IOKit client and preserve client generations. Add protocol and conversion fixtures, retain bounded diagnostics, and enlarge the loader log to 2 MiB with a 1.5 MiB ring so outdoor runs remain inspectable.
+
+Tested: 7 annibale-bb, 7 annibale-modem and 1 qrtr host tests pass. On device kernel-12377-gps-meas2-gps-meas2 produced 138 valid fixes with up to 24 satellites used, and CoreLocation showed a map fix with 7/14 m horizontal accuracy.
+Refs: P14
+(cherry picked from commit edd11d44479b2f39ddc6ed0f8e46aa129c79b634)
+---
+ .../tests/annibale-modem-loader-loc.fixture.c |   5 +-
+ tools/tests/test-annibale-bb-bridge.py        |   7 +-
+ tools/tests/test-annibale-bb-mux.py           |   3 +
+ .../tests/test-annibale-bb-pds-measurement.py |  77 ++
+ tools/tests/test-annibale-bb-pds-position.py  |  98 +++
+ tools/tests/test-annibale-bb-pds.py           | 137 ++++
+ tools/tests/test-annibale-bb-read.py          |   5 +-
+ tools/tests/test-annibale-modem-loader.py     |   3 +-
+ xnu/files/bsd/dev/annibale/annibale_bb_pds.h  |  66 ++
+ .../bsd/dev/annibale/annibale_bb_pds_wire.h   | 162 +++++
+ xnu/files/bsd/dev/annibale/annibale_bb_qmux.h |  33 +-
+ xnu/files/bsd/dev/annibale/annibale_modem.c   |  33 +-
+ .../dev/annibale/annibale_modem_loc_proxy.inc | 658 ++++++++++++++++++
+ .../bsd/dev/annibale/annibale_modem_send.inc  |  11 +-
+ .../bsd/dev/annibale/annibale_modem_svc.inc   |  20 +-
+ xnu/files/iokit/Kernel/AnnibaleBaseband.cpp   | 159 ++++-
+ .../iokit/Kernel/AnnibaleBasebandClients.inc  |  10 +-
+ .../iokit/Kernel/AnnibaleBasebandPds.inc      | 392 +++++++++++
+ xnu/files/osfmk/arm64/loader_return.c         |  30 +-
+ 19 files changed, 1836 insertions(+), 73 deletions(-)
+ create mode 100644 tools/tests/test-annibale-bb-pds-measurement.py
+ create mode 100644 tools/tests/test-annibale-bb-pds-position.py
+ create mode 100644 tools/tests/test-annibale-bb-pds.py
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_bb_pds.h
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_bb_pds_wire.h
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_modem_loc_proxy.inc
+ create mode 100644 xnu/files/iokit/Kernel/AnnibaleBasebandPds.inc
+
+diff --git a/tools/tests/annibale-modem-loader-loc.fixture.c b/tools/tests/annibale-modem-loader-loc.fixture.c
+index 2e31f55..894fcba 100644
+--- a/tools/tests/annibale-modem-loader-loc.fixture.c
++++ b/tools/tests/annibale-modem-loader-loc.fixture.c
+@@ -38,7 +38,8 @@
+         modem_loc_handle_rx(0x04u, 0u, 0x002bu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
+         modem_loc_handle_rx(0x04u, 0u, 0x002cu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
+ 
+-        char loc_st[128] = { 0 };
++        char loc_st[256] = { 0 };
+         modem_format_loc_status(loc_st, sizeof(loc_st), reg_ok, true);
+-        assert(strcmp(loc_st, "dms_mode=3 dms_err=58 uim_card=1 uim_err=0 loc_reg=1 loc_fb=1 loc_err=0 loc_rev=3 loc_sv=6 loc_eng=1 loc_fix=1") == 0);
++        assert(strcmp(loc_st, "dms_mode=3 dms_err=58 uim_card=1 uim_err=0 loc_reg=1 loc_fb=1 loc_err=0 loc_rev=3 loc_sv=6 loc_eng=1 loc_fix=1 "
++            "gnss_meas=0 gnss_sig=0 gnss_used=0 gnss_cn0_max=0 gnss_cn0_top4=0 gnss_seq=0") == 0);
+     }
+diff --git a/tools/tests/test-annibale-bb-bridge.py b/tools/tests/test-annibale-bb-bridge.py
+index f983a81..1a477eb 100644
+--- a/tools/tests/test-annibale-bb-bridge.py
++++ b/tools/tests/test-annibale-bb-bridge.py
+@@ -815,8 +815,9 @@ def check_shared_open_read(tmp):
+     clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
+     structs = cpp[cpp.index("struct bb_frame {"):cpp.index("struct bb_tx {")]
+     funcs = "\n".join(grab(cpp, n) for n in (
+-        "bb_push", "bb_pop", "bb_frame_ready", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
+-        "bb_finish_read", "bb_complete", "bb_detach_reads"))
++        "bb_push", "bb_pop", "bb_frame_current", "bb_frame_matches", "bb_frame_ready", "bb_take_frame", "bb_sahara_open",
++        "bb_host_write", "bb_owner_closed", "bb_copy_reference", "bb_is_async", "bb_reply", "bb_finish_read", "bb_complete",
++        "bb_detach_reads"))
+     read_m = grab(clients, "AppleBasebandPCIUserClient::read")
+     write_m = grab(clients, "AppleBasebandPCIUserClient::write")
+     close_m = grab(clients, "AppleBasebandPCIUserClient::cancelReads")
+@@ -886,7 +887,7 @@ static void thread_call_enter(thread_call_t) { assert(locked); scheduled = true;
+ static uint8_t bb_out[BB_FRAME_MAX];
+ static struct bbs_dev bb_sahara;
+ static uint64_t bb_images;
+-static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t) {}
++static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t, void *) {}
+ static unsigned stage_completions;
+ static void bb_sahara_stage_complete(void) {
+     IOLockLock(bb_lock);
+diff --git a/tools/tests/test-annibale-bb-mux.py b/tools/tests/test-annibale-bb-mux.py
+index 65ec6c3..75189ad 100644
+--- a/tools/tests/test-annibale-bb-mux.py
++++ b/tools/tests/test-annibale-bb-mux.py
+@@ -469,6 +469,7 @@ KERNEL_CASES = COMMON + r'''
+ static IOLock lock_object;
+ static bool ipa_ready_stub = true;
+ extern "C" bool annibale_ipa_data_ready(void) { return ipa_ready_stub; }
++extern "C" void annibale_pds_set_wanted(int, uint32_t) {}
+ static struct {
+     unsigned v4_calls, fam_calls;
+     uint8_t last_mux, last_ver;
+@@ -1135,6 +1136,8 @@ def main():
+     # the bridge source with its policy include in place; the mutations below named AnnibaleBaseband.cpp apply to both
+     bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text().replace(
+         '#include "AnnibaleBasebandPolicy.inc"\n', (IOKIT / "AnnibaleBasebandPolicy.inc").read_text())
++    bridge = bridge.replace(
++        '#include "AnnibaleBasebandPds.inc"\n', (IOKIT / "AnnibaleBasebandPds.inc").read_text())
+     bridge = bridge.replace('#include "AnnibaleBasebandRadio.inc"\n', (IOKIT / "AnnibaleBasebandRadio.inc").read_text())
+     with tempfile.TemporaryDirectory() as tmp:
+         if not build(tmp, DEV, bridge):
+diff --git a/tools/tests/test-annibale-bb-pds-measurement.py b/tools/tests/test-annibale-bb-pds-measurement.py
+new file mode 100644
+index 0000000..8dd2d03
+--- /dev/null
++++ b/tools/tests/test-annibale-bb-pds-measurement.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Host test for one PDS 0x91 parsed-measurement record."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++DEV = ROOT / "xnu/files/bsd/dev/annibale"
++
++SOURCE = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <string.h>
++#include "annibale_bb_pds_wire.h"
++
++static uint16_t rd16(const uint8_t *p) {
++    return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++static uint32_t rd32(const uint8_t *p) {
++    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint64_t rd64(const uint8_t *p) {
++    return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32;
++}
++
++int main(void) {
++    uint8_t record[101];
++    struct bb_pds_measurement measurement;
++
++    memset(&measurement, 0, sizeof(measurement));
++    measurement.svid = 201;
++    measurement.cn0 = 456;
++    measurement.sv_time_ms = 123456789;
++    measurement.sv_time_sub_ms = 0.25f;
++    measurement.sv_time_unc_ms = 0.01f;
++    measurement.doppler = -12.5f;
++    measurement.doppler_unc = 0.25f;
++    measurement.health = 1;
++    measurement.flags = BB_PDS_MEAS_CN0_VALID | BB_PDS_MEAS_CP_VALID;
++
++    assert(bb_pds_encode_measurement(&measurement, record) == 101);
++    assert(rd16(record) == 201);
++    assert((rd32(record + 2) & (1u << 10)) != 0);
++    assert(record[9] == 0 && record[10] == 0);
++    assert(record[11] == 1);
++    assert(rd16(record + 17) == 456);
++    assert(rd16(record + 19) == 0);
++    assert(record[21] == 1 && rd16(record + 22) == 1);
++    assert(rd32(record + 24) == 123456789);
++    assert(rd32(record + 28) == 0x3e800000);
++    assert((rd64(record + 44) & (1ull << 27)) != 0);
++    assert((rd64(record + 44) & (1u << 4)) != 0);
++    assert(rd32(record + 36) == 0xc1480000);
++    assert(rd32(record + 40) == 0x3e800000);
++
++    measurement.cn0 = 0;
++    assert(bb_pds_encode_measurement(&measurement, record) == 0);
++    return 0;
++}
++'''
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        src = Path(tmp) / "measurement.c"
++        exe = Path(tmp) / "measurement"
++        src.write_text(SOURCE)
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
++                        "-I", str(DEV), str(src), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
++        print("PDS parsed measurement layout: PASS")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/tests/test-annibale-bb-pds-position.py b/tools/tests/test-annibale-bb-pds-position.py
+new file mode 100644
+index 0000000..b882aa8
+--- /dev/null
++++ b/tools/tests/test-annibale-bb-pds-position.py
+@@ -0,0 +1,98 @@
++#!/usr/bin/env python3
++"""Host test for the 105-byte PDS parsed-position wire layout consumed by 23G90 locationd."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++DEV = ROOT / "xnu/files/bsd/dev/annibale"
++
++SOURCE = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <string.h>
++#include "annibale_bb_pds_wire.h"
++
++static uint32_t rd32(const uint8_t *p) {
++    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint64_t rd64(const uint8_t *p) {
++    return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32;
++}
++
++static double rdd(const uint8_t *p) {
++    uint64_t bits = rd64(p);
++    double value;
++    memcpy(&value, &bits, sizeof(value));
++    return value;
++}
++
++static float rdf(const uint8_t *p) {
++    uint32_t bits = rd32(p);
++    float value;
++    memcpy(&value, &bits, sizeof(value));
++    return value;
++}
++
++int main(void) {
++    uint8_t pos[105];
++    struct bb_pds_fix fix;
++
++    memset(&fix, 0, sizeof(fix));
++    assert(bb_pds_encode_position(&fix, pos) == 0);
++
++    fix.present = BB_PDS_FIX_UTC | BB_PDS_FIX_LEAP | BB_PDS_FIX_TIME_UNC | BB_PDS_FIX_LATLON |
++        BB_PDS_FIX_H_ALT | BB_PDS_FIX_H_SPEED | BB_PDS_FIX_H_UNC | BB_PDS_FIX_H_CONF |
++        BB_PDS_FIX_DOP | BB_PDS_FIX_MODE;
++    fix.utc_ms = 0x0102030405060708ull;
++    fix.leap_seconds = 18;
++    fix.time_uncertainty_ms_u32 = 250;
++    fix.latitude = 22.5;
++    fix.longitude = 114.25;
++    fix.ellipsoid_altitude = 42.5f;
++    fix.horizontal_speed = 1.25f;
++    fix.horizontal_uncertainty = 8.5f;
++    fix.horizontal_confidence = 95;
++    fix.pdop = 1.5f;
++    fix.hdop = 1.0f;
++    fix.vdop = 1.25f;
++    fix.mode = 0;
++
++    uint32_t valid = bb_pds_encode_position(&fix, pos);
++    uint32_t want = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) |
++        (1u << 8) | (1u << 11) | (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 22);
++    assert(valid == want && rd32(pos) == want);
++    assert(pos[0x0e] == 18);
++    assert(rd64(pos + 0x0f) == fix.utc_ms);
++    assert(rd32(pos + 0x17) == 250);
++    assert(rdd(pos + 0x1b) == fix.latitude);
++    assert(rdd(pos + 0x23) == fix.longitude);
++    assert(rdf(pos + 0x2b) == fix.ellipsoid_altitude);
++    assert(rdf(pos + 0x33) == fix.horizontal_speed);
++    assert(rdf(pos + 0x3f) == fix.horizontal_uncertainty);
++    assert(pos[0x5b] == 95);
++    assert(rdf(pos + 0x5c) == fix.pdop);
++    assert(rdf(pos + 0x60) == fix.hdop);
++    assert(rdf(pos + 0x64) == fix.vdop);
++    assert(pos[0x68] == 0);
++    assert(rd32(pos + 0x37) == 0 && rd32(pos + 0x3b) == 0 && rd32(pos + 0x47) == 0);
++    assert(rd32(pos + 0x4f) == 0 && rd32(pos + 0x53) == 0);
++    return 0;
++}
++'''
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        src = Path(tmp) / "position.c"
++        exe = Path(tmp) / "position"
++        src.write_text(SOURCE)
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
++                        "-I", str(DEV), str(src), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
++        print("PDS parsed position layout: PASS")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/tests/test-annibale-bb-pds.py b/tools/tests/test-annibale-bb-pds.py
+new file mode 100644
+index 0000000..1c181d8
+--- /dev/null
++++ b/tools/tests/test-annibale-bb-pds.py
+@@ -0,0 +1,137 @@
++#!/usr/bin/env python3
++"""Host test for the PDS service-6 route backed by the MPSS LOC service-16 endpoint."""
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[2]
++DEV = ROOT / "xnu/files/bsd/dev/annibale"
++
++SOURCE = r'''
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "annibale_bb_qmux.h"
++
++static int native_pds;
++static int loc_present = 1;
++static uint64_t loc_generation = 0x101;
++static uint32_t loc_port = 60;
++
++static uint64_t find_server(void *ctx, uint32_t service, uint32_t *node, uint32_t *port) {
++    (void)ctx;
++    *node = 0;
++    if (service == BBQ_SERVICE_PDS) {
++        if (!native_pds) return 0;
++        *port = 50;
++        return 0x50;
++    }
++    if (service == BBQ_SERVICE_LOC) {
++        if (!loc_present) return 0;
++        *port = loc_port;
++        return loc_generation;
++    }
++    return 0;
++}
++
++static uint8_t out[4096];
++
++static uint32_t ctl_request(uint8_t *f, uint8_t id, const uint8_t *tlvs, uint32_t tlen) {
++    uint32_t n = BBQ_HDR + BBQ_CTL_HDR + tlen;
++    f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = 0; f[5] = 0;
++    f[6] = 0; f[7] = 1; bbq_wr16(f + 8, id); bbq_wr16(f + 10, tlen);
++    memcpy(f + 12, tlvs, tlen);
++    return n;
++}
++
++static uint32_t get_client(uint8_t *f, uint8_t service) {
++    uint8_t t[4] = { 0x01, 1, 0, service };
++    return ctl_request(f, BBQ_CTL_GET_CLIENT_ID, t, sizeof(t));
++}
++
++static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint16_t msg) {
++    uint32_t n = BBQ_HDR + BBQ_SDU_HDR + 4;
++    f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = service; f[5] = cid;
++    f[6] = BBQ_REQUEST; bbq_wr16(f + 7, 1); bbq_wr16(f + 9, msg); bbq_wr16(f + 11, 4);
++    f[13] = 0x01; bbq_wr16(f + 14, 1); f[16] = 1;
++    return n;
++}
++
++static void test_proxy_and_revoke(void) {
++    struct bbq_bridge b;
++    uint8_t f[32];
++    struct bbq_result r;
++
++    bbq_init(&b, find_server, NULL);
++    b.find_loc = find_server;
++    r = bbq_host(&b, 0, f, get_client(f, BBQ_SERVICE_PDS), out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.slot >= 0 && r.service == BBQ_SERVICE_PDS);
++    assert(b.client[r.slot].pds_proxy && b.client[r.slot].node == 0 && b.client[r.slot].port == 60);
++    struct bbq_client original = b.client[r.slot];
++    unsigned slot = (unsigned)r.slot;
++
++    r = bbq_host(&b, 0, f, qmi_request(f, BBQ_SERVICE_PDS, original.cid, 0x31), out, sizeof(out));
++    assert(r.action == BBQ_PDS && r.slot == (int)slot && r.service == BBQ_SERVICE_PDS);
++
++    loc_generation++;
++    assert(!bbq_client_current(&b, &b.client[slot]));
++    r = bbq_revoke_stale(&b, slot, out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.message == BBQ_CTL_REVOKE_CLIENT_ID);
++    assert(b.client[slot].state == BBQ_FREE);
++
++    r = bbq_host(&b, 0, f, get_client(f, BBQ_SERVICE_PDS), out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.slot >= 0 && b.client[r.slot].pds_proxy);
++    slot = (unsigned)r.slot;
++    original = b.client[slot];
++    native_pds = 1;
++    assert(!bbq_client_current(&b, &b.client[slot]));
++    r = bbq_revoke_stale(&b, slot, out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.message == BBQ_CTL_REVOKE_CLIENT_ID);
++    assert(b.client[slot].state == BBQ_FREE);
++
++    native_pds = 0;
++    loc_present = 0;
++    r = bbq_host(&b, 0, f, get_client(f, BBQ_SERVICE_PDS), out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.slot == -1);
++    assert(bbq_rd16(out + 17) == BBQ_ERR_INVALID_SERVICE_TYPE);
++    (void)original;
++}
++
++static void test_native_precedence(void) {
++    struct bbq_bridge b;
++    uint8_t f[32];
++    struct bbq_result r;
++
++    native_pds = 1;
++    loc_present = 1;
++    bbq_init(&b, find_server, NULL);
++    b.find_loc = find_server;
++    r = bbq_host(&b, 0, f, get_client(f, BBQ_SERVICE_PDS), out, sizeof(out));
++    assert(r.action == BBQ_REPLY && r.slot >= 0 && r.service == BBQ_SERVICE_PDS);
++    assert(!b.client[r.slot].pds_proxy && b.client[r.slot].port == 50);
++    r = bbq_host(&b, 0, f, qmi_request(f, BBQ_SERVICE_PDS, b.client[r.slot].cid, 0x31), out, sizeof(out));
++    assert(r.action == BBQ_FORWARD);
++}
++
++int main(void) {
++    test_proxy_and_revoke();
++    test_native_precedence();
++    puts("PDS service route: PASS");
++    return 0;
++}
++'''
++
++
++def main():
++    with tempfile.TemporaryDirectory() as tmp:
++        src = Path(tmp) / "pds.c"
++        exe = Path(tmp) / "pds"
++        src.write_text(SOURCE)
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
++                        "-I", str(DEV), str(src), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/tests/test-annibale-bb-read.py b/tools/tests/test-annibale-bb-read.py
+index a9c2c91..8a8d538 100644
+--- a/tools/tests/test-annibale-bb-read.py
++++ b/tools/tests/test-annibale-bb-read.py
+@@ -26,6 +26,7 @@ constexpr uint32_t BBB_SAHARA = 0;
+ static const struct { const char *name; } bbb_channels[] = {{"test"}};
+ static void IOLog(const char *, ...) {}
+ static void bb_sahara_open(uint32_t) {}
++static void bb_owner_closed(uint32_t, void *) {}
+ static bool held;
+ static void (*on_sleep)(), (*on_prepare)();
+ static unsigned sleep_calls, live_memory, pending_completions;
+@@ -149,7 +150,7 @@ static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
+ static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0) {
+     auto *data = static_cast<uint8_t *>(malloc(1));
+     *data = value;
+-    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation};
++    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, nullptr};
+ }
+ static void abort_first() { first.cancelReads(false); }
+ 
+@@ -281,7 +282,7 @@ def main():
+                       excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
+                       excerpt(bridge, "struct bb_frame {", "struct bb_tx {"),
+                       "static bb_channel bb_ch[BBB_CHANNEL_COUNT];\nstatic bbq_bridge bb_qmux;",
+-                      excerpt(bridge, "static bb_frame\nbb_pop", "static uint32_t\nbb_qmux_channel"),
++                      excerpt(bridge, "static bool\nbb_frame_current", "static uint32_t\nbb_qmux_channel"),
+                       excerpt(bridge, "static bool\nbb_finish_read", "/* ------------------------------------------------------------------ user memory"),
+                       excerpt(clients, "void\nAppleBasebandPCIUserClient::cancelReads", "IOReturn\nAppleBasebandPCIUserClient::clientClose"),
+                       excerpt(clients, "IOReturn\nAppleBasebandPCIUserClient::read(", "/* IOABPClass::readRegister"),
+diff --git a/tools/tests/test-annibale-modem-loader.py b/tools/tests/test-annibale-modem-loader.py
+index 7869799..a5aac77 100644
+--- a/tools/tests/test-annibale-modem-loader.py
++++ b/tools/tests/test-annibale-modem-loader.py
+@@ -22,6 +22,7 @@ svc_inc = (ANNIBALE / "annibale_modem_svc.inc").read_text().replace('#include "a
+ voice_inc = (ANNIBALE / "annibale_modem_voice.inc").read_text()
+ discovery_inc = (ANNIBALE / "annibale_modem_discovery.inc").read_text()
+ modem_src = (ANNIBALE / "annibale_modem.c").read_text()
++loc_proxy_src = (ANNIBALE / "annibale_modem_loc_proxy.inc").read_text()
+ qmi_src = (ANNIBALE / "annibale_qmi.c").read_text()
+ qrtr_src = (ANNIBALE / "annibale_qrtr.c").read_text()
+ 
+@@ -39,7 +40,7 @@ assert '(int64_t)rx0 == -12' in adsp_fw_src
+ assert 'kmem_alloc_contig(' in ipa_src
+ assert '#define MPSS_DSM1_MEM_PHYS              0x84a00000ULL' in modem_src
+ # QMI_LOC REG_EVENTS names its client: TLV 0x10 clientStrId "gps" and TLV 0x11 clientType 1 follow both masks.
+-assert modem_src.count("0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };") == 2
++assert (modem_src + loc_proxy_src).count("0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };") == 2
+ assert '#define MPSS_DSM1_MEM_SIZE              0x04900000ULL' in modem_src
+ assert '#define MPSS_DSM2_MEM_PHYS              0x89300000ULL' in modem_src
+ assert '#define MPSS_DSM2_MEM_SIZE              0x00a80000ULL' in modem_src
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bb_pds.h b/xnu/files/bsd/dev/annibale/annibale_bb_pds.h
+new file mode 100644
+index 0000000..bb7e812
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_bb_pds.h
+@@ -0,0 +1,66 @@
++#ifndef ANNIBALE_BB_PDS_H
++#define ANNIBALE_BB_PDS_H
++
++#include <stdint.h>
++
++#define BB_PDS_FIX_UTC       (1u << 0)
++#define BB_PDS_FIX_LEAP      (1u << 1)
++#define BB_PDS_FIX_TIME_UNC  (1u << 2)
++#define BB_PDS_FIX_LATLON    (1u << 3)
++#define BB_PDS_FIX_H_ALT     (1u << 4)
++#define BB_PDS_FIX_MSL_ALT   (1u << 5)
++#define BB_PDS_FIX_H_SPEED   (1u << 6)
++#define BB_PDS_FIX_V_SPEED   (1u << 7)
++#define BB_PDS_FIX_HEADING   (1u << 8)
++#define BB_PDS_FIX_H_UNC     (1u << 9)
++#define BB_PDS_FIX_V_UNC     (1u << 10)
++#define BB_PDS_FIX_HVEL_UNC  (1u << 11)
++#define BB_PDS_FIX_H_CONF    (1u << 12)
++#define BB_PDS_FIX_DOP       (1u << 13)
++#define BB_PDS_FIX_MODE      (1u << 14)
++
++struct bb_pds_fix {
++	uint32_t present;
++	uint32_t seq;
++	uint32_t time_uncertainty_ms_u32;
++	uint64_t utc_ms;
++	double latitude, longitude;
++	float time_uncertainty_ms;
++	float horizontal_uncertainty;
++	float ellipsoid_altitude, msl_altitude;
++	float horizontal_speed, vertical_speed, heading;
++	float horizontal_speed_uncertainty, vertical_uncertainty;
++	float pdop, hdop, vdop;
++	uint8_t leap_seconds, horizontal_confidence, mode;
++};
++
++#define BB_PDS_MEAS_CP_VALID         (1u << 0)
++#define BB_PDS_MEAS_CN0_VALID        (1u << 1)
++#define BB_PDS_MEAS_FINE_SPEED       (1u << 2)
++#define BB_PDS_MEAS_FINE_SPEED_UNC   (1u << 3)
++
++struct bb_pds_measurement {
++	uint16_t svid;
++	uint16_t cn0;
++	uint32_t sv_time_ms;
++	uint32_t flags;
++	float sv_time_sub_ms;
++	float sv_time_unc_ms;
++	float doppler;
++	float doppler_unc;
++	uint8_t glo_frequency;
++	uint8_t health;
++};
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++void annibale_pds_set_wanted(int active, uint32_t interval_ms);
++void annibale_bb_pds_publish(const struct bb_pds_fix *fix);
++void annibale_bb_pds_publish_measurements(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
++    const struct bb_pds_measurement *measurements, uint32_t count);
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bb_pds_wire.h b/xnu/files/bsd/dev/annibale/annibale_bb_pds_wire.h
+new file mode 100644
+index 0000000..e9943b4
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_bb_pds_wire.h
+@@ -0,0 +1,162 @@
++#ifndef ANNIBALE_BB_PDS_WIRE_H
++#define ANNIBALE_BB_PDS_WIRE_H
++
++#include "annibale_bb_pds.h"
++
++static inline void
++bb_pds_wire_wr16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static inline void
++bb_pds_wire_wr32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++static inline void
++bb_pds_wire_wr64(uint8_t *p, uint64_t v)
++{
++	bb_pds_wire_wr32(p, (uint32_t)v);
++	bb_pds_wire_wr32(p + 4, (uint32_t)(v >> 32));
++}
++
++static inline uint32_t
++bb_pds_wire_float_bits(float value)
++{
++	uint32_t bits;
++	__builtin_memcpy(&bits, &value, sizeof(bits));
++	return bits;
++}
++
++static inline void
++bb_pds_wire_wrf(uint8_t *p, float value)
++{
++	bb_pds_wire_wr32(p, bb_pds_wire_float_bits(value));
++}
++
++static inline void
++bb_pds_wire_wrd(uint8_t *p, double value)
++{
++	uint64_t bits;
++	__builtin_memcpy(&bits, &value, sizeof(bits));
++	bb_pds_wire_wr64(p, bits);
++}
++
++static inline uint32_t
++bb_pds_encode_position(const struct bb_pds_fix *fix, uint8_t *pos)
++{
++	uint32_t valid = 0;
++
++	if (fix == NULL || pos == NULL || (fix->present & BB_PDS_FIX_LATLON) == 0) {
++		return 0;
++	}
++	__builtin_memset(pos, 0, 105);
++	if (fix->present & BB_PDS_FIX_UTC) {
++		valid |= 1u << 1;
++		bb_pds_wire_wr64(pos + 0x0f, fix->utc_ms);
++	}
++	if (fix->present & BB_PDS_FIX_LEAP) {
++		valid |= 1u << 2;
++		pos[0x0e] = fix->leap_seconds;
++	}
++	if (fix->present & BB_PDS_FIX_TIME_UNC) {
++		valid |= 1u << 3;
++		bb_pds_wire_wr32(pos + 0x17, fix->time_uncertainty_ms_u32);
++	}
++	valid |= (1u << 4) | (1u << 5);
++	bb_pds_wire_wrd(pos + 0x1b, fix->latitude);
++	bb_pds_wire_wrd(pos + 0x23, fix->longitude);
++	if (fix->present & BB_PDS_FIX_H_ALT) {
++		valid |= 1u << 6;
++		bb_pds_wire_wrf(pos + 0x2b, fix->ellipsoid_altitude);
++	}
++	if (fix->present & BB_PDS_FIX_MSL_ALT) {
++		valid |= 1u << 7;
++		bb_pds_wire_wrf(pos + 0x2f, fix->msl_altitude);
++	}
++	if (fix->present & BB_PDS_FIX_H_SPEED) {
++		valid |= 1u << 8;
++		bb_pds_wire_wrf(pos + 0x33, fix->horizontal_speed);
++	}
++	if (fix->present & BB_PDS_FIX_V_SPEED) {
++		valid |= 1u << 9;
++		bb_pds_wire_wrf(pos + 0x37, fix->vertical_speed);
++	}
++	if (fix->present & BB_PDS_FIX_HEADING) {
++		valid |= 1u << 10;
++		bb_pds_wire_wrf(pos + 0x3b, fix->heading);
++	}
++	if (fix->present & BB_PDS_FIX_H_UNC) {
++		valid |= 1u << 11;
++		bb_pds_wire_wrf(pos + 0x3f, fix->horizontal_uncertainty);
++	}
++	if (fix->present & BB_PDS_FIX_V_UNC) {
++		valid |= 1u << 15;
++		bb_pds_wire_wrf(pos + 0x4f, fix->vertical_uncertainty);
++	}
++	if (fix->present & BB_PDS_FIX_HVEL_UNC) {
++		valid |= 1u << 16;
++		bb_pds_wire_wrf(pos + 0x53, fix->horizontal_speed_uncertainty);
++	}
++	if (fix->present & BB_PDS_FIX_H_CONF) {
++		valid |= 1u << 18;
++		pos[0x5b] = fix->horizontal_confidence;
++	}
++	if (fix->present & BB_PDS_FIX_DOP) {
++		valid |= (1u << 19) | (1u << 20) | (1u << 21);
++		bb_pds_wire_wrf(pos + 0x5c, fix->pdop);
++		bb_pds_wire_wrf(pos + 0x60, fix->hdop);
++		bb_pds_wire_wrf(pos + 0x64, fix->vdop);
++	}
++	if (fix->present & BB_PDS_FIX_MODE) {
++		valid |= 1u << 22;
++		pos[0x68] = fix->mode;
++	}
++	bb_pds_wire_wr32(pos, valid);
++	return valid;
++}
++
++static inline uint32_t
++bb_pds_encode_measurement(const struct bb_pds_measurement *measurement, uint8_t *record)
++{
++	uint32_t valid = 1u << 10;
++	uint64_t status = 1ull << 27;
++
++	if (measurement == NULL || record == NULL || measurement->svid == 0 || measurement->cn0 == 0) {
++		return 0;
++	}
++	__builtin_memset(record, 0, 101);
++	if ((measurement->flags & BB_PDS_MEAS_FINE_SPEED) != 0 &&
++	    (measurement->flags & BB_PDS_MEAS_FINE_SPEED_UNC) != 0) {
++		valid |= (1u << 2) | (1u << 3);
++		status |= 1u << 5;
++	}
++	if (measurement->glo_frequency != 0) {
++		valid |= 1u;
++	}
++	bb_pds_wire_wr16(record, measurement->svid);
++	bb_pds_wire_wr64(record + 2, valid);
++	record[10] = measurement->glo_frequency;
++	record[11] = measurement->health;
++	bb_pds_wire_wr16(record + 17, measurement->cn0);
++	record[21] = 1;
++	bb_pds_wire_wr16(record + 22, 1);
++	bb_pds_wire_wr32(record + 24, measurement->sv_time_ms);
++	bb_pds_wire_wrf(record + 28, measurement->sv_time_sub_ms);
++	bb_pds_wire_wrf(record + 32, measurement->sv_time_unc_ms);
++	if ((measurement->flags & BB_PDS_MEAS_CP_VALID) != 0) {
++		bb_pds_wire_wrf(record + 36, measurement->doppler);
++		bb_pds_wire_wrf(record + 40, measurement->doppler_unc);
++		status |= 1u << 4;
++	}
++	bb_pds_wire_wr64(record + 44, status);
++	return 101;
++}
++
++#endif
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bb_qmux.h b/xnu/files/bsd/dev/annibale/annibale_bb_qmux.h
+index 1909617..0a6c5ce 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_bb_qmux.h
++++ b/xnu/files/bsd/dev/annibale/annibale_bb_qmux.h
+@@ -65,8 +65,10 @@
+ #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
+ #define BBQ_CTL_SYNC            0x0027u
+ #define BBQ_SERVICE_WDS         0x01u
++#define BBQ_SERVICE_PDS         0x06u
+ #define BBQ_SERVICE_NAS         0x03u
+ #define BBQ_SERVICE_QOS         0x04u
++#define BBQ_SERVICE_LOC         0x10u
+ #define BBQ_QOS_BIND_DATA_PORT  0x002bu
+ #define BBQ_WDS_STOP_NETWORK    0x0021u
+ #define BBQ_WDS_GET_STATUS      0x0022u
+@@ -168,8 +170,11 @@ enum bbq_state { BBQ_FREE = 0, BBQ_OPEN, BBQ_CLOSING };
+ struct bbq_client {
+ 	uint8_t state, channel, service, cid;
+ 	uint8_t private_service, nas_sub;
++	uint8_t pds_proxy;
++	uint8_t pds_service, pds_force_off, pds_auto, pds_mode, pds_timeout;
++	uint32_t pds_events, pds_interval_ms, pds_accuracy;
+ 	uint32_t node, port;
+-	uint64_t generation, server_generation;
++	uint64_t generation, server_generation, owner;
+ 	/* WDS session tracking for this client's PDN (task-9 step 2, NX qmux state model). Zeroed at alloc. */
+ 	uint8_t wds_mux_id, wds_pending_mux, wds_ip_ver, wds_pending_ip_ver, wds_up, wds_start_ip_ver;
+ 	uint8_t wds_bind_pending, wds_ipfam_pending, wds_start_pending, wds_stop_pending, wds_runtime_pending;
+@@ -195,6 +200,7 @@ struct bbq_bridge {
+ 	struct bbq_mux mux[BBQ_MUX_SERVICES];
+ 	uint8_t last_cid[BBQ_CHANNELS][256];
+ 	bbq_find_server_t find_server;
++	bbq_find_server_t find_loc;
+ 	void *context;
+ 	uint64_t next_generation;
+ 	uint32_t dropped, ctl_accepted, private_requests, last_ctl;
+@@ -206,6 +212,7 @@ enum bbq_action {
+ 	BBQ_REPLY,      /* `out` holds `len` bytes: one QMUX frame for `channel` */
+ 	BBQ_FORWARD,    /* SDU at offset BBQ_HDR in the input frame, or `out` when rewritten */
+ 	BBQ_PRIVATE,    /* a request of `len` bytes at frame + BBQ_HDR to a private service */
++	BBQ_PDS,        /* a request of `len` bytes at frame + BBQ_HDR to the PDS-to-LOC proxy */
+ };
+ 
+ struct bbq_result {
+@@ -450,7 +457,7 @@ bbq_release(struct bbq_bridge *b, unsigned slot)
+ {
+ 	struct bbq_client *c = &b->client[slot];
+ 	bbq_mux_forget(b, slot);
+-	c->state = c->private_service ? BBQ_FREE : BBQ_CLOSING;
++	c->state = c->private_service || c->pds_proxy ? BBQ_FREE : BBQ_CLOSING;
+ }
+ 
+ /* The next client whose QRTR port has to be closed, or -1. The caller closes the port, then calls bbq_slot_free(). */
+@@ -489,6 +496,7 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
+ 	case BBQ_CTL_GET_CLIENT_ID: {
+ 		uint32_t service, node = 0, port = 0;
+ 		uint64_t generation = 0;
++		int proxy = 0;
+ 		uint8_t info[2];
+ 		int slot;
+ 
+@@ -499,7 +507,13 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
+ 		}
+ 		service = v[0];
+ 		r.service = (uint8_t)service;
+-		if (service == 0 || (!bbq_private_service(service) &&
++		if (service == BBQ_SERVICE_PDS && b->find_server != BBQ_NULL &&
++		    (generation = b->find_server(b->context, service, &node, &port)) != 0) {
++			proxy = 0;
++		} else if (service == BBQ_SERVICE_PDS && b->find_loc != BBQ_NULL &&
++		    (generation = b->find_loc(b->context, BBQ_SERVICE_LOC, &node, &port)) != 0) {
++			proxy = 1;
++		} else if (service == 0 || (!bbq_private_service(service) &&
+ 		    (b->find_server == BBQ_NULL || (generation = b->find_server(b->context, service, &node, &port)) == 0))) {
+ 			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_SERVICE_TYPE, 0, BBQ_NULL, 0);
+ 			break;
+@@ -509,6 +523,7 @@ bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, ui
+ 			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_CLIENT_IDS_EXHAUSTED, 0, BBQ_NULL, 0);
+ 			break;
+ 		}
++		b->client[slot].pds_proxy = (uint8_t)proxy;
+ 		info[0] = (uint8_t)service;
+ 		info[1] = b->client[slot].cid;
+ 		r.slot = slot;
+@@ -632,6 +647,10 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
+ 		r.action = BBQ_PRIVATE;
+ 		return r;
+ 	}
++	if (b->client[slot].pds_proxy) {
++		r.action = BBQ_PDS;
++		return r;
++	}
+ 	if (service == BBQ_SERVICE_WDS) {
+ 		/* Only the data endpoint needs translation. The profile belongs to CommCenter. */
+ 		struct bbq_client *c = &b->client[slot];
+@@ -764,6 +783,14 @@ static inline int
+ bbq_client_current(const struct bbq_bridge *b, const struct bbq_client *c)
+ {
+ 	uint32_t node, port;
++	if (c->state == BBQ_OPEN && c->pds_proxy) {
++		if (c->private_service || c->server_generation == 0 || b->find_server == BBQ_NULL || b->find_loc == BBQ_NULL ||
++		    b->find_server(b->context, BBQ_SERVICE_PDS, &node, &port) != 0) {
++			return 0;
++		}
++		return b->find_loc(b->context, BBQ_SERVICE_LOC, &node, &port) == c->server_generation &&
++		    node == c->node && port == c->port;
++	}
+ 	return c->state == BBQ_OPEN && !c->private_service && c->server_generation != 0 && b->find_server != BBQ_NULL &&
+ 	    b->find_server(b->context, c->service, &node, &port) == c->server_generation &&
+ 	    node == c->node && port == c->port;
+diff --git a/xnu/files/bsd/dev/annibale/annibale_modem.c b/xnu/files/bsd/dev/annibale/annibale_modem.c
+index ef30d4c..3cde78d 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_modem.c
++++ b/xnu/files/bsd/dev/annibale/annibale_modem.c
+@@ -250,8 +250,9 @@ static int sysctl_cellular_sim_state = 0;
+ static int sysctl_cellular_rsrp = -140;
+ static char sysctl_cellular_rat[16] = "None";
+ static char sysctl_cellular_operator[32] = "";
+-static char sysctl_modem_loc_status[128] =
+-    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255";
++static char sysctl_modem_loc_status[256] =
++    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255 "
++    "gnss_meas=0 gnss_sig=0 gnss_used=0 gnss_cn0_max=0 gnss_cn0_top4=0 gnss_seq=0";
+ 
+ SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &sysctl_modem_state, 0, "SM8750 MPSS modem state (0=off..6=data_connected)");
+@@ -727,6 +728,7 @@ mpss_glink_poll_rx(void)
+ /* ---- QMI Client State Machine (UIM, DMS, NAS, WDS, Voice, WMS) ------------------------------------- */
+ 
+ #include "annibale_modem_send.inc"
++#include "annibale_modem_loc_proxy.inc"
+ #include "annibale_modem_nas.inc"
+ #include "annibale_modem_wds_route.inc"
+ #include "annibale_modem_poll.inc"
+@@ -862,29 +864,9 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
+ 		}
+ 		break;
+ 	case SLOT_LOC: {
+-		bool rev_done = false, retry_min = false;
+-		modem_loc_handle_rx(qmi_flags, txn_id, msg_id, tlvs, tlv_len, &rev_done, &loc_reg_ok, &retry_min);
+-		if (rev_done) {
+-			loc_rev_done = true;
+-		}
+-		if (loc_rev_done && !loc_reg_sent) {
+-			/* The event mask, then who registers: clientStrId "gps" and clientType 1. Without the
+-			 * two the engine refuses the registration (error 48, then 3). */
+-			static const uint8_t loc_reg_tlvs[] = { 0x01, 0x08, 0x00, 0x87, 0x01, 0, 0, 0, 0, 0, 0,
+-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
+-			loc_reg_sent = true;
+-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, loc_reg_tlvs, sizeof(loc_reg_tlvs)) == 0) {
+-				printf("annibale-modem: QMI LOC REG_EVENTS mask=0x187\n");
+-			}
+-		}
+-		if (retry_min && !loc_min_retried) {
+-			static const uint8_t min_tlvs[] = { 0x01, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
+-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
+-			loc_min_retried = true;
+-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, min_tlvs, sizeof(min_tlvs)) == 0) {
+-				printf("annibale-modem: QMI LOC fallback REG_EVENTS mask=0x01\n");
+-			}
+-		}
++		bool current = qmi_slots[SLOT_LOC].online && from_node == qmi_slots[SLOT_LOC].node &&
++		    from_port == qmi_slots[SLOT_LOC].port && (size_t)7 + tlv_len == size;
++		annibale_loc_slot_rx(current, qmi_flags, txn_id, msg_id, tlvs, tlv_len);
+ 		break;
+ 	}
+ 	}
+@@ -1118,6 +1100,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
+ 			annibale_qrtr_fresh();
+ 			annibale_ipa_modem_step();
+ 			annibale_bb_poll();
++			annibale_pds_worker_step();
+ 			annibale_tftp_poll(mpss_glink_poll_rx);
+ 		}
+ 		if (modem_wds_manual_arg == 1) {
+diff --git a/xnu/files/bsd/dev/annibale/annibale_modem_loc_proxy.inc b/xnu/files/bsd/dev/annibale/annibale_modem_loc_proxy.inc
+new file mode 100644
+index 0000000..85ceb9e
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_modem_loc_proxy.inc
+@@ -0,0 +1,658 @@
++/* PDS-to-LOC adapter state.  All fields are protected by modem_lock. */
++
++#include "annibale_bb_pds.h"
++
++#define PDS_LOC_SET_MODE    0x004au
++#define PDS_LOC_START       0x0022u
++#define PDS_LOC_STOP        0x0023u
++#define PDS_LOC_POSITION    0x0024u
++#define PDS_LOC_GNSS_MEAS   0x0086u
++#define PDS_LOC_SET_MEAS    0x0088u
++#define PDS_LOC_SESSION_ID  1u
++
++static int pds_want_active;
++static uint32_t pds_want_interval_ms = 1000u;
++static int pds_mode_confirmed, pds_started;
++static int pds_meas_configured;
++static uint16_t pds_mode_txn, pds_start_txn, pds_stop_txn, pds_meas_txn;
++static uint64_t pds_mode_deadline, pds_start_deadline, pds_stop_deadline, pds_meas_deadline;
++static struct bb_pds_fix pds_fix_ring[4];
++static uint32_t pds_fix_head, pds_fix_tail;
++static uint32_t pds_fix_events, pds_fix_bad, pds_fix_published;
++static uint32_t pds_fix_bad_core, pds_fix_bad_status, pds_fix_bad_pos, pds_fix_bad_time;
++static uint32_t pds_meas_events, pds_meas_bad;
++static uint32_t pds_meas_unsupported;
++static uint32_t pds_meas_epoch_meas, pds_meas_epoch_signal;
++static uint16_t pds_meas_epoch_top[4];
++static uint8_t pds_meas_epoch_total, pds_meas_epoch_last;
++struct pds_meas_batch {
++	uint8_t system, count;
++	uint32_t signal_type, clock_ms;
++	struct bb_pds_measurement measurements[24];
++};
++static struct pds_meas_batch pds_meas_ring[4];
++static uint32_t pds_meas_head, pds_meas_tail;
++
++static bool
++pds_f32_finite(uint32_t bits)
++{
++	return (bits & 0x7f800000u) != 0x7f800000u;
++}
++
++static bool
++pds_f64_finite(uint64_t bits)
++{
++	return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
++}
++
++static uint32_t
++pds_rd32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint16_t
++pds_rd16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++static bool
++pds_take_tlv(const uint8_t *tlvs, uint16_t tlen, uint8_t type, uint32_t need, const uint8_t **value)
++{
++	uint16_t len = 0;
++	const uint8_t *v = annibale_qmi_find_tlv(tlvs, tlen, type, &len);
++	if (v == NULL || len != need) {
++		return false;
++	}
++	*value = v;
++	return true;
++}
++
++static bool
++pds_fix_from_loc(const uint8_t *tlvs, uint16_t tlen, struct bb_pds_fix *fix)
++{
++	uint16_t len = 0;
++	const uint8_t *v;
++	uint32_t status, tech, bits32;
++	uint64_t bits64, utc;
++	uint8_t sid, leap = 18, hconf;
++	float hunc, time_unc;
++	double lat, lon;
++	int has_utc = 0, has_time_unc = 0, has_gpstime = 0;
++	uint16_t gps_week = 0;
++	uint32_t gps_tow = 0;
++
++	memset(fix, 0, sizeof(*fix));
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x01u, &len);
++	if (v == NULL || len != 4u) {
++		pds_fix_bad_core++;
++		return false;
++	}
++	memcpy(&status, v, 4);
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x02u, &len);
++	if (v == NULL || len != 1u) {
++		pds_fix_bad_core++;
++		return false;
++	}
++	sid = v[0];
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x23u, &len);
++	if (v == NULL || len != 4u) {
++		pds_fix_bad_core++;
++		return false;
++	}
++	memcpy(&tech, v, 4);
++	if (status != 0 || sid != PDS_LOC_SESSION_ID || (tech & 1u) == 0) {
++		pds_fix_bad_status++;
++		return false;
++	}
++	if (!pds_take_tlv(tlvs, tlen, 0x10u, 8, &v)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&bits64, v, 8);
++	if (!pds_f64_finite(bits64)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&lat, &bits64, 8);
++	if (!pds_take_tlv(tlvs, tlen, 0x11u, 8, &v)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&bits64, v, 8);
++	if (!pds_f64_finite(bits64)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&lon, &bits64, 8);
++	if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	if (!pds_take_tlv(tlvs, tlen, 0x12u, 4, &v)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&bits32, v, 4);
++	if (!pds_f32_finite(bits32)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	memcpy(&hunc, &bits32, 4);
++	if (!(hunc > 0.0f)) {
++		pds_fix_bad_pos++;
++		return false;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x26u, &len);
++	if (v != NULL && len == 1u) {
++		leap = v[0];
++		fix->present |= BB_PDS_FIX_LEAP;
++		fix->leap_seconds = leap;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x25u, &len);
++	if (v != NULL && len == 8u) {
++		memcpy(&utc, v, 8);
++		has_utc = utc != 0;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x27u, &len);
++	if (v != NULL && len == 6u) {
++		gps_week = (uint16_t)(v[0] | (uint16_t)v[1] << 8);
++		gps_tow = pds_rd32(v + 2);
++		has_gpstime = gps_week != 0 && gps_tow < 604800000u;
++	}
++	if (!has_utc && has_gpstime) {
++		utc = 315964800000ull + (uint64_t)gps_week * 604800000ull + gps_tow - (uint64_t)leap * 1000ull;
++		has_utc = 1;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x28u, &len);
++	if (v != NULL && len == 4u) {
++		memcpy(&bits32, v, 4);
++		if (pds_f32_finite(bits32)) {
++			memcpy(&time_unc, &bits32, 4);
++			if (time_unc >= 0.0f && time_unc < 4294967295.0f) {
++				uint32_t whole = (uint32_t)time_unc;
++				if ((float)whole < time_unc) {
++					whole++;
++				}
++				fix->time_uncertainty_ms_u32 = whole;
++				has_time_unc = 1;
++			}
++		}
++	}
++	if (!has_utc) {
++		pds_fix_bad_time++;
++		return false;
++	}
++	fix->present |= BB_PDS_FIX_UTC | BB_PDS_FIX_LATLON | BB_PDS_FIX_H_UNC | BB_PDS_FIX_MODE;
++	if (has_time_unc) {
++		fix->present |= BB_PDS_FIX_TIME_UNC;
++	}
++	fix->utc_ms = utc;
++	fix->latitude = lat;
++	fix->longitude = lon;
++	fix->horizontal_uncertainty = hunc;
++	fix->mode = 0;
++
++#define PDS_OPTIONAL_F32(tag, field, bit, positive) do { \
++	v = annibale_qmi_find_tlv(tlvs, tlen, (tag), &len); \
++	if (v != NULL && len == 4u) { \
++		memcpy(&bits32, v, 4); \
++		if (pds_f32_finite(bits32)) { \
++			memcpy(&(field), &bits32, 4); \
++			if (!(positive) || (field) > 0.0f) fix->present |= (bit); \
++		} \
++	} \
++} while (0)
++	PDS_OPTIONAL_F32(0x1au, fix->ellipsoid_altitude, BB_PDS_FIX_H_ALT, 0);
++	PDS_OPTIONAL_F32(0x1bu, fix->msl_altitude, BB_PDS_FIX_MSL_ALT, 0);
++	PDS_OPTIONAL_F32(0x18u, fix->horizontal_speed, BB_PDS_FIX_H_SPEED, 0);
++	PDS_OPTIONAL_F32(0x1fu, fix->vertical_speed, BB_PDS_FIX_V_SPEED, 0);
++	PDS_OPTIONAL_F32(0x20u, fix->heading, BB_PDS_FIX_HEADING, 0);
++	PDS_OPTIONAL_F32(0x19u, fix->horizontal_speed_uncertainty, BB_PDS_FIX_HVEL_UNC, 1);
++	PDS_OPTIONAL_F32(0x1cu, fix->vertical_uncertainty, BB_PDS_FIX_V_UNC, 1);
++#undef PDS_OPTIONAL_F32
++	if ((fix->present & BB_PDS_FIX_HEADING) && !(fix->heading >= 0.0f && fix->heading < 360.0f)) {
++		fix->present &= ~BB_PDS_FIX_HEADING;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x16u, &len);
++	if (v != NULL && len == 1u) {
++		hconf = v[0];
++		fix->present |= BB_PDS_FIX_H_CONF;
++		fix->horizontal_confidence = hconf;
++	}
++	v = annibale_qmi_find_tlv(tlvs, tlen, 0x24u, &len);
++	if (v != NULL && len == 12u) {
++		float dop[3];
++		memcpy(dop, v, 12);
++		memcpy(&bits32, v, 4);
++		if (pds_f32_finite(bits32)) {
++			memcpy(&bits32, v + 4, 4);
++			if (pds_f32_finite(bits32)) {
++				memcpy(&bits32, v + 8, 4);
++				if (pds_f32_finite(bits32)) {
++					fix->pdop = dop[0];
++					fix->hdop = dop[1];
++					fix->vdop = dop[2];
++					fix->present |= BB_PDS_FIX_DOP;
++				}
++			}
++		}
++	}
++	return true;
++}
++
++static int
++pds_meas_scan(const uint8_t *tlvs, uint16_t tlen, uint8_t type, uint16_t top[4], uint32_t *signal)
++{
++	uint16_t len = 0;
++	const uint8_t *v = annibale_qmi_find_tlv(tlvs, tlen, type, &len);
++
++	if (v == NULL || len < 1u) {
++		return -1;
++	}
++	if ((uint32_t)(1u + 90u * v[0]) != len) {
++		return -2;
++	}
++	for (uint32_t i = 0; i < v[0]; i++) {
++		const uint8_t *m = v + 1u + 90u * i;
++		uint16_t cn0 = pds_rd16(m + 27u);
++		if (cn0 == 0) {
++			continue;
++		}
++		(*signal)++;
++		for (unsigned k = 0; k < 4u; k++) {
++			if (cn0 > top[k]) {
++				for (unsigned j = 3u; j > k; j--) {
++					top[j] = top[j - 1u];
++				}
++				top[k] = cn0;
++				break;
++			}
++		}
++	}
++	return v[0];
++}
++
++static bool
++pds_meas_convert(const uint8_t *tlvs, uint16_t tlen)
++{
++	uint16_t lsys = 0, lsig = 0, lrec = 0;
++	const uint8_t *vsys = annibale_qmi_find_tlv(tlvs, tlen, 0x03u, &lsys);
++	const uint8_t *vsig = annibale_qmi_find_tlv(tlvs, tlen, 0x1eu, &lsig);
++	const uint8_t *vrec = annibale_qmi_find_tlv(tlvs, tlen, 0x1bu, &lrec);
++	uint32_t loc_system, signal_mask;
++	uint8_t system, signal_type;
++	struct pds_meas_batch batch;
++
++	if (vsys == NULL || lsys != 4u || vsig == NULL || lsig != 8u) {
++		pds_meas_unsupported++;
++		return false;
++	}
++	loc_system = pds_rd32(vsys);
++	signal_mask = pds_rd32(vsig);
++	if (loc_system == 1u && signal_mask == 0x1u) {
++		system = 1u;
++		signal_type = 1u;
++	} else if (loc_system == 6u && signal_mask == 0x200u) {
++		system = 4u;
++		signal_type = 10u;
++	} else {
++		pds_meas_unsupported++;
++		return false;
++	}
++	if (lrec < 1u || vrec == NULL || (uint32_t)lrec != 1u + 90u * vrec[0]) {
++		pds_meas_bad++;
++		return false;
++	}
++	memset(&batch, 0, sizeof(batch));
++	batch.system = system;
++	batch.signal_type = signal_type;
++	for (uint32_t i = 0; i < vrec[0] && batch.count < 24u; i++) {
++		const uint8_t *record = vrec + 1u + 90u * i;
++		struct bb_pds_measurement *m = &batch.measurements[batch.count];
++		uint16_t cn0 = pds_rd16(record + 27u);
++		uint32_t time_ms = pds_rd32(record + 35u);
++		uint32_t status = pds_rd32(record + 19u);
++		uint32_t bits;
++
++		if (pds_rd16(record) == 0 || cn0 == 0 || time_ms >= 604800000u) {
++			continue;
++		}
++		m->svid = pds_rd16(record);
++		m->cn0 = cn0;
++		m->sv_time_ms = time_ms;
++		m->health = record[9];
++		m->glo_frequency = record[2];
++		memcpy(&bits, record + 39u, 4);
++		if (pds_f32_finite(bits)) memcpy(&m->sv_time_sub_ms, &bits, 4);
++		memcpy(&bits, record + 43u, 4);
++		if (pds_f32_finite(bits)) memcpy(&m->sv_time_unc_ms, &bits, 4);
++		if ((status & 0x10u) != 0 && (status & 0x400u) == 0) {
++			uint32_t dbits;
++			memcpy(&dbits, record + 47u, 4);
++			if (pds_f32_finite(dbits)) {
++				memcpy(&m->doppler, &dbits, 4);
++				memcpy(&dbits, record + 51u, 4);
++				if (pds_f32_finite(dbits)) {
++					memcpy(&m->doppler_unc, &dbits, 4);
++					m->flags |= BB_PDS_MEAS_CP_VALID;
++				}
++			}
++		}
++		m->flags |= BB_PDS_MEAS_CN0_VALID;
++		if (batch.clock_ms == 0) {
++			batch.clock_ms = time_ms ? time_ms : 1u;
++		}
++		batch.count++;
++	}
++	if (batch.count == 0) {
++		return false;
++	}
++	if (pds_meas_head - pds_meas_tail >= sizeof(pds_meas_ring) / sizeof(pds_meas_ring[0])) {
++		pds_meas_bad++;
++		return false;
++	}
++	pds_meas_ring[pds_meas_head++ % 4u] = batch;
++	return true;
++}
++
++static void
++pds_meas_diag(const uint8_t *tlvs, uint16_t tlen)
++{
++	uint16_t lseq = 0, ltotal = 0, lsys = 0, lsig = 0;
++	const uint8_t *vseq = annibale_qmi_find_tlv(tlvs, tlen, 0x01u, &lseq);
++	const uint8_t *vtotal = annibale_qmi_find_tlv(tlvs, tlen, 0x02u, &ltotal);
++	const uint8_t *vsys = annibale_qmi_find_tlv(tlvs, tlen, 0x03u, &lsys);
++	const uint8_t *vsig = annibale_qmi_find_tlv(tlvs, tlen, 0x1eu, &lsig);
++	unsigned seq = vseq != NULL && lseq == 1u ? vseq[0] : 0u;
++	unsigned total = vtotal != NULL && ltotal == 1u ? vtotal[0] : 0u;
++	uint32_t sys = vsys != NULL && lsys == 4u ? pds_rd32(vsys) : 0u;
++	uint32_t signal = 0;
++	int base = -1, add = -1;
++	uint64_t sig = 0;
++	char tags[160];
++	uint16_t off = 0;
++	uint32_t used = 0;
++
++	if (vsig != NULL && lsig == 8u) {
++		sig = (uint64_t)pds_rd32(vsig) | (uint64_t)pds_rd32(vsig + 4) << 32;
++	}
++	tags[0] = '\0';
++	while (off + 3u <= tlen && used + 10u < sizeof(tags)) {
++		uint16_t len = pds_rd16(tlvs + off + 1);
++		if (len > tlen - off - 3u) {
++			break;
++		}
++		int n = snprintf(tags + used, sizeof(tags) - used, "%s%02x/%u", used ? "," : "", tlvs[off], len);
++		if (n <= 0 || used + (uint32_t)n >= sizeof(tags)) {
++			break;
++		}
++		used += (uint32_t)n;
++		off = (uint16_t)(off + 3u + len);
++	}
++	if (seq == 0 || total == 0) {
++		pds_meas_bad++;
++	}
++	modem_loc_diag.gnss_seq++;
++	if (seq != 0 && total != 0) {
++		if (seq == 1 || total != pds_meas_epoch_total ||
++		    (pds_meas_epoch_last != 0 && seq <= pds_meas_epoch_last)) {
++			pds_meas_epoch_total = (uint8_t)total;
++			pds_meas_epoch_last = 0;
++			pds_meas_epoch_meas = 0;
++			pds_meas_epoch_signal = 0;
++			memset(pds_meas_epoch_top, 0, sizeof(pds_meas_epoch_top));
++		}
++		base = pds_meas_scan(tlvs, tlen, 0x1bu, pds_meas_epoch_top, &signal);
++		add = pds_meas_scan(tlvs, tlen, 0x2eu, pds_meas_epoch_top, &signal);
++		if (base == -2 || add == -2) {
++			pds_meas_bad++;
++		}
++		if (base > 0) {
++			pds_meas_epoch_meas += (uint32_t)base;
++		}
++		if (add > 0) {
++			pds_meas_epoch_meas += (uint32_t)add;
++		}
++		pds_meas_epoch_signal += signal;
++		if (seq > pds_meas_epoch_last) {
++			pds_meas_epoch_last = (uint8_t)seq;
++		}
++		if (seq == total) {
++			modem_loc_diag.gnss_meas = pds_meas_epoch_meas > 255u ? 255u : (uint8_t)pds_meas_epoch_meas;
++			modem_loc_diag.gnss_signal = pds_meas_epoch_signal > 255u ? 255u : (uint8_t)pds_meas_epoch_signal;
++			modem_loc_diag.gnss_cn0_max = pds_meas_epoch_top[0];
++			uint32_t sum = pds_meas_epoch_top[0] + pds_meas_epoch_top[1] +
++			    pds_meas_epoch_top[2] + pds_meas_epoch_top[3];
++			uint32_t count = pds_meas_epoch_signal < 4u ? pds_meas_epoch_signal : 4u;
++			modem_loc_diag.gnss_cn0_top4 = count ? (uint16_t)(sum / count) : 0u;
++		}
++	}
++	if (pds_meas_events <= 32u || seq <= 1u) {
++		printf("annibale-modem: PDS LOC meas seq=%u total=%u sys=%u base=%d add=%d sig=%#llx cn0_max=%u cn0_top4=%u tags=%s\n",
++		    seq, total, sys, base, add, (unsigned long long)sig, pds_meas_epoch_top[0],
++		    modem_loc_diag.gnss_cn0_top4, tags);
++	}
++}
++
++static void
++annibale_pds_loc_rx(uint8_t flags, uint16_t txn, uint16_t msg, const uint8_t *tlvs, uint16_t tlen)
++{
++	if (flags == 0x02u) {
++		uint16_t result = 0, error = 0;
++		if (!svc_qmi_read_result(tlvs, tlen, &result, &error)) {
++			return;
++		}
++		if (msg == PDS_LOC_SET_MODE && pds_mode_txn != 0 && txn == pds_mode_txn) {
++			pds_mode_txn = 0;
++			pds_mode_deadline = 0;
++			if (result == 0) {
++				pds_mode_confirmed = 1;
++			}
++			printf("annibale-modem: PDS LOC mode result=%u err=%u\n", result, error);
++		} else if (msg == PDS_LOC_START && pds_start_txn != 0 && txn == pds_start_txn) {
++			pds_start_txn = 0;
++			pds_start_deadline = 0;
++			if (result == 0) {
++				pds_started = 1;
++			}
++			printf("annibale-modem: PDS LOC start result=%u err=%u\n", result, error);
++		} else if (msg == PDS_LOC_STOP && pds_stop_txn != 0 && txn == pds_stop_txn) {
++			pds_stop_txn = 0;
++			pds_stop_deadline = 0;
++			if (result == 0) {
++				pds_started = 0;
++			}
++			printf("annibale-modem: PDS LOC stop result=%u err=%u\n", result, error);
++		} else if (msg == PDS_LOC_SET_MEAS && pds_meas_txn != 0 && txn == pds_meas_txn) {
++			pds_meas_txn = 0;
++			pds_meas_deadline = 0;
++			if (result == 0) {
++				pds_meas_configured = 1;
++			}
++			printf("annibale-modem: PDS LOC measurement config result=%u err=%u\n", result, error);
++		}
++		return;
++	}
++	if (flags == 0x04u && msg == PDS_LOC_POSITION) {
++		struct bb_pds_fix fix;
++		pds_fix_events++;
++		if (!pds_fix_from_loc(tlvs, tlen, &fix)) {
++			pds_fix_bad++;
++			return;
++		}
++		if (pds_fix_head - pds_fix_tail >= sizeof(pds_fix_ring) / sizeof(pds_fix_ring[0])) {
++			pds_fix_bad++;
++			return;
++		}
++		fix.seq = pds_fix_head + 1u;
++		pds_fix_ring[pds_fix_head % 4u] = fix;
++		pds_fix_head++;
++	}
++	if (flags == 0x04u && msg == PDS_LOC_GNSS_MEAS) {
++		pds_meas_events++;
++		pds_meas_diag(tlvs, tlen);
++		pds_meas_convert(tlvs, tlen);
++	}
++}
++
++static void
++annibale_loc_slot_rx(bool current, uint8_t flags, uint16_t txn, uint16_t msg, const uint8_t *tlvs, uint16_t tlen)
++{
++	bool rev_done = false, retry_min = false;
++
++	if (current) {
++		annibale_pds_loc_rx(flags, txn, msg, tlvs, tlen);
++	}
++	modem_loc_handle_rx(flags, txn, msg, tlvs, tlen, &rev_done, &loc_reg_ok, &retry_min);
++	if (rev_done) {
++		loc_rev_done = true;
++	}
++	if (loc_rev_done && !loc_reg_sent) {
++		static const uint8_t loc_reg_tlvs[] = { 0x01, 0x08, 0x00, 0x87, 0x01, 0x00, 0x01, 0, 0, 0, 0,
++			0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
++		loc_reg_sent = true;
++		if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, loc_reg_tlvs, sizeof(loc_reg_tlvs)) == 0) {
++			printf("annibale-modem: QMI LOC REG_EVENTS mask=0x1000187\n");
++		}
++	}
++	if (retry_min && !loc_min_retried) {
++		static const uint8_t min_tlvs[] = { 0x01, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
++			0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
++		loc_min_retried = true;
++		if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, min_tlvs, sizeof(min_tlvs)) == 0) {
++			printf("annibale-modem: QMI LOC fallback REG_EVENTS mask=0x01\n");
++		}
++	}
++}
++
++void
++annibale_pds_set_wanted(int active, uint32_t interval_ms)
++{
++	lck_mtx_lock(&modem_lock);
++	pds_want_active = active != 0;
++	if (interval_ms != 0) {
++		pds_want_interval_ms = interval_ms;
++	}
++	lck_mtx_unlock(&modem_lock);
++}
++
++/*
++ * Runs after annibale_bb_poll on the modem worker, with no lock held.  One control request is
++ * outstanding on LOC at a time; position indications are copied out under modem_lock and queued
++ * to the bridge after releasing it.
++ */
++static void
++annibale_pds_worker_step(void)
++{
++	struct bb_pds_fix fixes[4];
++	struct pds_meas_batch measurement;
++	unsigned nfix = 0;
++	bool have_measurement = false;
++
++	lck_mtx_lock(&modem_lock);
++	if (!loc_reg_ok) {
++		pds_mode_confirmed = pds_started = 0;
++		pds_meas_configured = 0;
++		pds_mode_txn = pds_start_txn = pds_stop_txn = pds_meas_txn = 0;
++		pds_mode_deadline = pds_start_deadline = pds_stop_deadline = pds_meas_deadline = 0;
++		pds_fix_head = pds_fix_tail = 0;
++		modem_loc_diag.gnss_meas = modem_loc_diag.gnss_signal = modem_loc_diag.gnss_used = 0;
++		modem_loc_diag.gnss_cn0_max = modem_loc_diag.gnss_cn0_top4 = 0;
++		pds_meas_epoch_total = pds_meas_epoch_last = 0;
++		pds_meas_epoch_meas = pds_meas_epoch_signal = 0;
++		memset(pds_meas_epoch_top, 0, sizeof(pds_meas_epoch_top));
++		pds_meas_head = pds_meas_tail = 0;
++	}
++	if (qmi_slots[SLOT_LOC].online && loc_reg_ok) {
++		uint64_t now = mach_absolute_time();
++		if (pds_mode_txn != 0 && now >= pds_mode_deadline) {
++			pds_mode_txn = pds_mode_deadline = 0;
++			printf("annibale-modem: PDS LOC mode timeout\n");
++		}
++		if (pds_start_txn != 0 && now >= pds_start_deadline) {
++			pds_start_txn = pds_start_deadline = 0;
++			printf("annibale-modem: PDS LOC start timeout\n");
++		}
++		if (pds_stop_txn != 0 && now >= pds_stop_deadline) {
++			pds_stop_txn = pds_stop_deadline = 0;
++			printf("annibale-modem: PDS LOC stop timeout\n");
++		}
++		if (pds_meas_txn != 0 && now >= pds_meas_deadline) {
++			pds_meas_txn = pds_meas_deadline = 0;
++			printf("annibale-modem: PDS LOC measurement config timeout\n");
++		}
++		if (!pds_meas_configured && pds_meas_txn == 0) {
++			static const uint8_t meas_tlvs[] = { 0x10, 0x08, 0x00, 0x1f, 0, 0, 0, 0, 0, 0, 0 };
++			if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_SET_MEAS, meas_tlvs, sizeof(meas_tlvs), &pds_meas_txn) != 0) {
++				pds_meas_txn = 0;
++			} else {
++				clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_meas_deadline);
++			}
++		}
++		if (pds_want_active) {
++			if (!pds_mode_confirmed && pds_mode_txn == 0) {
++				static const uint8_t mode_tlvs[] = { 0x01, 0x04, 0x00, 0x04, 0, 0, 0 };
++				if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_SET_MODE, mode_tlvs, sizeof(mode_tlvs), &pds_mode_txn) != 0) {
++					pds_mode_txn = 0;
++				} else {
++					clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_mode_deadline);
++				}
++			} else if (pds_mode_confirmed && !pds_started && pds_start_txn == 0) {
++				uint8_t start_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID,
++					0x10, 0x04, 0x00, 0x01, 0, 0, 0, 0x12, 0x04, 0x00, 0x01, 0, 0, 0,
++					0x13, 0x04, 0x00, 0, 0, 0, 0 };
++				start_tlvs[21] = (uint8_t)pds_want_interval_ms;
++				start_tlvs[22] = (uint8_t)(pds_want_interval_ms >> 8);
++				start_tlvs[23] = (uint8_t)(pds_want_interval_ms >> 16);
++				start_tlvs[24] = (uint8_t)(pds_want_interval_ms >> 24);
++				if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_START, start_tlvs, sizeof(start_tlvs), &pds_start_txn) != 0) {
++					pds_start_txn = 0;
++				} else {
++					clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_start_deadline);
++				}
++			} else if (pds_start_txn == 0 && pds_started && pds_want_interval_ms != 0) {
++				/* The first implementation keeps the LOC subscription active until stop. */
++			}
++		} else if (pds_started && pds_stop_txn == 0) {
++			static const uint8_t stop_tlvs[] = { 0x01, 0x01, 0x00, PDS_LOC_SESSION_ID };
++			if (modem_qmi_send_ex(SLOT_LOC, PDS_LOC_STOP, stop_tlvs, sizeof(stop_tlvs), &pds_stop_txn) != 0) {
++				pds_stop_txn = 0;
++			} else {
++				clock_interval_to_deadline(5u, NSEC_PER_SEC, &pds_stop_deadline);
++			}
++		}
++	}
++	while (pds_fix_tail != pds_fix_head && nfix < 4u) {
++		fixes[nfix++] = pds_fix_ring[pds_fix_tail % 4u];
++		pds_fix_tail++;
++	}
++	if (pds_meas_tail != pds_meas_head) {
++		measurement = pds_meas_ring[pds_meas_tail % 4u];
++		pds_meas_tail++;
++		have_measurement = true;
++	}
++	lck_mtx_unlock(&modem_lock);
++	for (unsigned i = 0; i < nfix; i++) {
++		annibale_bb_pds_publish(&fixes[i]);
++		pds_fix_published++;
++	}
++	if (have_measurement) {
++		uint32_t first = measurement.count > 16u ? 16u : measurement.count;
++		annibale_bb_pds_publish_measurements(measurement.system, measurement.signal_type,
++		    measurement.clock_ms, measurement.measurements, first);
++		if (measurement.count > first) {
++			annibale_bb_pds_publish_measurements(measurement.system, measurement.signal_type,
++			    measurement.clock_ms, measurement.measurements + first, measurement.count - first);
++		}
++	}
++	static uint32_t pds_fix_diag_events;
++	if (pds_fix_events != pds_fix_diag_events &&
++	    (pds_fix_events <= 5u || (pds_fix_events % 60u) == 0u)) {
++		pds_fix_diag_events = pds_fix_events;
++		printf("annibale-modem: PDS LOC diag events=%u bad=%u core=%u status=%u pos=%u time=%u published=%u\n",
++		    pds_fix_events, pds_fix_bad, pds_fix_bad_core, pds_fix_bad_status, pds_fix_bad_pos,
++		    pds_fix_bad_time, pds_fix_published);
++	}
++}
+diff --git a/xnu/files/bsd/dev/annibale/annibale_modem_send.inc b/xnu/files/bsd/dev/annibale/annibale_modem_send.inc
+index 34dec21..ea92388 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_modem_send.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_modem_send.inc
+@@ -1,6 +1,6 @@
+ /* Standalone QMI submission and pending transaction publication under modem_lock. */
+ static int
+-modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
++modem_qmi_send_ex(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len, uint16_t *sent_txn)
+ {
+ 	struct qmi_svc_slot *s = &qmi_slots[slot_idx];
+ 	uint8_t buf[512];
+@@ -28,6 +28,9 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
+ 	}
+ 	modem_nas_trace_sent(slot_idx, msg_id, txn, error);
+ 	if (error == 0) {
++		if (sent_txn != NULL) {
++			*sent_txn = txn;
++		}
+ 		modem_wds_diag_sent(slot_idx, msg_id);
+ 		if (slot_idx == SLOT_NAS && msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
+ 			nas_serving_txn = txn;
+@@ -41,3 +44,9 @@ modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tl
+ 	}
+ 	return error;
+ }
++
++static int
++modem_qmi_send(unsigned slot_idx, uint16_t msg_id, const void *tlvs, uint16_t tlv_len)
++{
++	return modem_qmi_send_ex(slot_idx, msg_id, tlvs, tlv_len, NULL);
++}
+diff --git a/xnu/files/bsd/dev/annibale/annibale_modem_svc.inc b/xnu/files/bsd/dev/annibale/annibale_modem_svc.inc
+index c79e62d..6a73f62 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_modem_svc.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_modem_svc.inc
+@@ -603,6 +603,9 @@ static struct {
+ 	uint16_t dms_err, loc_err;
+ 	uint32_t loc_rev, loc_fix;
+ 	int32_t  loc_eng;
++	uint8_t  gnss_meas, gnss_signal, gnss_used;
++	uint16_t gnss_cn0_max, gnss_cn0_top4;
++	uint32_t gnss_seq;
+ } modem_loc_diag = {
+ 	.dms_mode = 0xffu, .uim_card = 0xffu, .uim_err = 0xffu, .loc_eng = -1, .loc_fix = 0xffu,
+ };
+@@ -611,11 +614,14 @@ static void
+ modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb)
+ {
+ 	snprintf(out, cap,
+-	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u",
++	    "dms_mode=%u dms_err=%u uim_card=%u uim_err=%u loc_reg=%u loc_fb=%u loc_err=%u loc_rev=%u loc_sv=%u loc_eng=%d loc_fix=%u "
++	    "gnss_meas=%u gnss_sig=%u gnss_used=%u gnss_cn0_max=%u gnss_cn0_top4=%u gnss_seq=%u",
+ 	    modem_loc_diag.dms_mode, modem_loc_diag.dms_err,
+ 	    modem_loc_diag.uim_card, modem_loc_diag.uim_err,
+ 	    loc_reg ? 1u : 0u, loc_fb ? 1u : 0u, modem_loc_diag.loc_err,
+-	    modem_loc_diag.loc_rev, modem_loc_diag.loc_sv, modem_loc_diag.loc_eng, modem_loc_diag.loc_fix);
++	    modem_loc_diag.loc_rev, modem_loc_diag.loc_sv, modem_loc_diag.loc_eng, modem_loc_diag.loc_fix,
++	    modem_loc_diag.gnss_meas, modem_loc_diag.gnss_signal, modem_loc_diag.gnss_used,
++	    modem_loc_diag.gnss_cn0_max, modem_loc_diag.gnss_cn0_top4, modem_loc_diag.gnss_seq);
+ }
+ 
+ static bool
+@@ -797,6 +803,7 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
+ 		if (v_tech != NULL && l_tech >= 4u) memcpy(&tech, v_tech, 4u);
+ 		if (v_fix != NULL && l_fix >= 4u) memcpy(&fix_cnt, v_fix, 4u);
+ 		if (v_sv != NULL && l_sv >= 1u) sv_used = v_sv[0];
++		modem_loc_diag.gnss_used = sv_used;
+ 		/* Privacy contract: never log raw latitude/longitude coordinates. */
+ 		printf("annibale-modem: QMI LOC pos_ind status=%u sid=%u has_latlon=%d tech=%#x fixes=%u sv_used=%u\n",
+ 		    st, sid, (v_lat != NULL && l_lat == 8u && v_lon != NULL && l_lon == 8u) ? 1 : 0,
+@@ -804,11 +811,16 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
+ 		break;
+ 	}
+ 	case 0x0025u: { /* QMI_LOC_EVENT_GNSS_SV_INFO_IND */
+-		uint16_t l_sv = 0;
++		uint16_t l_sv = 0, l_ext = 0;
+ 		const uint8_t *v_sv = annibale_qmi_find_tlv(tlvs, tlv_len, 0x10u, &l_sv);
++		const uint8_t *v_ext = annibale_qmi_find_tlv(tlvs, tlv_len, 0x11u, &l_ext);
+ 		uint8_t count = (v_sv != NULL && l_sv >= 1u) ? v_sv[0] : 0u;
++		static uint32_t sv_info_logs;
+ 		modem_loc_diag.loc_sv = count;
+-		printf("annibale-modem: QMI LOC sv_info count=%u\n", count);
++		if (sv_info_logs++ < 8u || (sv_info_logs & 15u) == 0u) {
++			printf("annibale-modem: QMI LOC sv_info count=%u tlv10_len=%u ext_len=%u ext_first=%u\n",
++			    count, l_sv, l_ext, v_ext != NULL && l_ext >= 1u ? v_ext[0] : 0u);
++		}
+ 		break;
+ 	}
+ 	case 0x0026u: { /* QMI_LOC_EVENT_NMEA_IND: log sentence tag only, never coordinates. */
+diff --git a/xnu/files/iokit/Kernel/AnnibaleBaseband.cpp b/xnu/files/iokit/Kernel/AnnibaleBaseband.cpp
+index 5d4357b..ceb91f4 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleBaseband.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleBaseband.cpp
+@@ -64,6 +64,7 @@ struct bb_frame {
+ 	uint8_t *data;
+ 	int modem_slot;
+ 	uint64_t generation;
++	void *owner;                       /* non-NULL: readable only by this user client */
+ };
+ struct bb_read {
+ 	OSAsyncReference64 reference;
+@@ -235,7 +236,7 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
+ /* ------------------------------------------------------------------ frame queues (bb_lock held) */
+ 
+ static void
+-bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1)
++bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1, void *owner = NULL)
+ {
+ 	bb_channel *c = &bb_ch[channel];
+ 	uint8_t *copy = len != 0 && len <= BB_FRAME_MAX ? static_cast<uint8_t *>(IOMallocData(len)) : NULL;
+@@ -252,7 +253,7 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1
+ 	}
+ 	memcpy(copy, data, len);
+ 	uint64_t generation = modem_slot >= 0 ? bb_qmux.client[modem_slot].generation : 0;
+-	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation };
++	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation, owner };
+ 	c->frames_out++;
+ 	c->bytes_out += len;
+ 	IOLockWakeup(bb_lock, c, false);
+@@ -276,22 +277,75 @@ bb_pop(uint32_t channel)
+ }
+ 
+ static bool
+-bb_frame_ready(uint32_t channel)
++bb_frame_current(const bb_frame &f)
++{
++	return f.modem_slot < 0 || bbq_queued_client_current(&bb_qmux, (unsigned)f.modem_slot, f.generation);
++}
++
++static bool
++bb_frame_matches(const bb_frame &f, void *owner)
++{
++	return f.owner == NULL || f.owner == owner;
++}
++
++static bool
++bb_frame_ready(uint32_t channel, void *owner = NULL)
+ {
+ 	bb_channel *c = &bb_ch[channel];
+ 
+-	while (c->count != 0) {
+-		const bb_frame &f = c->frames[c->head];
+-		if (f.modem_slot < 0 || bbq_queued_client_current(&bb_qmux, (unsigned)f.modem_slot, f.generation)) {
++	for (uint32_t i = 0; i < c->count;) {
++		bb_frame &f = c->frames[(c->head + i) % BB_QUEUE];
++		if (!bb_frame_current(f)) {
++			IOFreeData(f.data, f.len);
++			for (uint32_t j = i + 1; j < c->count; j++) {
++				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
++			}
++			c->count--;
++			c->frames[(c->head + c->count) % BB_QUEUE] = {};
++			c->dropped++;
++			continue;
++		}
++		if (bb_frame_matches(f, owner)) {
+ 			return true;
+ 		}
+-		bb_frame stale = bb_pop(channel);
+-		IOFreeData(stale.data, stale.len);
+-		c->dropped++;
++		i++;
+ 	}
+ 	return false;
+ }
+ 
++static bb_frame
++bb_take_frame(uint32_t channel, void *owner)
++{
++	bb_channel *c = &bb_ch[channel];
++	bb_frame f{};
++
++	for (uint32_t i = 0; i < c->count;) {
++		uint32_t at = (c->head + i) % BB_QUEUE;
++		if (!bb_frame_current(c->frames[at])) {
++			IOFreeData(c->frames[at].data, c->frames[at].len);
++			for (uint32_t j = i + 1; j < c->count; j++) {
++				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
++			}
++			c->count--;
++			c->frames[(c->head + c->count) % BB_QUEUE] = {};
++			c->dropped++;
++			continue;
++		}
++		if (!bb_frame_matches(c->frames[at], owner)) {
++			i++;
++			continue;
++		}
++		f = c->frames[at];
++		for (uint32_t j = i + 1; j < c->count; j++) {
++			c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
++		}
++		c->count--;
++		c->frames[(c->head + c->count) % BB_QUEUE] = {};
++		return f;
++	}
++	return f;
++}
++
+ static uint32_t
+ bb_qmux_channel(uint32_t qmux)
+ {
+@@ -307,6 +361,13 @@ bb_find_server(void *context, uint32_t service, uint32_t *node, uint32_t *port)
+ 	return annibale_qrtr_mpss_server_find(service, node, port);
+ }
+ 
++static uint64_t
++bb_find_loc(void *context, uint32_t service, uint32_t *node, uint32_t *port)
++{
++	(void)context;
++	return service == BBQ_SERVICE_LOC ? annibale_qrtr_mpss_server_find(service, node, port) : 0u;
++}
++
+ static void
+ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
+ {
+@@ -327,6 +388,7 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
+ }
+ 
+ #include "AnnibaleBasebandPolicy.inc"
++#include "AnnibaleBasebandPds.inc"
+ 
+ /* Apple's other private messages: each (service, message) is logged once and answered unsupported. */
+ static void
+@@ -364,11 +426,23 @@ bb_private(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
+ }
+ 
+ static void
+-bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
++bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = NULL)
+ {
+ 	uint32_t qmux = channel == BBB_QMUX1 ? 0u : 1u;
+ 	struct bbq_result r;
+ 
++	if (len >= BBQ_HDR && data[4] == 0 && data[0] == BBQ_IF_TYPE && bbq_rd16(data + 1) + 1u == len &&
++	    len >= BBQ_HDR + BBQ_CTL_HDR && data[BBQ_HDR] == BBQ_REQUEST && bbq_rd16(data + BBQ_HDR + 2) == BBQ_CTL_RELEASE_CLIENT_ID) {
++		uint32_t vl = 0;
++		const uint8_t *v = bbq_tlv(data + BBQ_HDR + BBQ_CTL_HDR, bbq_rd16(data + BBQ_HDR + 4), 0x01, &vl);
++		if (v != NULL && vl >= 2u) {
++			int slot = bbq_find_client(&bb_qmux, qmux, v[0], v[1]);
++			if (slot >= 0 && bb_qmux.client[slot].pds_proxy && bb_qmux.client[slot].owner != (uint64_t)(uintptr_t)owner) {
++				bb_qmux.dropped++;
++				return;
++			}
++		}
++	}
+ 	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
+ 
+ 	if (len >= BBQ_HDR) {
+@@ -376,6 +450,10 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
+ 	}
+ 	switch (r.action) {
+ 	case BBQ_REPLY:
++		if (data[4] == 0 && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS && bb_qmux.client[r.slot].pds_proxy) {
++			bb_qmux.client[r.slot].owner = (uint64_t)(uintptr_t)owner;
++			bb_qmux.client[r.slot].pds_service = 1;
++		}
+ 		if (data[4] == 0 && bb_trace_lines < BB_TRACE_BUDGET) {
+ 			bb_trace_lines++;
+ 			IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
+@@ -383,7 +461,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
+ 		if (data[4] != 0 && bb_refused++ < 64u) {
+ 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
+ 		}
+-		bb_push(channel, bb_out, r.len);
++		bb_push(channel, bb_out, r.len, -1, owner);
+ 		break;
+ 	case BBQ_FORWARD:
+ 		if (bb_pdc_local(channel, r, data + BBQ_HDR) || bb_coex_local(channel, r, data + BBQ_HDR) ||
+@@ -396,6 +474,11 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
+ 	case BBQ_PRIVATE:
+ 		bb_private(channel, r, data + BBQ_HDR);
+ 		break;
++	case BBQ_PDS:
++		if (bb_pds_request(channel, r, data + BBQ_HDR, (uint64_t)(uintptr_t)owner) == BB_PDS_REJECT) {
++			bb_qmux.dropped++;
++		}
++		break;
+ 	case BBQ_DROP:
+ 		break;
+ 	}
+@@ -423,7 +506,7 @@ bb_sahara_open(uint32_t channel)
+ 
+ /* One write from the host on a channel, after its bytes were copied in. */
+ static bool
+-bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
++bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len, void *owner)
+ {
+ 	bb_channel *c = &bb_ch[channel];
+ 	bool completed = false;
+@@ -431,7 +514,7 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
+ 	c->frames_in++;
+ 	c->bytes_in += len;
+ 	if (channel == BBB_QMUX1 || channel == BBB_QMUX2) {
+-		bb_host_qmux(channel, data, len);
++		bb_host_qmux(channel, data, len, owner);
+ 		return false;
+ 	}
+ 	if (channel == BBB_SAHARA) {
+@@ -451,6 +534,34 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
+ 	return completed;
+ }
+ 
++/* The user client that owns a local service is going away (bb_lock held). */
++static void
++bb_owner_closed(uint32_t channel, void *owner)
++{
++	bb_channel *c = &bb_ch[channel];
++
++	for (uint32_t i = 0; i < c->count;) {
++		uint32_t at = (c->head + i) % BB_QUEUE;
++		if (c->frames[at].owner != owner) {
++			i++;
++			continue;
++		}
++		IOFreeData(c->frames[at].data, c->frames[at].len);
++		for (uint32_t j = i + 1; j < c->count; j++) {
++			c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
++		}
++		c->count--;
++		c->frames[(c->head + c->count) % BB_QUEUE] = {};
++	}
++	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
++		struct bbq_client *client = &bb_qmux.client[i];
++		if (client->state == BBQ_OPEN && client->pds_proxy && client->channel == channel &&
++		    client->owner == (uint64_t)(uintptr_t)owner) {
++			bbq_release(&bb_qmux, i);
++		}
++	}
++}
++
+ static int bb_wds_format_status(void);
+ static void bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n);
+ static void bb_wds_modem_reset(void);
+@@ -732,6 +843,7 @@ annibale_bb_poll(void)
+ 	bb_pending_expire();
+ 	IOLockUnlock(bb_lock);
+ 	bb_wds_format_step();
++	bb_pds_reconcile_modem();
+ }
+ 
+ /* The MPSS has stopped or restarted: every client is released and ABM is told with CTL Sync on both channels. */
+@@ -878,14 +990,23 @@ bb_complete(thread_call_param_t, thread_call_param_t)
+ 		IOLockLock(bb_lock);
+ 		for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
+ 			bb_channel *ch = &bb_ch[c];
+-			if (ch->reads_waiting == 0 || !bb_frame_ready(c)) {
++			if (ch->reads_waiting == 0) {
+ 				continue;
+ 			}
+-			read = ch->reads[0];
+-			memmove(&ch->reads[0], &ch->reads[1], (--ch->reads_waiting) * sizeof(ch->reads[0]));
+-			frame = bb_pop(c);
+-			channel = ch;
+-			break;
++			for (uint32_t r = 0; r < ch->reads_waiting; r++) {
++				if (!bb_frame_ready(c, ch->reads[r].owner)) {
++					continue;
++				}
++				read = ch->reads[r];
++				memmove(&ch->reads[r], &ch->reads[r + 1], (ch->reads_waiting - r - 1) * sizeof(ch->reads[0]));
++				ch->reads_waiting--;
++				frame = bb_take_frame(c, read.owner);
++				channel = ch;
++				break;
++			}
++			if (channel != NULL) {
++				break;
++			}
+ 		}
+ 		IOLockUnlock(bb_lock);
+ 		if (channel == NULL) {
+diff --git a/xnu/files/iokit/Kernel/AnnibaleBasebandClients.inc b/xnu/files/iokit/Kernel/AnnibaleBasebandClients.inc
+index 409099c..307272b 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleBasebandClients.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleBasebandClients.inc
+@@ -98,6 +98,9 @@ AppleBasebandPCIUserClient::cancelReads(bool close)
+ 		}
+ 	}
+ 	uint32_t n = bb_detach_reads(ch, last ? NULL : this, ended);
++	if (close) {
++		bb_owner_closed(fChannel, this);
++	}
+ 	IOLockWakeup(bb_lock, ch, false);
+ 	IOLockUnlock(bb_lock);
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -132,7 +135,7 @@ AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	IOLockLock(bb_lock);
+-	bool completed = bb_host_write(fChannel, copy, len);
++	bool completed = bb_host_write(fChannel, copy, len, this);
+ 	IOLockUnlock(bb_lock);
+ 	if (completed) {
+ 		bb_sahara_stage_complete();
+@@ -216,14 +219,14 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
+ 		ch->sync_reads++;
+ 	}
+ 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
+-	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel) && waited == THREAD_AWAKENED) {
++	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel, this) && waited == THREAD_AWAKENED) {
+ 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
+ 	}
+ 	if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
+ 		IOLockUnlock(bb_lock);
+ 		return kIOReturnAborted;
+ 	}
+-	bb_frame frame = bb_pop(fChannel);
++	bb_frame frame = bb_take_frame(fChannel, this);
+ 	IOLockUnlock(bb_lock);
+ 	if (frame.data == NULL) {
+ 		return waited == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
+@@ -976,6 +979,7 @@ annibale_bb_start(void)
+ 		return;
+ 	}
+ 	bbq_init(&bb_qmux, bb_find_server, NULL);
++	bb_qmux.find_loc = bb_find_loc;
+ 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
+ 	bb_qmux.no_wds = no_wds == 1;
+ 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
+diff --git a/xnu/files/iokit/Kernel/AnnibaleBasebandPds.inc b/xnu/files/iokit/Kernel/AnnibaleBasebandPds.inc
+new file mode 100644
+index 0000000..a739e7a
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/AnnibaleBasebandPds.inc
+@@ -0,0 +1,392 @@
++/*
++ * PDS (service 6) is another vendor's interface to the MPSS LOC service (service 16).  The
++ * host-visible client id and framing stay intact; the control messages below update a
++ * per-client request, and the modem worker reconciles those requests into one LOC session.
++ */
++
++#include "../../bsd/dev/annibale/annibale_bb_pds_wire.h"
++
++enum bb_pds_action {
++	BB_PDS_REJECT = 0,
++	BB_PDS_ACCEPT = 1,
++};
++
++static uint32_t bb_pds_requests, bb_pds_unknown, bb_pds_malformed, bb_pds_last;
++static uint32_t bb_pds_published, bb_pds_dropped;
++
++static bool
++bb_pds_known(uint32_t message)
++{
++	switch (message) {
++	case 0x0000u:
++	case 0x0001u:
++	case 0x0020u:
++	case 0x0021u:
++	case 0x002au:
++	case 0x0031u:
++	case 0x0049u:
++	case 0x007eu:
++	case 0x5557u:
++	case 0x5558u:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool
++bb_pds_tlvs_valid(const uint8_t *p, uint32_t n)
++{
++	uint32_t off = 0;
++
++	while (off < n) {
++		uint32_t len;
++		if (n - off < 3u) {
++			return false;
++		}
++		len = bbq_rd16(p + off + 1);
++		if (len > n - off - 3u) {
++			return false;
++		}
++		off += 3u + len;
++	}
++	return true;
++}
++
++static void
++bb_pds_trace(const struct bbq_result &r, const uint8_t *sdu)
++{
++	char tags[112], values[48];
++	uint32_t enabled = 0;
++	uint32_t tlen = bbq_rd16(sdu + 5), off = 0, used = 0, vlen = 0;
++	const uint8_t *v;
++
++	tags[0] = values[0] = '\0';
++	while (off < tlen && used + 10u < sizeof(tags)) {
++		uint32_t len = bbq_rd16(sdu + BBQ_SDU_HDR + off + 1);
++		int n = snprintf(tags + used, sizeof(tags) - used, "%s%02x/%u", used ? "," : "", sdu[BBQ_SDU_HDR + off], len);
++		if (n <= 0 || used + (uint32_t)n >= sizeof(tags)) {
++			break;
++		}
++		used += (uint32_t)n;
++		off += 3u + len;
++	}
++	v = bbq_tlv(sdu + BBQ_SDU_HDR, tlen, 0x01u, &vlen);
++	if (v != NULL && vlen == 1u && (r.message == 0x0021u || r.message == 0x0031u || r.message == 0x0049u ||
++	    r.message == 0x5557u || r.message == 0x5558u)) {
++		snprintf(values, sizeof(values), " state=%u", v[0]);
++	} else if (v != NULL && vlen == 10u && r.message == 0x002au) {
++		snprintf(values, sizeof(values), " mode=%u timeout=%u interval=%u accuracy=%u", v[0], v[1], bbq_rd32(v + 2), bbq_rd32(v + 6));
++	} else if (r.message == 0x0001u) {
++		for (uint32_t i = 0; i < tlen;) {
++			uint32_t len = bbq_rd16(sdu + BBQ_SDU_HDR + i + 1);
++			if (i + 3u + len > tlen) {
++				break;
++			}
++			if (len == 1u && sdu[BBQ_SDU_HDR + i] >= 0x10u && sdu[BBQ_SDU_HDR + i] <= 0x24u &&
++			    sdu[BBQ_SDU_HDR + i + 3u] != 0) {
++				enabled |= 1u << (sdu[BBQ_SDU_HDR + i] - 0x10u);
++			}
++			i += 3u + len;
++		}
++		snprintf(values, sizeof(values), " events=%06x", enabled);
++	}
++	if (bb_pds_requests++ < 128u) {
++		IOLog("annibale-bb: PDS ch %u cid %u txn %u msg 0x%x len %u tags %s%s%s\n", r.channel + 1u, r.cid,
++		    bbq_rd16(sdu + 1), r.message, tlen, tags[0] ? tags : "-", values, bb_pds_known(r.message) ? "" : " unknown");
++	}
++}
++
++static uint32_t
++bb_pds_apply(struct bbq_client *c, uint32_t message, const uint8_t *tlvs, uint32_t tlen)
++{
++	uint32_t vlen = 0;
++	const uint8_t *v;
++
++	switch (message) {
++	case 0x0000u:
++		c->pds_service = 1;
++		c->pds_force_off = 0;
++		c->pds_auto = 0;
++		c->pds_mode = c->pds_timeout = 0;
++		c->pds_events = 0;
++		c->pds_interval_ms = c->pds_accuracy = 0;
++		return 0;
++	case 0x0001u: {
++		uint32_t off = 0;
++		while (off < tlen) {
++			uint32_t len = bbq_rd16(tlvs + off + 1);
++			if (len != 1u) {
++				return BBQ_ERR_MALFORMED;
++			}
++			if (tlvs[off] >= 0x10u && tlvs[off] <= 0x24u) {
++				uint32_t bit = 1u << (tlvs[off] - 0x10u);
++				if (tlvs[off + 3]) {
++					c->pds_events |= bit;
++				} else {
++					c->pds_events &= ~bit;
++				}
++			}
++			off += 4u;
++		}
++		return 0;
++	}
++	case 0x0021u:
++		v = bbq_tlv(tlvs, tlen, 0x01u, &vlen);
++		if (v == NULL || vlen != 1u) {
++			return BBQ_ERR_MISSING_ARGUMENT;
++		}
++		c->pds_service = v[0] != 0;
++		if (c->pds_service) {
++			c->pds_force_off = 0;
++		}
++		return 0;
++	case 0x002au: {
++		uint32_t seconds;
++		uint64_t ms;
++		v = bbq_tlv(tlvs, tlen, 0x01u, &vlen);
++		if (v == NULL || vlen != 10u) {
++			return BBQ_ERR_MISSING_ARGUMENT;
++		}
++		if (v[0] != 0) {
++			return BBQ_ERR_NOT_SUPPORTED;
++		}
++		seconds = bbq_rd32(v + 2);
++		ms = (uint64_t)seconds * 1000u;
++		if (seconds == 0 || ms > 3600000u) {
++			return BBQ_ERR_MISSING_ARGUMENT;
++		}
++		c->pds_mode = v[0];
++		c->pds_timeout = v[1];
++		c->pds_interval_ms = (uint32_t)ms;
++		c->pds_accuracy = bbq_rd32(v + 6);
++		return 0;
++	}
++	case 0x0031u:
++		v = bbq_tlv(tlvs, tlen, 0x01u, &vlen);
++		if (v == NULL || vlen != 1u) {
++			return BBQ_ERR_MISSING_ARGUMENT;
++		}
++		c->pds_auto = v[0] != 0;
++		return 0;
++	case 0x0049u:
++		v = bbq_tlv(tlvs, tlen, 0x01u, &vlen);
++		if (v == NULL || vlen != 1u) {
++			return BBQ_ERR_MISSING_ARGUMENT;
++		}
++		c->pds_force_off = v[0] != 0;
++		return 0;
++	default:
++		return 0;
++	}
++}
++
++static bool
++bb_pds_active(const struct bbq_client *c)
++{
++	return c->state == BBQ_OPEN && c->pds_proxy && c->pds_service && !c->pds_force_off && c->pds_auto &&
++	    c->pds_interval_ms != 0;
++}
++
++/*
++ * The bridge holds bb_lock here.  Replies carry the external service and client id; none of the
++ * internal LOC identifiers enter the host frame.
++ */
++static enum bb_pds_action
++bb_pds_request(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu, uint64_t owner)
++{
++	struct bbq_client *c = r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS ? &bb_qmux.client[r.slot] : NULL;
++	const uint8_t *tlvs = sdu + BBQ_SDU_HDR;
++	uint32_t tlen = bbq_rd16(sdu + 5), n, extra_len = 0, error = 0;
++	uint8_t extra[5];
++
++	if (c == NULL || c->state != BBQ_OPEN || !c->pds_proxy || c->owner != owner) {
++		bb_pds_requests++;
++		return BB_PDS_REJECT;
++	}
++	if (!bb_pds_tlvs_valid(tlvs, tlen)) {
++		bb_pds_malformed++;
++		error = BBQ_ERR_MALFORMED;
++	} else {
++		bb_pds_trace(r, sdu);
++		error = bb_pds_apply(c, r.message, tlvs, tlen);
++	}
++	if (!bb_pds_known(r.message)) {
++		bb_pds_unknown++;
++	}
++	bb_pds_last = r.message;
++	if (error == 0 && r.message == 0x0020u) {
++		extra[0] = 0x01u;
++		bbq_wr16(extra + 1, 2);
++		extra[3] = c->pds_service;
++		extra[4] = bb_pds_active(c) ? 2 : 1;
++		extra_len = 5;
++	}
++	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, BBQ_SERVICE_PDS, r.cid, error,
++	    extra_len ? extra : BBQ_NULL, extra_len, bb_out, sizeof(bb_out));
++	if (n == 0) {
++		return BB_PDS_REJECT;
++	}
++	bb_push(channel, bb_out, n, r.slot, (void *)(uintptr_t)owner);
++	return BB_PDS_ACCEPT;
++}
++
++/* Called after annibale_bb_poll releases bb_lock; the modem worker is the only caller. */
++static void
++bb_pds_reconcile_modem(void)
++{
++	uint32_t interval = 0;
++	int active = 0;
++
++	IOLockLock(bb_lock);
++	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
++		const struct bbq_client *c = &bb_qmux.client[i];
++		if (bb_pds_active(c)) {
++			active = 1;
++			if (interval == 0 || c->pds_interval_ms < interval) {
++				interval = c->pds_interval_ms;
++			}
++		}
++	}
++	IOLockUnlock(bb_lock);
++	annibale_pds_set_wanted(active, interval ? interval : 1000u);
++}
++
++/*
++ * The LOC indication has already been validated and converted outside bb_lock.  This function
++ * only encodes fixed-width integers/floats and queues one complete indication per client.
++ */
++extern "C" void
++annibale_bb_pds_publish(const struct bb_pds_fix *fix)
++{
++	uint8_t pos[105], tlvs[112];
++	uint32_t unsubscribed = 0, stale = 0, queued = 0;
++
++	if (bb_pds_encode_position(fix, pos) == 0) {
++		return;
++	}
++	tlvs[0] = 0x12u;
++	bbq_wr16(tlvs + 1, 1);
++	tlvs[3] = 0;
++	tlvs[4] = 0x13u;
++	bbq_wr16(tlvs + 5, 105);
++	__builtin_memcpy(tlvs + 7, pos, sizeof(pos));
++
++	IOLockLock(bb_lock);
++	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
++		const struct bbq_client *c = &bb_qmux.client[i];
++		uint32_t n;
++		if (!bb_pds_active(c) || (c->pds_events & (1u << (0x12u - 0x10u))) == 0 ||
++		    !bbq_client_current(&bb_qmux, c)) {
++			bb_pds_dropped++;
++			if (!bb_pds_active(c)) {
++				continue;
++			}
++			if ((c->pds_events & (1u << (0x12u - 0x10u))) == 0) {
++				unsubscribed++;
++			} else {
++				stale++;
++			}
++			continue;
++		}
++		n = bbq_service_message(BBQ_INDICATION, 0, 0x0001u, BBQ_SERVICE_PDS, c->cid, 0, tlvs, sizeof(tlvs),
++		    bb_out, sizeof(bb_out));
++		if (n != 0) {
++			bb_push(bb_qmux_channel(c->channel), bb_out, n, (int)i, (void *)(uintptr_t)c->owner);
++			bb_pds_published++;
++			queued++;
++		}
++	}
++	IOLockUnlock(bb_lock);
++	if (fix->seq == 1u || (fix->seq % 60u) == 0u) {
++		IOLog("annibale-bb: PDS indication seq=%u queued=%u unsubscribed=%u stale=%u\n",
++		    fix->seq, queued, unsubscribed, stale);
++	}
++}
++
++static uint8_t *
++bb_pds_put_tlv(uint8_t *p, uint8_t tag, uint16_t len)
++{
++	p[0] = tag;
++	bbq_wr16(p + 1, len);
++	return p + 3;
++}
++
++static uint32_t
++bb_pds_build_measurement_tlvs(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
++    const struct bb_pds_measurement *measurements, uint32_t count, uint8_t *p)
++{
++	uint8_t *start = p, *v;
++	uint64_t full_clock = clock_ms;
++
++	v = bb_pds_put_tlv(p, 0x01u, 1);
++	v[0] = 1;
++	p = v + 1;
++	v = bb_pds_put_tlv(p, 0x02u, 1);
++	v[0] = 1;
++	p = v + 1;
++	v = bb_pds_put_tlv(p, 0x03u, 1);
++	v[0] = system;
++	p = v + 1;
++
++	v = bb_pds_put_tlv(p, 0x10u, 14);
++	bbq_wr32(v, clock_ms);
++	v[4] = 1;
++	bbq_wr32(v + 5, (uint32_t)full_clock);
++	bbq_wr32(v + 9, (uint32_t)(full_clock >> 32));
++	v[13] = 0;
++	p = v + 14;
++	v = bb_pds_put_tlv(p, 0x15u, 4);
++	bbq_wr32(v, 0);
++	p = v + 4;
++	v = bb_pds_put_tlv(p, 0x1eu, 4);
++	bbq_wr32(v, signal_type);
++	p = v + 4;
++	v = bb_pds_put_tlv(p, 0x1du, (uint16_t)(1u + 101u * count));
++	v[0] = (uint8_t)count;
++	p = v + 1;
++	for (uint32_t i = 0; i < count; i++) {
++		p += bb_pds_encode_measurement(&measurements[i], p);
++	}
++	return (uint32_t)(p - start);
++}
++
++extern "C" void
++annibale_bb_pds_publish_measurements(uint8_t system, uint32_t signal_type, uint32_t clock_ms,
++    const struct bb_pds_measurement *measurements, uint32_t count)
++{
++	uint8_t tlvs[1712];
++	static uint32_t published, dropped;
++
++	if (measurements == NULL || count == 0) {
++		return;
++	}
++	if (count > 16u) {
++		count = 16u;
++	}
++	uint32_t length = bb_pds_build_measurement_tlvs(system, signal_type, clock_ms, measurements, count, tlvs);
++	uint32_t queued = 0;
++
++	IOLockLock(bb_lock);
++	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
++		const struct bbq_client *c = &bb_qmux.client[i];
++		uint32_t n;
++		if (!bb_pds_active(c) || !bbq_client_current(&bb_qmux, c)) {
++			continue;
++		}
++		n = bbq_service_message(BBQ_INDICATION, 0, 0x0091u, BBQ_SERVICE_PDS, c->cid, 0, tlvs, length,
++		    bb_out, sizeof(bb_out));
++		if (n != 0) {
++			bb_push(bb_qmux_channel(c->channel), bb_out, n, (int)i, (void *)(uintptr_t)c->owner);
++			published++;
++			queued++;
++		}
++	}
++	IOLockUnlock(bb_lock);
++	if (queued == 0) {
++		dropped++;
++	}
++	if (((published + dropped) & 63u) == 0u) {
++		IOLog("annibale-bb: PDS measurement indications queued=%u dropped=%u\n", published, dropped);
++	}
++}
+diff --git a/xnu/files/osfmk/arm64/loader_return.c b/xnu/files/osfmk/arm64/loader_return.c
+index 01e7a5e..67e4132 100644
+--- a/xnu/files/osfmk/arm64/loader_return.c
++++ b/xnu/files/osfmk/arm64/loader_return.c
+@@ -40,9 +40,9 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
+  * recent part (a ring); room is left for what is appended on the way out (the kernel message
+  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
+  */
+-#define LOADER_LOG_SIZE (1536 * 1024)
++#define LOADER_LOG_SIZE (2048 * 1024)
+ #define LOADER_LOG_HEAD (256 * 1024)
+-#define LOADER_LOG_RING (1024 * 1024)
++#define LOADER_LOG_RING (1536 * 1024)
+ 
+ #if defined(GENERIC_GIC_V3_IRQ)
+ extern void gic_v3_irq_quiesce(void);
+@@ -134,7 +134,6 @@ static uint64_t loader_l2[512] __attribute__((aligned(4096)));
+ static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
+ static bool     loader_log_wrapped;
+ static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
+-static char     loader_log_scratch[LOADER_LOG_RING];
+ 
+ /*
+  * Characters come from every processor, and from interrupt handlers on top of whatever was
+@@ -487,12 +486,22 @@ loader_log_put_locked(char c)
+ 	}
+ }
+ 
++static void
++loader_log_reverse(char *p, uint32_t n)
++{
++	for (uint32_t i = 0; i < n / 2u; i++) {
++		char c = p[i];
++		p[i] = p[n - 1u - i];
++		p[n - 1u - i] = c;
++	}
++}
++
+ /* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */
+ static void
+ loader_log_linearize(void)
+ {
+-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
+-	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
++	static const char note[] = "\n\n[... the middle of the log was dropped ...]\n\n";
++	char *ring = loader_log + LOADER_LOG_HEAD;
+ 
+ 	if (loader_log_linear) {
+ 		return;
+@@ -501,12 +510,13 @@ loader_log_linearize(void)
+ 	if (!loader_log_wrapped) {
+ 		return;
+ 	}
+-	__builtin_memcpy(loader_log_scratch, loader_log + LOADER_LOG_HEAD + loader_log_ring_at, older);
+-	__builtin_memcpy(loader_log_scratch + older, loader_log + LOADER_LOG_HEAD, loader_log_ring_at);
++	if (loader_log_ring_at != 0) {
++		loader_log_reverse(ring, loader_log_ring_at);
++		loader_log_reverse(ring + loader_log_ring_at, LOADER_LOG_RING - loader_log_ring_at);
++		loader_log_reverse(ring, LOADER_LOG_RING);
++	}
+ 	/* the note takes the place of the oldest characters of the ring */
+-	__builtin_memcpy(loader_log + n, note, sizeof(note) - 1);
+-	n += sizeof(note) - 1;
+-	__builtin_memcpy(loader_log + n, loader_log_scratch + sizeof(note) - 1, LOADER_LOG_RING - (sizeof(note) - 1));
++	__builtin_memcpy(ring, note, sizeof(note) - 1);
+ 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
+ }
+ 

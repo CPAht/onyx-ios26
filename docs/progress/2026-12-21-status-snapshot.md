@@ -83,4 +83,4 @@ adreno8: 15: HFI 100 word 0: ... 6f636572 65206472 726f7272  → "record error"
 2. 或止损：接受"系统跑着但黑屏"，转攻源像素合成（卡点 B）。
 3. 低门槛贡献：跑长 run 看 swap 是否随时间累积到可见桌面。
 
-详见 [README.md](../README.md) 与 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+详见 [README.md](../README.md) 与 [协作约定](../../AGENTS.md)。

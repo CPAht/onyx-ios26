@@ -1,0 +1,402 @@
+From f35bb63e6fd2d53c87621f899e66572f2a0587bb Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sat, 19 Dec 2026 15:02:22 +0800
+Subject: [PATCH 06/23] capture: self-contained draw replay material in the
+ plist
+
+The character colour investigation needs a captured draw replayed
+bit-exactly on the device and the host, and three pieces of state were
+missing or unreachable:
+
+- the vertex descriptor was only recoverable from the prewarm harvest
+  by matching module bytes, which fails when the capture keeps a
+  different length than the harvest record. The pipeline object now
+  keeps the whole descriptor (31 attributes, 31 layouts) and the
+  attachment formats as created, and rw_capture_vertex serializes them
+  into the capture plist as vattrs/vlayouts/colorFormats/depthFormat,
+  so a capture is complete replay material on its own.
+
+- small character part draws (eyes, accessories, tens of indices)
+  arrive before the large mesh draws and spent the sync-matched budget
+  before the draw worth replaying. ANNIBALE_MATCH_MINCOUNT sets the
+  smallest vertex count a draw must carry to be captured.
+
+- the earlier sampler-state and texture-binding serialization, the
+  post-draw attachment readback through rwa_texture_dump, and the
+  capture-time binding dump are the g55 round's instrumentation, so far
+  uncommitted; they belong to the same capture-completeness change.
+
+(cherry picked from commit 621fff9dfbe43a5fef1af4e8beead7f3ef583dc6)
+---
+ tools/userland-driver/annibalemetal.m         |  13 ++
+ .../annibalemetal_buffer_pipeline.inc         |  47 +++--
+ .../annibalemetal_commandbuffer_submit.inc    |   2 +
+ .../userland-driver/annibalemetal_device.inc  |   8 +-
+ tools/userland-driver/annibalemetal_diag.inc  | 176 ++++++++++++++++++
+ tools/userland-driver/annibalemetal_mesa.inc  |   2 +
+ 6 files changed, 233 insertions(+), 15 deletions(-)
+
+diff --git a/tools/userland-driver/annibalemetal.m b/tools/userland-driver/annibalemetal.m
+index 240dcb8..56b1bab 100644
+--- a/tools/userland-driver/annibalemetal.m
++++ b/tools/userland-driver/annibalemetal.m
+@@ -1028,12 +1028,25 @@ @interface AnnibaleMetalRenderPipeline : _MTLRenderPipelineState {
+ 	NSString *_vertexName;
+ 	NSString *_fragmentName;
+ 	unsigned _vattrMeta[4][4]; /* [attr 0..3] = { format, offset, buffer_index, stride } */
++	/* the whole vertex descriptor and the attachment formats, for rw_capture_vertex:
++	 * a replayed draw is only the draw it was when every attribute is fetched the way
++	 * the game declared it, and the harvest's copy is matched to a capture by module
++	 * bytes the capture itself does not always keep whole */
++	unsigned _vdescAttr[31][3];   /* format, offset, buffer_index; format 0 = unconfigured */
++	unsigned _vdescLayout[31][3]; /* stride, step_function, step_rate */
++	unsigned _colorFormats[8];
++	unsigned _depthFormat, _stencilFormat;
+ }
+ - (struct rwa_render *)render;
+ - (const struct rwa_color_blend *)colorBlendAtIndex:(unsigned)index;
+ - (NSString *)vertexFunctionName;
+ - (NSString *)fragmentFunctionName;
+ - (const struct rw_g32_vattr_meta *)vertexAttrMeta:(unsigned)index;
++- (const unsigned *)vertexDescAttrs;    /* 31x3, format/offset/buffer_index */
++- (const unsigned *)vertexDescLayouts;  /* 31x3, stride/step_function/step_rate */
++- (const unsigned *)colorFormats;       /* 8 */
++- (unsigned)depthFormat;
++- (unsigned)stencilFormat;
+ /* Not part of any Metal protocol: whether this pipeline's fragment shader stores to
+  * [[depth]], which only whoever read the shader knows. A pass without a depth attachment
+  * drops those writes -- Metal's own behaviour -- and a draw that says so is the difference
+diff --git a/tools/userland-driver/annibalemetal_buffer_pipeline.inc b/tools/userland-driver/annibalemetal_buffer_pipeline.inc
+index ad8cc5c..135b7df 100644
+--- a/tools/userland-driver/annibalemetal_buffer_pipeline.inc
++++ b/tools/userland-driver/annibalemetal_buffer_pipeline.inc
+@@ -474,27 +474,45 @@
+ 	if (vdesc != nil) {
+ 		id attrs = [vdesc attributes];
+ 		id layouts = [vdesc layouts];
+-		for (unsigned i = 0; i < 4; i++) {
++		for (unsigned i = 0; i < 31; i++) {
+ 			id a = attrs != nil ? [attrs objectAtIndexedSubscript:i] : nil;
+-			if (a == nil) {
++			if (a == nil)
+ 				continue;
+-			}
+ 			unsigned fmt = (unsigned)[a format];
+ 			unsigned off = (unsigned)[a offset];
+ 			unsigned bi = (unsigned)[a bufferIndex];
+-			unsigned st = 0;
+-			if (fmt != 0 && layouts != nil && bi < RW_MAX_BUFFERS) {
+-				id l = [layouts objectAtIndexedSubscript:bi];
+-				if (l != nil) {
+-					st = (unsigned)[l stride];
++			_vdescAttr[i][0] = fmt;
++			_vdescAttr[i][1] = off;
++			_vdescAttr[i][2] = bi;
++			if (i < 4) {
++				unsigned st = 0;
++				if (fmt != 0 && layouts != nil && bi < RW_MAX_BUFFERS) {
++					id l = [layouts objectAtIndexedSubscript:bi];
++					if (l != nil)
++						st = (unsigned)[l stride];
+ 				}
++				_vattrMeta[i][0] = fmt;
++				_vattrMeta[i][1] = off;
++				_vattrMeta[i][2] = bi;
++				_vattrMeta[i][3] = st;
+ 			}
+-			_vattrMeta[i][0] = fmt;
+-			_vattrMeta[i][1] = off;
+-			_vattrMeta[i][2] = bi;
+-			_vattrMeta[i][3] = st;
+ 		}
++		for (unsigned k = 0; k < 31; k++) {
++			id l = layouts != nil ? [layouts objectAtIndexedSubscript:k] : nil;
++			if (l == nil)
++				continue;
++			_vdescLayout[k][0] = (unsigned)[l stride];
++			_vdescLayout[k][1] = (unsigned)[l stepFunction];
++			_vdescLayout[k][2] = (unsigned)[l stepRate];
++		}
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		MTLRenderPipelineColorAttachmentDescriptor *fmtatt = descriptor != nil ?
++		    [[descriptor colorAttachments] objectAtIndexedSubscript:i] : nil;
++		_colorFormats[i] = fmtatt != nil ? (unsigned)[fmtatt pixelFormat] : 0;
+ 	}
++	_depthFormat = descriptor != nil ? (unsigned)[descriptor depthAttachmentPixelFormat] : 0;
++	_stencilFormat = descriptor != nil ? (unsigned)[descriptor stencilAttachmentPixelFormat] : 0;
+ 	for (unsigned i = 0; i < 8; i++) {
+ 		MTLRenderPipelineColorAttachmentDescriptor *att = descriptor != nil ?
+ 		    [[descriptor colorAttachments] objectAtIndexedSubscript:i] : nil;
+@@ -552,6 +570,11 @@
+ {
+ 	return index < 4 ? (const struct rw_g32_vattr_meta *)_vattrMeta[index] : NULL;
+ }
++- (const unsigned *)vertexDescAttrs   { return &_vdescAttr[0][0]; }
++- (const unsigned *)vertexDescLayouts { return &_vdescLayout[0][0]; }
++- (const unsigned *)colorFormats      { return _colorFormats; }
++- (unsigned)depthFormat               { return _depthFormat; }
++- (unsigned)stencilFormat             { return _stencilFormat; }
+ - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
+ - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
+ - (unsigned)vertexStreamCount { return _info.vertex_streams; }
+diff --git a/tools/userland-driver/annibalemetal_commandbuffer_submit.inc b/tools/userland-driver/annibalemetal_commandbuffer_submit.inc
+index 7c9d14e..6e3ab1b 100644
+--- a/tools/userland-driver/annibalemetal_commandbuffer_submit.inc
++++ b/tools/userland-driver/annibalemetal_commandbuffer_submit.inc
+@@ -579,6 +579,8 @@ rw_yield_adopt(struct rwa_device *device)
+ 			if (sync && ![self syncDraw:work index:work_index sample:sample why:why size:sizeof(why)]) {
+ 				goto done;
+ 			}
++			if (matched && getenv("ANNIBALE_REPLAY_VERTEX") != NULL)
++				rw_capture_outputs(work);
+ 			/* The window line reports draws by the microsecond on average, which is
+ 			 * the wrong shape for the first draw of a process: that one carries the
+ 			 * library's own setup and can take seconds. Said on its own line. */
+diff --git a/tools/userland-driver/annibalemetal_device.inc b/tools/userland-driver/annibalemetal_device.inc
+index 8b28b2a..5e00c6d 100644
+--- a/tools/userland-driver/annibalemetal_device.inc
++++ b/tools/userland-driver/annibalemetal_device.inc
+@@ -819,9 +819,11 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
+ 		rw_print("%s\n", why);
+ 		return nil;
+ 	}
+-	return [[AnnibaleMetalSampler alloc] initWithAnnibaleDevice:self
+-							 sampler:sampler
+-						      descriptor:descriptor];
++	AnnibaleMetalSampler *object = [[AnnibaleMetalSampler alloc] initWithAnnibaleDevice:self
++									 sampler:sampler
++							      descriptor:descriptor];
++	rw_sampler_register(object, &state);
++	return object;
+ }
+ 
+ /*
+diff --git a/tools/userland-driver/annibalemetal_diag.inc b/tools/userland-driver/annibalemetal_diag.inc
+index 0067318..f3bc76a 100644
+--- a/tools/userland-driver/annibalemetal_diag.inc
++++ b/tools/userland-driver/annibalemetal_diag.inc
+@@ -103,6 +103,42 @@ rw_gpu_yield(void)
+  * and the compiler library keeps the last eight per kernel. */
+ #define RW_YIELD_MAX_PIECES 8u
+ 
++/* The state every sampler was created with, keyed by the sampler object: a capture of a
++ * draw (rw_capture_vertex) names the bindings it ran with, and the object alone says nothing
++ * about filtering. Samplers are few and never destroyed in practice; a full table stops
++ * registering, it does not evict. */
++#define RW_SAMPLER_REGISTRY 512
++static struct {
++	const void *object;
++	struct rwa_sampler_state state;
++} rw_sampler_registry[RW_SAMPLER_REGISTRY];
++static unsigned rw_sampler_registry_count;
++static pthread_mutex_t rw_sampler_registry_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void
++rw_sampler_register(const void *object, const struct rwa_sampler_state *state)
++{
++	pthread_mutex_lock(&rw_sampler_registry_lock);
++	if (rw_sampler_registry_count < RW_SAMPLER_REGISTRY) {
++		rw_sampler_registry[rw_sampler_registry_count].object = object;
++		rw_sampler_registry[rw_sampler_registry_count].state = *state;
++		rw_sampler_registry_count++;
++	}
++	pthread_mutex_unlock(&rw_sampler_registry_lock);
++}
++
++static const struct rwa_sampler_state *
++rw_sampler_lookup(const void *object)
++{
++	const struct rwa_sampler_state *found = NULL;
++	pthread_mutex_lock(&rw_sampler_registry_lock);
++	for (unsigned i = 0; i < rw_sampler_registry_count; i++)
++		if (rw_sampler_registry[i].object == object)
++			found = &rw_sampler_registry[i].state;
++	pthread_mutex_unlock(&rw_sampler_registry_lock);
++	return found;
++}
++
+ /* ANNIBALE_SYNC_MATCHED_DRAWS=1..16 selects THUMB_MATCH names; the old global switch wins.
+  * The process-wide attempt budget is consumed under rw_commit_lock and never replenished.
+  * A selected finish also waits for preceding work; it does not isolate that draw's failure. */
+@@ -444,6 +480,14 @@ rw_take_matched_draw(AnnibaleMetalWork *work, unsigned commit, unsigned index)
+ 	if (!rw_matched_sync() || !rw_matched_left || commit < rw_thumb_from ||
+ 	    !rw_thumb_work_wanted(work, commit))
+ 		return false;
++	/* The smallest index count a draw must carry to be captured: a character renders
++	 * as dozens of small part draws ahead of the few large ones, and without the
++	 * floor the budget is spent before the draw worth replaying arrives. */
++	{
++		const char *floor = getenv("ANNIBALE_MATCH_MINCOUNT");
++		if (floor != NULL && work->vertexCount < (unsigned)strtoul(floor, NULL, 10))
++			return false;
++	}
+ 	if (mesa.flush == NULL || mesa.finish == NULL) {
+ 		RW_ONCE("sync matched: unavailable flush/finish; no draw selected\n");
+ 		return false;
+@@ -456,6 +500,33 @@ rw_take_matched_draw(AnnibaleMetalWork *work, unsigned commit, unsigned index)
+ 
+ /* Called after the preceding GPU work has finished. Preserve bytes from the bound
+  * offset to the end: a sprite index can select records far beyond the first page. */
++/* The attachments a captured draw wrote, read after the draw completes: rw_capture_vertex
++ * runs before the draw, so it cannot answer what the draw produced, and the once-rule of the
++ * dump means the first post-draw read is the only one a texture object ever writes down. */
++static void
++rw_capture_outputs(AnnibaleMetalWork *work)
++{
++	if (mesa.texture_dump == NULL)
++		return;
++	for (unsigned i = 0; i < 8; i++) {
++		id texture = work->color[i];
++		if (!texture)
++			continue;
++		struct rwa_texture *mesa_texture = NULL;
++		if ([texture respondsToSelector:@selector(mesaTexture)])
++			mesa_texture = ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("mesaTexture"));
++		if (mesa_texture != NULL)
++			mesa.texture_dump(mesa_texture);
++	}
++	if (work->depth != nil) {
++		struct rwa_texture *mesa_texture = NULL;
++		if ([work->depth respondsToSelector:@selector(mesaTexture)])
++			mesa_texture = ((void *(*)(id, SEL))objc_msgSend)(work->depth, sel_registerName("mesaTexture"));
++		if (mesa_texture != NULL)
++			mesa.texture_dump(mesa_texture);
++	}
++}
++
+ static void
+ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit, unsigned index)
+ {
+@@ -508,6 +579,111 @@ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit,
+ 			fragment_buffers[[@(i) stringValue]] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
+ 			    length:size - offset freeWhenDone:NO];
+ 		}
++		/* The texture and sampler bindings of the draw: the texture value is the compiler
++		 * library's object pointer, which is the annibale-raw-0xPTR dump's name, so a
++		 * replay binds the very bytes the draw sampled; the sampler value is the state
++		 * the sampler was created with, which decides what filtering the sample sees. */
++		NSMutableDictionary *textures = [NSMutableDictionary dictionary];
++		NSMutableDictionary *samplers = [NSMutableDictionary dictionary];
++		NSMutableDictionary *vertex_textures = [NSMutableDictionary dictionary];
++		NSMutableDictionary *vertex_samplers = [NSMutableDictionary dictionary];
++		for (unsigned i = 0; i < work->textureCount; i++) {
++			id texture = work->textures[i];
++			if (!texture)
++				continue;
++			struct rwa_texture *mesa_texture = NULL;
++			if ([texture respondsToSelector:@selector(mesaTexture)])
++				mesa_texture = ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("mesaTexture"));
++			if (mesa_texture != NULL && mesa.texture_dump != NULL)
++				mesa.texture_dump(mesa_texture);
++			textures[[@(i) stringValue]] =
++			    [NSString stringWithFormat:@"%p", (void *)mesa_texture];
++		}
++		for (unsigned i = 0; i < work->vertexTextureCount; i++) {
++			id texture = work->vertexTextures[i];
++			if (!texture)
++				continue;
++			struct rwa_texture *mesa_texture = NULL;
++			if ([texture respondsToSelector:@selector(mesaTexture)])
++				mesa_texture = ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("mesaTexture"));
++			if (mesa_texture != NULL && mesa.texture_dump != NULL)
++				mesa.texture_dump(mesa_texture);
++			vertex_textures[[@(i) stringValue]] =
++			    [NSString stringWithFormat:@"%p", (void *)mesa_texture];
++		}
++		for (unsigned i = 0; i < work->samplerCount; i++) {
++			id sampler = work->samplers[i];
++			if (!sampler)
++				continue;
++			const struct rwa_sampler_state *state = rw_sampler_lookup(sampler);
++			samplers[[@(i) stringValue]] = state ?
++			    [NSString stringWithFormat:@"addr %u %u %u min %u mag %u mip %u cmp %u aniso %u norm %u lod %g %g",
++			        state->address[0], state->address[1], state->address[2],
++			        state->min_filter, state->mag_filter, state->mip_filter,
++			        state->compare_function, state->max_anisotropy,
++			        state->normalized_coordinates, state->lod_min, state->lod_max] :
++			    @"unregistered";
++		}
++		for (unsigned i = 0; i < work->vertexSamplerCount; i++) {
++			id sampler = work->vertexSamplers[i];
++			if (!sampler)
++				continue;
++			const struct rwa_sampler_state *state = rw_sampler_lookup(sampler);
++			vertex_samplers[[@(i) stringValue]] = state ?
++			    [NSString stringWithFormat:@"addr %u %u %u min %u mag %u mip %u cmp %u aniso %u norm %u lod %g %g",
++			        state->address[0], state->address[1], state->address[2],
++			        state->min_filter, state->mag_filter, state->mip_filter,
++			        state->compare_function, state->max_anisotropy,
++			        state->normalized_coordinates, state->lod_min, state->lod_max] :
++			    @"unregistered";
++		}
++		capture[@"textures"] = textures;
++		capture[@"samplers"] = samplers;
++		capture[@"vertexTextures"] = vertex_textures;
++		capture[@"vertexSamplers"] = vertex_samplers;
++		/* The vertex descriptor and attachment formats as the pipeline was created: a
++		 * capture is self-contained replay material only when the fetch layout travels
++		 * with it, because the harvest's copy cannot always be matched to this draw. */
++		if (work->render != nil) {
++			NSMutableDictionary *vattrs = [NSMutableDictionary dictionary];
++			NSMutableDictionary *vlayouts = [NSMutableDictionary dictionary];
++			const unsigned *va = (const unsigned *)((const unsigned long (*)(id, SEL))objc_msgSend)(
++			    work->render, sel_registerName("vertexDescAttrs"));
++			const unsigned *vl = (const unsigned *)((const unsigned long (*)(id, SEL))objc_msgSend)(
++			    work->render, sel_registerName("vertexDescLayouts"));
++			if (va != NULL) {
++				for (unsigned i = 0; i < 31; i++) {
++					if (va[i * 3] == 0)
++						continue;
++					vattrs[[@(i) stringValue]] = [NSString stringWithFormat:@"%u %u %u",
++					    va[i * 3], va[i * 3 + 1], va[i * 3 + 2]];
++				}
++			}
++			if (vl != NULL) {
++				for (unsigned k = 0; k < 31; k++) {
++					if (vl[k * 3] == 0)
++						continue;
++					vlayouts[[@(k) stringValue]] = [NSString stringWithFormat:@"%u %u %u",
++					    vl[k * 3], vl[k * 3 + 1], vl[k * 3 + 2]];
++				}
++			}
++			capture[@"vattrs"] = vattrs;
++			capture[@"vlayouts"] = vlayouts;
++			const unsigned *cf = (const unsigned *)((const unsigned long (*)(id, SEL))objc_msgSend)(
++			    work->render, sel_registerName("colorFormats"));
++			if (cf != NULL) {
++				NSMutableDictionary *formats = [NSMutableDictionary dictionary];
++				for (unsigned i = 0; i < 8; i++) {
++					if (cf[i] != 0)
++						formats[[@(i) stringValue]] = @(cf[i]);
++				}
++				capture[@"colorFormats"] = formats;
++			}
++			capture[@"depthFormat"] = @((unsigned)((unsigned long (*)(id, SEL))objc_msgSend)(
++			    work->render, sel_registerName("depthFormat")));
++			capture[@"stencilFormat"] = @((unsigned)((unsigned long (*)(id, SEL))objc_msgSend)(
++			    work->render, sel_registerName("stencilFormat")));
++		}
+ 		capture[@"entry"] = entry;
+ 		capture[@"vertex"] = vertex;
+ 		capture[@"buffers"] = buffers;
+diff --git a/tools/userland-driver/annibalemetal_mesa.inc b/tools/userland-driver/annibalemetal_mesa.inc
+index 311765d..1aa82ae 100644
+--- a/tools/userland-driver/annibalemetal_mesa.inc
++++ b/tools/userland-driver/annibalemetal_mesa.inc
+@@ -27,6 +27,7 @@ static struct {
+ 	unsigned (*texture_set_purgeable)(struct rwa_texture *, unsigned, char *, size_t);
+ 	bool (*texture_is_purgeable)(const struct rwa_texture *);
+ 	__typeof__(&rwa_texture_thumbnail) texture_thumbnail;
++	void (*texture_dump)(struct rwa_texture *);
+ 	__typeof__(&rwa_buffer_set_mirror) buffer_set_mirror;
+ 	__typeof__(&rwa_buffer_from_memory) buffer_from_memory;
+ 	__typeof__(&rwa_buffer_from_surface) buffer_from_surface;
+@@ -149,6 +150,7 @@ mesa_available(void)
+ 	*(void **)&mesa.texture_set_purgeable = dlsym(mesa.handle, "rwa_texture_set_purgeable");
+ 	*(void **)&mesa.texture_is_purgeable = dlsym(mesa.handle, "rwa_texture_is_purgeable");
+ 	*(void **)&mesa.texture_thumbnail = dlsym(mesa.handle, "rwa_texture_thumbnail");
++	*(void **)&mesa.texture_dump = dlsym(mesa.handle, "rwa_texture_dump");
+ 	*(void **)&mesa.buffer_set_mirror = dlsym(mesa.handle, "rwa_buffer_set_mirror");
+ 	*(void **)&mesa.buffer_from_memory = dlsym(mesa.handle, "rwa_buffer_from_memory");
+ 	*(void **)&mesa.buffer_from_surface = dlsym(mesa.handle, "rwa_buffer_from_surface");

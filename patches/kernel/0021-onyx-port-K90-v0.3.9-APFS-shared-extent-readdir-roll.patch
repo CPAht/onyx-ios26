@@ -1,0 +1,3999 @@
+From 8a16bb0cc5b11eb73438053deb038458b18d6ff1 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 15:16:47 +0800
+Subject: [PATCH 21/23] onyx: port K90 v0.3.9 APFS
+ shared-extent/readdir/rollback; per-client GPU IOVA slots
+
+---
+ xnu/files/bsd/miscfs/apfs/apfs.h              |   9 +
+ xnu/files/bsd/miscfs/apfs/apfs_lib.c          | 246 +--------
+ xnu/files/bsd/miscfs/apfs/apfs_lib.h          |   4 +
+ xnu/files/bsd/miscfs/apfs/apfs_lib_extent.inc | 197 +++++++
+ .../bsd/miscfs/apfs/apfs_lib_readdir.inc      | 126 +++++
+ xnu/files/bsd/miscfs/apfs/apfs_vfsops.c       |  37 +-
+ .../bsd/miscfs/apfs/apfs_vfsops_mount.inc     |  39 +-
+ .../bsd/miscfs/apfs/apfs_vfsops_sync.inc      |  14 +-
+ .../bsd/miscfs/apfs/apfs_vfsops_write.inc     | 162 +++++-
+ xnu/files/bsd/miscfs/apfs/apfs_vnops.c        | 123 +----
+ xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc  |  44 +-
+ .../bsd/miscfs/apfs/apfs_vnops_readdir.inc    | 353 +++++++++++++
+ .../bsd/miscfs/apfs/apfs_vnops_write.inc      | 493 ++++++++++++++++--
+ xnu/files/bsd/miscfs/apfs/apfs_wclone.inc     | 234 +++++----
+ xnu/files/bsd/miscfs/apfs/apfs_wfs.inc        | 102 ++--
+ xnu/files/bsd/miscfs/apfs/apfs_wops.inc       | 102 ++--
+ xnu/files/bsd/miscfs/apfs/apfs_wref.inc       | 227 ++++++++
+ xnu/files/bsd/miscfs/apfs/apfs_write.c        |   4 +-
+ xnu/files/bsd/miscfs/apfs/apfs_write.h        |  10 +-
+ xnu/files/bsd/miscfs/apfs/apfs_wspace.inc     |  43 +-
+ xnu/files/bsd/miscfs/apfs/apfs_wtx.h          |   5 +-
+ xnu/files/bsd/miscfs/apfs/apfs_wtx.inc        |  39 +-
+ xnu/files/bsd/miscfs/apfs/apfs_wxattr.inc     |  15 +-
+ xnu/files/iokit/Kernel/AnnibaleGPU.cpp        |  15 +
+ xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc  |   2 +
+ xnu/files/iokit/Kernel/AnnibaleGPUNative.inc  |  39 +-
+ 26 files changed, 1992 insertions(+), 692 deletions(-)
+ create mode 100644 xnu/files/bsd/miscfs/apfs/apfs_lib_extent.inc
+ create mode 100644 xnu/files/bsd/miscfs/apfs/apfs_lib_readdir.inc
+ create mode 100644 xnu/files/bsd/miscfs/apfs/apfs_vnops_readdir.inc
+ create mode 100644 xnu/files/bsd/miscfs/apfs/apfs_wref.inc
+
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs.h b/xnu/files/bsd/miscfs/apfs/apfs.h
+index 85e3485..42a227c 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs.h
+@@ -49,6 +49,7 @@ struct apfs_graft;
+ 
+ #define APFS_SYNTH_MAX     128      /* (64 leaves 10 past the boot-time system entries; the analysis model binds alone need 24) */
+ #define APFS_SYNTH_NAMELEN 256       /* (96 cannot hold the longest weight filename the analysis models' binds need) */
++#define APFS_DIRSTAT_MAX   512      /* directories with APFS_IOC_MAINTAIN_DIR_STATS enabled in memory */
+ /*
+  * Object ids from here up are synthetic: the last few of the 60 bits an id has.  (Not
+  * 0x0FFFFFFF00000000: the iOS root volume numbers its own objects from there.)
+@@ -176,6 +177,9 @@ struct apfs_mount {
+ 	 */
+ 	struct apfs_synth *am_synth;        /* APFS_SYNTH_MAX of them, made at the first */
+ 	uint32_t           am_nsynth;
++	uint64_t          *am_dirstats;     /* APFS_DIRSTAT_MAX object ids with dir stats enabled; under am_lock */
++	uint32_t           am_ndirstats;
++	uint32_t           am_dirstat_next;
+ 	struct apfs_wmount *am_w;           /* a writable mount's transaction; NULL: read only */
+ 	/*
+ 	 * Grafts (apfs_graft.inc): a volume shown in a directory of another one, the way iOS puts
+@@ -249,6 +253,7 @@ int apfs_synthetic_mkdir(const char *path);
+ 
+ const struct apfs_synth *apfs_synth_find(struct apfs_mount *am, uint64_t parent,
+     const char *name, size_t len);      /* with am_lock held */
++uint64_t apfs_dir_nchildren(struct apfs_mount *am, const struct apfs_node *an);
+ 
+ #define APFS_VP(vp)       ((struct apfs_node *)vnode_fsnode(vp))
+ #define APFS_VP_MOUNT(vp) (APFS_VP(vp)->an_mount)
+@@ -291,9 +296,13 @@ void apfs_unlock_exclusive(struct apfs_mount *am);
+  * _locked calls and apfs_wdirty / apfs_wmap_add want the exclusive lock, apfs_wnote am_lock.
+  */
+ struct apfs_wtx *apfs_wtx_of(struct apfs_mount *am);
++bool apfs_wtx_broken(const struct apfs_wtx *w);
+ daddr64_t apfs_wdevblock(struct apfs_mount *am, uint64_t addr, uint64_t in);
++int  apfs_wmap_wait(struct apfs_mount *am);
+ void apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off);
+ void apfs_wio_start(struct apfs_mount *am, buf_t bp);
++void apfs_wio_cancel(struct apfs_mount *am, buf_t bp);
++uint64_t apfs_wio_drain(struct apfs_mount *am, int *err_out); /* exclusive mount lock, may drop and reacquire */
+ void apfs_wdirty(struct apfs_mount *am, bool here);
+ void apfs_wnote(struct apfs_mount *am, uint64_t id);
+ /* What asked for a commit, counted in kern.apfs_wstats. */
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_lib.c b/xnu/files/bsd/miscfs/apfs/apfs_lib.c
+index 2ffe0e4..4864d71 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_lib.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_lib.c
+@@ -1290,13 +1290,15 @@ apfs_extentref_open(struct apfs_vol *vol, struct apfs_btree *tree)
+ /*
+  * Where a seek is going: (obj_id, type), and for a directory record also the word that
+  * holds its name's hash and length (with_nlh) -- the records of one directory sort by
+- * that word, then by name.
++ * that word, then by name.  A file extent sorts by its offset in the file (with_off).
+  */
+ struct seek_target {
+ 	uint64_t obj_id;
+ 	uint8_t  type;
+ 	bool     with_nlh;
++	bool     with_off;
+ 	uint32_t nlh;
++	uint64_t off;
+ };
+ 
+ /* Below 0: the key sorts before the target; 0 or more: at it or after. */
+@@ -1312,7 +1314,12 @@ seek_cmp(const uint8_t *k, uint16_t kl, const struct seek_target *t)
+ 	if (type != t->type) {
+ 		return type < t->type ? -1 : 1;
+ 	}
+-	if (t->with_nlh && kl >= 12 && le32(k + 8) < t->nlh) {
++	if (t->with_nlh && kl >= 12 &&
++	    (le32(k + 8) & ~(uint32_t)APFS_J_DREC_LEN_MASK) <
++	    (t->nlh & ~(uint32_t)APFS_J_DREC_LEN_MASK)) {
++		return -1;
++	}
++	if (t->with_off && kl >= 16 && le64(k + 8) < t->off) {
+ 		return -1;
+ 	}
+ 	return 0;
+@@ -1588,76 +1595,7 @@ apfs_inode_size(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *si
+ 
+ /* ------------------------------------------------------------------ directories */
+ 
+-int
+-apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
+-{
+-	struct apfs_cursor cur;
+-	struct apfs_rec rec;
+-	int error;
+-
+-	error = apfs_seek(&vol->tree, dir_id, APFS_TYPE_DIR_REC, &cur);
+-	if (error) {
+-		return error;
+-	}
+-	for (;;) {
+-		char name[256];
+-		uint32_t name_len;
+-		uint64_t file_id;
+-		uint8_t d_type;
+-
+-		error = apfs_cursor_next(&cur, &rec);
+-		if (error == ENOENT) {
+-			return 0;
+-		}
+-		if (error) {
+-			return error;
+-		}
+-		if (rec.obj_id != dir_id || rec.type != APFS_TYPE_DIR_REC) {
+-			return 0;
+-		}
+-		/*
+-		 * iOS uses the hashed key: a word holding the name's length and a hash of it,
+-		 * then the name.  The plain key has a 16-bit length instead; both are handled
+-		 * so that a volume made elsewhere still reads.
+-		 */
+-		if (vol->hashed_names) {
+-			if (rec.key_len < 12) {
+-				return EIO;
+-			}
+-			name_len = le32(rec.key + 8) & APFS_J_DREC_LEN_MASK;
+-			if (name_len == 0 || 12 + name_len > rec.key_len) {
+-				return EIO;
+-			}
+-			if (name_len > sizeof(name)) {
+-				return EIO;
+-			}
+-			memcpy(name, rec.key + 12, name_len);
+-		} else {
+-			if (rec.key_len < 10) {
+-				return EIO;
+-			}
+-			name_len = le16(rec.key + 8);
+-			if (name_len == 0 || 10 + name_len > rec.key_len) {
+-				return EIO;
+-			}
+-			if (name_len > sizeof(name)) {
+-				return EIO;
+-			}
+-			memcpy(name, rec.key + 10, name_len);
+-		}
+-		name_len--;                     /* the stored length counts the zero byte */
+-		name[name_len] = '\0';
+-		if (rec.val == NULL || rec.val_len < 18) {
+-			return EIO;
+-		}
+-		file_id = le64(rec.val);
+-		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
+-		error = cb(ctx, name, name_len, file_id, d_type);
+-		if (error) {
+-			return error;
+-		}
+-	}
+-}
++#include "apfs_lib_readdir.inc"
+ 
+ struct lookup_ctx {
+ 	const char *name;
+@@ -2167,169 +2105,7 @@ apfs_xattr_read(struct apfs_vol *vol, uint64_t obj_id, const char *name, void *b
+ 
+ /* ------------------------------------------------------------------ contents */
+ 
+-/*
+- * The extents of one stream, in order: the file-system tree's records of it, or on a sealed
+- * volume its entries in the extent tree (key: stream id and logical offset; value: length
+- * with flags, and the first block).  ext_begin(..., off, ...) starts at the extent that may
+- * reach `off`, or earlier.
+- */
+-struct ext_iter {
+-	struct apfs_cursor cur;
+-	uint64_t           id;
+-	bool               fext;
+-};
+-
+-static int
+-fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor *cur)
+-{
+-	const uint8_t *blk;
+-	struct node n;
+-	uint64_t addr = tree->root;
+-	int error;
+-
+-	memset(cur, 0, sizeof(*cur));
+-	cur->tree = tree;
+-	error = node_at(tree, addr, &blk, &n);
+-	if (error) {
+-		return error;
+-	}
+-	for (;;) {
+-		uint32_t lo = 0, hi = n.nkeys, pick;
+-
+-		if (cur->depth >= APFS_MAX_LEVELS) {
+-			return EIO;
+-		}
+-		cur->node[cur->depth] = addr;
+-		if (n.nkeys == 0) {
+-			cur->done = true;
+-			return 0;
+-		}
+-		/* the last entry at or before (id, off), by halving */
+-		while (lo < hi) {
+-			uint32_t mid = lo + (hi - lo) / 2;
+-			const uint8_t *k, *v;
+-			uint16_t kl, vl;
+-
+-			error = node_entry(tree, &n, mid, &k, &kl, &v, &vl);
+-			if (error) {
+-				return error;
+-			}
+-			if (kl < 16) {
+-				return EIO;
+-			}
+-			if (le64(k) < id || (le64(k) == id && le64(k + 8) <= off)) {
+-				lo = mid + 1;
+-			} else {
+-				hi = mid;
+-			}
+-		}
+-		pick = lo > 0 ? lo - 1 : 0;
+-		cur->index[cur->depth] = pick;
+-		if (n.leaf) {
+-			return 0;
+-		}
+-		error = node_child_addr(tree, &n, pick, &addr, NULL);
+-		if (error) {
+-			return error;
+-		}
+-		if (cur->depth + 1 >= APFS_MAX_LEVELS) {
+-			return EIO;
+-		}
+-		cur->depth++;
+-		error = node_at(tree, addr, &blk, &n);
+-		if (error) {
+-			return error;
+-		}
+-	}
+-}
+-
+-static int
+-ext_begin(struct apfs_vol *vol, uint64_t id, uint64_t off, struct ext_iter *it)
+-{
+-	it->id = id;
+-	it->fext = vol->has_fext;
+-	if (it->fext) {
+-		return fext_seek(&vol->fext, id, off, &it->cur);
+-	}
+-	return apfs_seek(&vol->tree, id, APFS_TYPE_FILE_EXTENT, &it->cur);
+-}
+-
+-/* The next extent; ENOENT after the last. */
+-static int
+-ext_next(struct ext_iter *it, uint64_t *logical, uint64_t *length, uint64_t *phys)
+-{
+-	struct apfs_rec rec;
+-	int error;
+-
+-	for (;;) {
+-		error = apfs_cursor_next(&it->cur, &rec);
+-		if (error) {
+-			return error;
+-		}
+-		if (it->fext) {
+-			uint64_t id;
+-
+-			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 16) {
+-				return EIO;
+-			}
+-			id = le64(rec.key);
+-			if (id < it->id) {
+-				continue;       /* (the seek may land on the stream before) */
+-			}
+-			if (id > it->id) {
+-				return ENOENT;
+-			}
+-		} else {
+-			if (rec.obj_id != it->id || rec.type != APFS_TYPE_FILE_EXTENT) {
+-				return ENOENT;
+-			}
+-			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 24) {
+-				return EIO;
+-			}
+-		}
+-		*logical = le64(rec.key + 8);
+-		*length = le64(rec.val) & APFS_J_FILE_EXTENT_LEN_MASK;
+-		*phys = le64(rec.val + 8);
+-		return 0;
+-	}
+-}
+-
+-int
+-apfs_extent_at(struct apfs_vol *vol, uint64_t stream_id, uint64_t off,
+-    struct apfs_extent *ext)
+-{
+-	struct ext_iter it;
+-	uint64_t logical, length, phys;
+-	int error;
+-
+-	error = ext_begin(vol, stream_id, off, &it);
+-	if (error) {
+-		return error;
+-	}
+-	/*
+-	 * The seek lands at or before the extent wanted (a tree keyed by offset cannot be
+-	 * asked for "the one containing"), so step forward until one covers `off`.
+-	 */
+-	for (;;) {
+-		error = ext_next(&it, &logical, &length, &phys);
+-		if (error) {
+-			return error;
+-		}
+-		if (length == 0 || (length % vol->nx->block_size) != 0 ||
+-		    (logical % vol->nx->block_size) != 0) {
+-			return EIO;     /* an extent of APFS begins and ends on a block */
+-		}
+-		if (off < logical) {
+-			return ENOENT;          /* a gap in the records: not a hole, damage */
+-		}
+-		if (off < logical + length) {
+-			ext->logical = logical;
+-			ext->length = length;
+-			ext->phys = phys;
+-			return 0;
+-		}
+-	}
+-}
++#include "apfs_lib_extent.inc"
+ 
+ int
+ apfs_file_in_place(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *addr)
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_lib.h b/xnu/files/bsd/miscfs/apfs/apfs_lib.h
+index 452db24..a4c2d4f 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_lib.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs_lib.h
+@@ -554,7 +554,11 @@ int apfs_path_lookup(struct apfs_vol *vol, const char *path, uint64_t *file_id,
+ 
+ typedef int (*apfs_dir_cb)(void *ctx, const char *name, size_t name_len,
+     uint64_t file_id, uint8_t d_type);
++typedef int (*apfs_dir_hashed_cb)(void *ctx, const char *name, size_t name_len,
++    uint32_t name_hash, uint64_t file_id, uint8_t d_type);
+ int apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx);
++int apfs_readdir_from(struct apfs_vol *vol, uint64_t dir_id, uint32_t start_hash,
++    apfs_dir_hashed_cb cb, void *ctx);
+ 
+ /*
+  * Find an attribute and report where its value is kept.  Only the fields that are values
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_lib_extent.inc b/xnu/files/bsd/miscfs/apfs/apfs_lib_extent.inc
+new file mode 100644
+index 0000000..dc763d2
+--- /dev/null
++++ b/xnu/files/bsd/miscfs/apfs/apfs_lib_extent.inc
+@@ -0,0 +1,197 @@
++/*
++ * apfs_lib.c: where the bytes of a file are.
++ */
++
++/*
++ * The extents of one stream, in order: the file-system tree's records of it, or on a sealed
++ * volume its entries in the extent tree (key: stream id and logical offset; value: length
++ * with flags, and the first block).  ext_begin(..., off, ...) starts at the extent that may
++ * reach `off`, or earlier.
++ */
++struct ext_iter {
++	struct apfs_cursor cur;
++	uint64_t           id;
++	bool               fext;
++};
++
++static int
++fext_seek(struct apfs_btree *tree, uint64_t id, uint64_t off, struct apfs_cursor *cur)
++{
++	const uint8_t *blk;
++	struct node n;
++	uint64_t addr = tree->root;
++	int error;
++
++	memset(cur, 0, sizeof(*cur));
++	cur->tree = tree;
++	error = node_at(tree, addr, &blk, &n);
++	if (error) {
++		return error;
++	}
++	for (;;) {
++		uint32_t lo = 0, hi = n.nkeys, pick;
++
++		if (cur->depth >= APFS_MAX_LEVELS) {
++			return EIO;
++		}
++		cur->node[cur->depth] = addr;
++		if (n.nkeys == 0) {
++			cur->done = true;
++			return 0;
++		}
++		/* the last entry at or before (id, off), by halving */
++		while (lo < hi) {
++			uint32_t mid = lo + (hi - lo) / 2;
++			const uint8_t *k, *v;
++			uint16_t kl, vl;
++
++			error = node_entry(tree, &n, mid, &k, &kl, &v, &vl);
++			if (error) {
++				return error;
++			}
++			if (kl < 16) {
++				return EIO;
++			}
++			if (le64(k) < id || (le64(k) == id && le64(k + 8) <= off)) {
++				lo = mid + 1;
++			} else {
++				hi = mid;
++			}
++		}
++		pick = lo > 0 ? lo - 1 : 0;
++		cur->index[cur->depth] = pick;
++		if (n.leaf) {
++			return 0;
++		}
++		error = node_child_addr(tree, &n, pick, &addr, NULL);
++		if (error) {
++			return error;
++		}
++		if (cur->depth + 1 >= APFS_MAX_LEVELS) {
++			return EIO;
++		}
++		cur->depth++;
++		error = node_at(tree, addr, &blk, &n);
++		if (error) {
++			return error;
++		}
++	}
++}
++
++static int
++ext_begin(struct apfs_vol *vol, uint64_t id, uint64_t off, struct ext_iter *it)
++{
++	it->id = id;
++	it->fext = vol->has_fext;
++	if (it->fext) {
++		return fext_seek(&vol->fext, id, off, &it->cur);
++	}
++	/*
++	 * The extent that may cover `off` is the one before the first that starts past it.  It is
++	 * in the leaf the seek lands in, because a child's key is the smallest in it.  Reading a
++	 * file of n extents from its first extent each time takes n * n steps, with the volume's
++	 * lock held.
++	 */
++	if (off < UINT64_MAX) {
++		struct seek_target t = {
++			.obj_id = id, .type = APFS_TYPE_FILE_EXTENT, .with_off = true, .off = off + 1
++		};
++		struct apfs_cursor at;
++		struct apfs_rec rec;
++		int error = seek_to(&vol->tree, &t, &it->cur);
++
++		if (error) {
++			return error;
++		}
++		if (!it->cur.done && it->cur.index[it->cur.depth] > 0) {
++			it->cur.index[it->cur.depth]--;
++			at = it->cur;
++			error = apfs_cursor_next(&at, &rec);
++			if (error) {
++				return error;
++			}
++			if (rec.obj_id == id && rec.type == APFS_TYPE_FILE_EXTENT) {
++				return 0;
++			}
++		}
++	}
++	/* no extent of this stream starts at or before `off` in that leaf: from its first one */
++	return apfs_seek(&vol->tree, id, APFS_TYPE_FILE_EXTENT, &it->cur);
++}
++
++/* The next extent; ENOENT after the last. */
++static int
++ext_next(struct ext_iter *it, uint64_t *logical, uint64_t *length, uint64_t *phys)
++{
++	struct apfs_rec rec;
++	int error;
++
++	for (;;) {
++		error = apfs_cursor_next(&it->cur, &rec);
++		if (error) {
++			return error;
++		}
++		if (it->fext) {
++			uint64_t id;
++
++			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 16) {
++				return EIO;
++			}
++			id = le64(rec.key);
++			if (id < it->id) {
++				continue;       /* (the seek may land on the stream before) */
++			}
++			if (id > it->id) {
++				return ENOENT;
++			}
++		} else {
++			if (rec.obj_id != it->id || rec.type != APFS_TYPE_FILE_EXTENT) {
++				return ENOENT;
++			}
++			if (rec.key_len < 16 || rec.val == NULL || rec.val_len < 24) {
++				return EIO;
++			}
++		}
++		*logical = le64(rec.key + 8);
++		*length = le64(rec.val) & APFS_J_FILE_EXTENT_LEN_MASK;
++		*phys = le64(rec.val + 8);
++		return 0;
++	}
++}
++
++int
++apfs_extent_at(struct apfs_vol *vol, uint64_t stream_id, uint64_t off,
++    struct apfs_extent *ext)
++{
++	struct ext_iter it;
++	uint64_t logical, length, phys;
++	int error;
++
++	error = ext_begin(vol, stream_id, off, &it);
++	if (error) {
++		return error;
++	}
++	/*
++	 * The seek lands at or before the extent wanted (a tree keyed by offset cannot be
++	 * asked for "the one containing"), so step forward until one covers `off`.
++	 */
++	for (;;) {
++		error = ext_next(&it, &logical, &length, &phys);
++		if (error) {
++			return error;
++		}
++		if (length == 0 || (length % vol->nx->block_size) != 0 ||
++		    (logical % vol->nx->block_size) != 0) {
++			return EIO;     /* an extent of APFS begins and ends on a block */
++		}
++		if (off < logical) {
++			return ENOENT;          /* a gap in the records: not a hole, damage */
++		}
++		if (off < logical + length) {
++			ext->logical = logical;
++			ext->length = length;
++			ext->phys = phys;
++			return 0;
++		}
++	}
++}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_lib_readdir.inc b/xnu/files/bsd/miscfs/apfs/apfs_lib_readdir.inc
+new file mode 100644
+index 0000000..9614408
+--- /dev/null
++++ b/xnu/files/bsd/miscfs/apfs/apfs_lib_readdir.inc
+@@ -0,0 +1,126 @@
++/*
++ * Directory enumeration with direct B-tree hash seek (included by apfs_lib.c).
++ *
++ * On hashed volumes (all iOS/macOS APFS volumes), directory records sort by
++ * (parent_id, APFS_TYPE_DIR_REC, name_hash, strcmp(name)).  apfs_readdir_from()
++ * seeks directly to the first record at or after start_hash so paginated
++ * readdir() runs in O(N) total work instead of O(N^2) rescanning from record 0.
++ */
++#pragma once
++
++int
++apfs_readdir_from(struct apfs_vol *vol, uint64_t dir_id, uint32_t start_hash,
++    apfs_dir_hashed_cb cb, void *ctx)
++{
++	struct apfs_cursor cur;
++	struct apfs_rec rec;
++	int error;
++
++	if (vol->hashed_names && start_hash != 0) {
++		struct seek_target t = {
++			.obj_id = dir_id,
++			.type = APFS_TYPE_DIR_REC,
++			.with_nlh = true,
++			.nlh = start_hash << APFS_J_DREC_HASH_SHIFT,
++		};
++
++		if (start_hash > (0xffffffffu >> APFS_J_DREC_HASH_SHIFT)) {
++			return 0;
++		}
++		error = seek_to(&vol->tree, &t, &cur);
++	} else {
++		error = apfs_seek(&vol->tree, dir_id, APFS_TYPE_DIR_REC, &cur);
++	}
++	if (error) {
++		return error;
++	}
++	for (;;) {
++		char name[256];
++		uint32_t name_len;
++		uint32_t name_hash = 0;
++		uint64_t file_id;
++		uint8_t d_type;
++
++		error = apfs_cursor_next(&cur, &rec);
++		if (error == ENOENT) {
++			return 0;
++		}
++		if (error) {
++			return error;
++		}
++		if (rec.obj_id != dir_id || rec.type != APFS_TYPE_DIR_REC) {
++			return 0;
++		}
++		/*
++		 * iOS uses the hashed key: a word holding the name's length and a hash of it,
++		 * then the name.  The plain key has a 16-bit length instead; both are handled
++		 * so that a volume made elsewhere still reads.
++		 */
++		if (vol->hashed_names) {
++			uint32_t nlh;
++
++			if (rec.key_len < 12) {
++				return EIO;
++			}
++			nlh = le32(rec.key + 8);
++			name_hash = nlh >> APFS_J_DREC_HASH_SHIFT;
++			if (name_hash < start_hash) {
++				continue;
++			}
++			name_len = nlh & APFS_J_DREC_LEN_MASK;
++			if (name_len == 0 || 12 + name_len > rec.key_len) {
++				return EIO;
++			}
++			if (name_len > sizeof(name)) {
++				return EIO;
++			}
++			memcpy(name, rec.key + 12, name_len);
++		} else {
++			if (rec.key_len < 10) {
++				return EIO;
++			}
++			name_len = le16(rec.key + 8);
++			if (name_len == 0 || 10 + name_len > rec.key_len) {
++				return EIO;
++			}
++			if (name_len > sizeof(name)) {
++				return EIO;
++			}
++			memcpy(name, rec.key + 10, name_len);
++		}
++		name_len--;                     /* the stored length counts the zero byte */
++		name[name_len] = '\0';
++		if (rec.val == NULL || rec.val_len < 18) {
++			return EIO;
++		}
++		file_id = le64(rec.val);
++		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
++		error = cb(ctx, name, name_len, name_hash, file_id, d_type);
++		if (error) {
++			return error;
++		}
++	}
++}
++
++struct apfs_readdir_plain_ctx {
++	apfs_dir_cb cb;
++	void       *ctx;
++};
++
++static int
++apfs_readdir_plain_cb(void *ctx, const char *name, size_t name_len,
++    uint32_t name_hash, uint64_t file_id, uint8_t d_type)
++{
++	struct apfs_readdir_plain_ctx *pc = ctx;
++
++	(void)name_hash;
++	return pc->cb(pc->ctx, name, name_len, file_id, d_type);
++}
++
++int
++apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
++{
++	struct apfs_readdir_plain_ctx pc = { .cb = cb, .ctx = ctx };
++
++	return apfs_readdir_from(vol, dir_id, 0, apfs_readdir_plain_cb, &pc);
++}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+index 9f13b06..ba8e88a 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -45,9 +45,6 @@ struct apfs_devctx {
+ 	uint64_t dc_base;               /* where on the device the container starts (bytes) */
+ };
+ 
+-/* APFS read-path diagnostics (temporary bring-up aid) */
+-static int apfsdiag_rds, apfsdiag_rdds;
+-
+ static int
+ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
+ {
+@@ -75,14 +72,6 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
+ 			break;
+ 		}
+ 		memcpy(out, (const void *)buf_dataptr(bp), chunk);
+-		if (apfsdiag_rds < 400) {
+-			const uint8_t *q = (const uint8_t *)out;
+-
+-			printf("apfsdiag R%d blk=%llu len=%zu b0=%02x%02x%02x%02x b32=%02x%02x%02x%02x\n",
+-			    apfsdiag_rds, (unsigned long long)(off / dc->dc_devblock), chunk,
+-			    q[0], q[1], q[2], q[3], q[32], q[33], q[34], q[35]);
+-			apfsdiag_rds++;
+-		}
+ 		/*
+ 		 * apfs_lib keeps its own cache of what it needs, and a volume this size would
+ 		 * otherwise fill the buffer cache with blocks nobody asks for twice.
+@@ -105,6 +94,7 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
+  * with the lock held, it was slower there; here it is the device reads coming out from
+  * under the lock, on a device where one costs a memory copy -- see apfs_lib.c.)
+  */
++static int apfsdiag_rdds;   /* onyx: count of diagnostic read lines printed */
+ static int
+ apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
+ {
+@@ -769,14 +759,8 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 		goto out;
+ 	}
+ 	if (vnode_lookup(path, 0, &vp, vfs_context_current()) == 0) {
+-		/* DBG onyx: a name that already exists as a directory of the volume (the staged applications
+-		 * already placed in /Applications) is what the synthetic alias would stand for: say yes. */
+-		if (vnode_vtype(vp) == VDIR) {
+-			error = 0;
+-		} else {
+-			error = EEXIST;
+-		}
+ 		vnode_put(vp);
++		error = EEXIST;
+ 		goto out;
+ 	}
+ 	path[slash - path == 0 ? 1 : slash - path] = '\0';     /* the parent ("/" for "/name") */
+@@ -1134,6 +1118,23 @@ apfs_pool_start(void)
+ 	    apfs_pool_threads);
+ }
+ 
++uint64_t
++apfs_dir_nchildren(struct apfs_mount *am, const struct apfs_node *an)
++{
++	uint64_t count = an->an_ino.nchildren > 0 ? (uint64_t)an->an_ino.nchildren : 0;
++
++	if (am->am_nsynth > 0) {
++		apfs_lock_shared(am);
++		for (uint32_t i = 0; i < am->am_nsynth; i++) {
++			if (am->am_synth[i].parent == an->an_id) {
++				count++;
++			}
++		}
++		apfs_unlock_shared(am);
++	}
++	return count;
++}
++
+ /* ------------------------------------------------------------------ mount & vfsops */
+ 
+ #include "apfs_vfsops_write.inc"
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_mount.inc b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_mount.inc
+index 86568e4..77eec09 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_mount.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_mount.inc
+@@ -9,6 +9,9 @@ apfs_free_mount(struct apfs_mount *am)
+ 	if (am->am_synth != NULL) {
+ 		kfree_data(am->am_synth, APFS_SYNTH_MAX * sizeof(*am->am_synth));
+ 	}
++	if (am->am_dirstats != NULL) {
++		kfree_data(am->am_dirstats, APFS_DIRSTAT_MAX * sizeof(*am->am_dirstats));
++	}
+ 	while (am->am_iobuf_kept > 0) {
+ 		kfree_data(am->am_iobuf[--am->am_iobuf_kept], am->am_iobuf_size);
+ 	}
+@@ -49,12 +52,6 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
+ 		return EINVAL;
+ 	}
+ 	(void)VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ioctl_ctx);
+-	{
+-		dev_t rd = vnode_specrdev(devvp);
+-
+-		printf("apfsdiag V dev=%d,%d devblock=%u devblocks=%llu\n", major(rd), minor(rd),
+-		    devblock, (unsigned long long)devblocks);
+-	}
+ 
+ 	am = kalloc_type(struct apfs_mount, Z_WAITOK | Z_ZERO);
+ 	if (am == NULL) {
+@@ -151,20 +148,6 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
+ 		return error;
+ 	}
+ 
+-	{
+-		uint32_t k;
+-
+-		printf("apfsdiag NX xid=%llu bs=%u blocks=%llu omap=%llu fs_count=%u\n",
+-		    (unsigned long long)am->am_nx.xid, am->am_nx.block_size,
+-		    (unsigned long long)am->am_nx.block_count,
+-		    (unsigned long long)am->am_nx.omap_addr, am->am_nx.fs_count);
+-		for (k = 0; k < APFS_NX_MAX_FILE_SYSTEMS; k++) {
+-			if (am->am_nx.fs_oid[k] != 0) {
+-				printf("apfsdiag NX fs_oid[%u]=%llu\n", k,
+-				    (unsigned long long)am->am_nx.fs_oid[k]);
+-			}
+-		}
+-	}
+ 	/* apfs_nx_open() starts from a clean slate, so the lock is handed over only now */
+ 	am->am_nx.unlock = apfs_lib_unlock;
+ 	am->am_nx.relock = apfs_lib_relock;
+@@ -212,21 +195,14 @@ apfs_volume_open(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t containe
+ 		apfs_lock(am);
+ 		for (i = 0; i < APFS_NX_MAX_FILE_SYSTEMS && !got; i++) {
+ 			struct apfs_inode ino;
+-			int verr, ierr;
+ 
+ 			if (am->am_nx.fs_oid[i] == 0 || (volume >= 0 && i != (uint32_t)volume)) {
+ 				continue;
+ 			}
+-			verr = apfs_vol_open(&am->am_nx, i, &am->am_vol);
+-			printf("apfsdiag VOL[%u] oid=%llu vol_open=%d\n", i,
+-			    (unsigned long long)am->am_nx.fs_oid[i], verr);
+-			if (verr != 0) {
++			if (apfs_vol_open(&am->am_nx, i, &am->am_vol) != 0) {
+ 				continue;
+ 			}
+-			ierr = apfs_inode_get(&am->am_vol, APFS_ROOT_DIR_INO_NUM, &ino);
+-			printf("apfsdiag VOL[%u] '%s' role=0x%x inode_get=%d\n", i,
+-			    am->am_vol.name, am->am_vol.role, ierr);
+-			if (ierr == 0) {
++			if (apfs_inode_get(&am->am_vol, APFS_ROOT_DIR_INO_NUM, &ino) == 0) {
+ 				got = true;
+ 			}
+ 		}
+@@ -329,9 +305,6 @@ apfs_parse_spec(char *path, uint32_t *container, int *volume)
+ 		}
+ 		opt = next;
+ 	}
+-	/* DBG onyx: removed the volume=1 forcing for /dev/disk1s2: the onyx darwin_var
+-	 * container holds its single Data volume as volume 0, not volume 1.  Leaving volume
+-	 * at -1 makes the mount pick the first volume with a root directory. */
+ 	return 0;
+ }
+ 
+@@ -496,7 +469,7 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
+ 	if (error) {
+ 		return error;
+ 	}
+-	error = apfs_wmount_detach(am);
++	error = apfs_wmount_detach(am, (mntflags & MNT_FORCE) != 0);
+ 	if (error) {
+ 		printf("apfs: unmount of \"%s\": the last commit failed (%d)\n", am->am_vol.name, error);
+ 		if ((mntflags & MNT_FORCE) == 0) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
+index 1510e6d..1e46e87 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
+@@ -85,6 +85,8 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
+ 	VFSATTR_RETURN(fsap, f_bused, (space - MIN(space, avail)) / bs);
+ 	VFSATTR_RETURN(fsap, f_files, files);
+ 	VFSATTR_RETURN(fsap, f_ffree, 0);
++	VFSATTR_RETURN(fsap, f_quota, 0);
++	VFSATTR_RETURN(fsap, f_reserved, 0);
+ 
+ 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
+ 		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
+@@ -107,7 +109,7 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
+ 		    VOL_CAP_FMT_2TB_FILESIZE |
+ 		    VOL_CAP_FMT_PATH_FROM_ID |
+ 		    (rw ? VOL_CAP_FMT_JOURNAL | VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_DOCUMENT_ID |
+-		    VOL_CAP_FMT_CLONE_MAPPING : 0) |
++		    VOL_CAP_FMT_CLONE_MAPPING | VOL_CAP_FMT_WRITE_GENERATION_COUNT : 0) |
+ 		    (nocase ? 0 : VOL_CAP_FMT_CASE_SENSITIVE);
+ 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
+ 		    VOL_CAP_INT_ADVLOCK |
+@@ -130,7 +132,8 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
+ 		    VOL_CAP_FMT_HIDDEN_FILES |
+ 		    VOL_CAP_FMT_PATH_FROM_ID |
+ 		    VOL_CAP_FMT_DOCUMENT_ID |
+-		    VOL_CAP_FMT_CLONE_MAPPING;
++		    VOL_CAP_FMT_CLONE_MAPPING |
++		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+ 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
+ 		    VOL_CAP_INT_ADVLOCK |
+ 		    VOL_CAP_INT_FLOCK |
+@@ -171,6 +174,13 @@ apfs_sync(mount_t mp, int waitfor, __unused vfs_context_t ctx)
+ static int
+ apfs_init(__unused struct vfsconf *vfsc)
+ {
++	/* Advertise native VNODE_READDIR_EXTENDED so vnode_readdir64 skips dirent repacking. */
++	for (struct vfstable *vfsp = vfsconf; vfsp != NULL; vfsp = vfsp->vfc_next) {
++		if (vfsp->vfc_vfsops == &apfs_vfsops) {
++			vfsp->vfc_vfsflags |= VFC_VFSREADDIR_EXTENDED;
++			break;
++		}
++	}
+ 	return 0;
+ }
+ 
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc
+index 698e2b5..b6af77c 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc
+@@ -25,6 +25,8 @@
+ #include "apfs_write.h"
+ 
+ static void apfs_fill_statfs(struct apfs_mount *am, struct vfsstatfs *sp);
++struct apfs_wmount;
++static void apfs_warm(struct apfs_wmount *wm);
+ 
+ #define APFS_WMAP_MAX     256           /* mappings for writing whose buffers are not yet sent */
+ #define APFS_WPUSH_MAX    512           /* files written since the last commit */
+@@ -49,6 +51,7 @@ struct apfs_wmount {
+ 		uint64_t   id, off;             /* for the slow-drain report: the file and the byte in it */
+ 	}                  wm_map[APFS_WMAP_MAX];
+ 	uint32_t           wm_nmap;
++	int                wm_write_error;       /* a failed data write cannot reach the checkpoint */
+ 	uint32_t           wm_io;               /* data writes sent and not yet done */
+ 	uint32_t           wm_waiting;          /* threads in apfs_wio_drain */
+ 	uint64_t           wm_push[APFS_WPUSH_MAX];     /* object ids; under am_lock */
+@@ -158,9 +161,9 @@ apfs_wdevblock(struct apfs_mount *am, uint64_t addr, uint64_t in)
+ 	return (daddr64_t)((addr * wm->wm_bs + in + wm->wm_base) / wm->wm_devblock);
+ }
+ 
+-/* A mapping vnop_blockmap gave for writing; with the exclusive lock held. */
+-void
+-apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off)
++/* Check before allocating. Only a holder of the exclusive lock can add a mapping. */
++int
++apfs_wmap_wait(struct apfs_mount *am)
+ {
+ 	struct apfs_wmount *wm = am->am_w;
+ 	uint64_t deadline;
+@@ -170,10 +173,22 @@ apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id
+ 	while (wm->wm_nmap == APFS_WMAP_MAX) {
+ 		if (lck_spin_sleep_deadline(&wm->wm_spin, LCK_SLEEP_DEFAULT, (event_t)&wm->wm_nmap,
+ 		    THREAD_UNINT, deadline) == THREAD_TIMED_OUT && wm->wm_nmap == APFS_WMAP_MAX) {
+-			wm->wm_map[0] = wm->wm_map[--wm->wm_nmap];      /* never sent: forgotten */
+ 			wm->wm_slow_drains++;
++			lck_spin_unlock(&wm->wm_spin);
++			return ETIMEDOUT;
+ 		}
+ 	}
++	int error = wm->wm_write_error;
++	lck_spin_unlock(&wm->wm_spin);
++	return error;
++}
++
++void
++apfs_wmap_add(struct apfs_mount *am, uint64_t addr, uint64_t blocks, uint64_t id, uint64_t off)
++{
++	struct apfs_wmount *wm = am->am_w;
++
++	lck_spin_lock(&wm->wm_spin);
+ 	wm->wm_map[wm->wm_nmap].addr = addr;
+ 	wm->wm_map[wm->wm_nmap].end = addr + blocks;
+ 	wm->wm_map[wm->wm_nmap].left = blocks;
+@@ -207,32 +222,33 @@ apfs_wio_done(buf_t bp, void *arg)
+ 	void *next_arg = buf_fsprivate(bp);
+ 	struct apfs_wmount *wm = APFS_VP_MOUNT(buf_vnode(bp))->am_w;
+ 
++	int error = buf_error(bp);
++	if (!error && buf_resid(bp) != 0) {
++		error = EIO;
++	}
+ 	buf_setfsprivate(bp, NULL);
+-	lck_spin_lock(&wm->wm_spin);
+-	if (--wm->wm_io == 0 && wm->wm_waiting) {
+-		wakeup((caddr_t)&wm->wm_io);
++	if (wm != NULL) {
++		lck_spin_lock(&wm->wm_spin);
++		if (error && !wm->wm_write_error) {
++			wm->wm_write_error = error;
++		}
++		if (--wm->wm_io == 0 && wm->wm_waiting) {
++			wakeup((caddr_t)&wm->wm_io);
++		}
++		lck_spin_unlock(&wm->wm_spin);
+ 	}
+-	lck_spin_unlock(&wm->wm_spin);
+ 	if (next != NULL) {
+ 		next(bp, next_arg);
+ 	}
+ }
+ 
+-/*
+- * vnop_strategy, a data write on its way to the device: what it covers of the mappings is
+- * sent, and the write counts until it is done.
+- */
+-void
+-apfs_wio_start(struct apfs_mount *am, buf_t bp)
++static void
++apfs_wmap_consume_locked(struct apfs_wmount *wm, buf_t bp)
+ {
+-	struct apfs_wmount *wm = am->am_w;
+ 	uint64_t at = (uint64_t)buf_blkno(bp) * wm->wm_devblock;
+ 	uint64_t a0 = at >= wm->wm_base ? (at - wm->wm_base) / wm->wm_bs : 0;
+ 	uint64_t a1 = at >= wm->wm_base ? (at - wm->wm_base + buf_count(bp) + wm->wm_bs - 1) / wm->wm_bs : 0;
+-	void (*next)(buf_t, void *) = NULL;
+-	void *next_arg = NULL;
+ 
+-	lck_spin_lock(&wm->wm_spin);
+ 	for (uint32_t i = 0; i < wm->wm_nmap;) {
+ 		uint64_t lo = MAX(a0, wm->wm_map[i].addr), hi = MIN(a1, wm->wm_map[i].end);
+ 
+@@ -246,6 +262,21 @@ apfs_wio_start(struct apfs_mount *am, buf_t bp)
+ 		}
+ 		i++;
+ 	}
++}
++
++/*
++ * vnop_strategy, a data write on its way to the device: what it covers of the mappings is
++ * sent, and the write counts until it is done.
++ */
++void
++apfs_wio_start(struct apfs_mount *am, buf_t bp)
++{
++	struct apfs_wmount *wm = am->am_w;
++	void (*next)(buf_t, void *) = NULL;
++	void *next_arg = NULL;
++
++	lck_spin_lock(&wm->wm_spin);
++	apfs_wmap_consume_locked(wm, bp);
+ 	wm->wm_io++;
+ 	if (wm->wm_nmap == 0 && wm->wm_waiting) {
+ 		wakeup((caddr_t)&wm->wm_io);
+@@ -256,17 +287,39 @@ apfs_wio_start(struct apfs_mount *am, buf_t bp)
+ 	buf_setfsprivate(bp, next_arg);
+ }
+ 
++/* vnop_strategy rejected a write (poisoned/RO volume): release any pending blockmap entry. */
++void
++apfs_wio_cancel(struct apfs_mount *am, buf_t bp)
++{
++	struct apfs_wmount *wm = am->am_w;
++
++	if (wm == NULL) {
++		return;
++	}
++	lck_spin_lock(&wm->wm_spin);
++	apfs_wmap_consume_locked(wm, bp);
++	if (wm->wm_nmap == 0 && wm->wm_io == 0 && wm->wm_waiting) {
++		wakeup((caddr_t)&wm->wm_io);
++	}
++	lck_spin_unlock(&wm->wm_spin);
++}
++
+ /*
+  * Before a checkpoint, with the exclusive lock held: every data write mapped so far is sent and
+  * done.  A mapping still unsent after APFS_WDRAIN_HELD_MS may wait for a vnop_blockmap, so the
+  * lock is let go while it is waited for; sent writes finish without the lock.  Back with the
+  * lock held, which it may have let go; returns how long it was let go (mach ticks).
+  */
+-static uint64_t
++uint64_t
+ apfs_wio_drain(struct apfs_mount *am, int *err_out)
+ {
+ 	struct apfs_wmount *wm = am->am_w;
+ 	uint64_t deadline, held, free = 0, gone;
++	bool timed_out = false;
++	uint32_t to_nmap = 0, to_io = 0, to_log_n = 0;
++	struct {
++		uint64_t addr, end, left, id, off;
++	} to_log[4];
+ 
+ 	if (err_out != NULL) {
+ 		*err_out = 0;
+@@ -280,12 +333,16 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
+ 
+ 		if (now >= deadline) {
+ 			/* Keep wm_nmap intact and fail the commit so metadata never overtakes unsent writes. */
+-			printf("apfs: commit: %u mappings and %u data writes still out after %u ms\n",
+-			    wm->wm_nmap, wm->wm_io, APFS_WDRAIN_MS);
+-			for (uint32_t i = 0; i < wm->wm_nmap && i < 4; i++) {
+-				printf("apfs:   file %llu at byte %llu: %llu of %llu blocks (from %llu) unsent\n",
+-				    wm->wm_map[i].id, wm->wm_map[i].off, wm->wm_map[i].left,
+-				    wm->wm_map[i].end - wm->wm_map[i].addr, wm->wm_map[i].addr);
++			timed_out = true;
++			to_nmap = wm->wm_nmap;
++			to_io = wm->wm_io;
++			to_log_n = MIN(wm->wm_nmap, 4u);
++			for (uint32_t i = 0; i < to_log_n; i++) {
++				to_log[i].addr = wm->wm_map[i].addr;
++				to_log[i].end = wm->wm_map[i].end;
++				to_log[i].left = wm->wm_map[i].left;
++				to_log[i].id = wm->wm_map[i].id;
++				to_log[i].off = wm->wm_map[i].off;
+ 			}
+ 			wm->wm_slow_drains++;
+ 			if (err_out != NULL) {
+@@ -317,7 +374,25 @@ apfs_wio_drain(struct apfs_mount *am, int *err_out)
+ 		lck_spin_lock(&wm->wm_spin);
+ 	}
+ 	wm->wm_waiting--;
++	int error = wm->wm_write_error;
+ 	lck_spin_unlock(&wm->wm_spin);
++	if (timed_out) {
++		printf("apfs: commit: %u mappings and %u data writes still out after %u ms\n",
++		    to_nmap, to_io, APFS_WDRAIN_MS);
++		for (uint32_t i = 0; i < to_log_n; i++) {
++			printf("apfs:   file %llu at byte %llu: %llu of %llu blocks (from %llu) unsent\n",
++			    to_log[i].id, to_log[i].off, to_log[i].left,
++			    to_log[i].end - to_log[i].addr, to_log[i].addr);
++		}
++	}
++	if (error) {
++		/* A newly detached block can still contain unrelated bytes. */
++		apfs_wtx_poison(wm->wm_wtx, error);
++		vfs_setflags(am->am_mp, MNT_RDONLY);
++		if (err_out != NULL) {
++			*err_out = error;
++		}
++	}
+ 	return free;
+ }
+ 
+@@ -343,6 +418,10 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
+ 		int drain_err = 0;
+ 		(void)apfs_wio_drain(am, &drain_err);
+ 		if (drain_err != 0) {
++			wm->wm_errors++;
++			if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) && apfs_wdata_dirty(am)) {
++				apfs_warm(wm);
++			}
+ 			return drain_err;
+ 		}
+ 		error = am->am_nx.dev.flush != NULL ? am->am_nx.dev.flush(am->am_nx.dev.ctx) : 0;
+@@ -350,6 +429,11 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
+ 			lck_spin_lock(&wm->wm_spin);
+ 			wm->wm_data_dirty = wm->wm_nmap > 0 || wm->wm_io > 0;
+ 			lck_spin_unlock(&wm->wm_spin);
++		} else {
++			wm->wm_errors++;
++			if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) && apfs_wdata_dirty(am)) {
++				apfs_warm(wm);
++			}
+ 		}
+ 		return error;
+ 	}
+@@ -363,6 +447,10 @@ apfs_wcommit_locked(struct apfs_mount *am, enum apfs_wwhy why)
+ 	wm->wm_drain_held_max = MAX(wm->wm_drain_held_max, t1 - t0 - free);
+ 	if (drain_err != 0) {
+ 		wm->wm_errors++;
++		if (!wm->wm_closing && !apfs_wtx_broken(wm->wm_wtx) &&
++		    (apfs_wtx_dirty(wm->wm_wtx) || apfs_wdata_dirty(am))) {
++			apfs_warm(wm);
++		}
+ 		return drain_err;
+ 	}
+ 	if (!apfs_wtx_dirty(wm->wm_wtx)) {       /* committed by another thread while the lock was let go */
+@@ -481,12 +569,15 @@ apfs_wflush(struct apfs_mount *am)
+ 	apfs_lock_exclusive(am);
+ 	if (apfs_wtx_dirty(am->am_w->wm_wtx)) {
+ 		error = apfs_wcommit_locked(am, APFS_WHY_FULLFSYNC);
++	} else if (apfs_wtx_broken(am->am_w->wm_wtx)) {
++		error = EIO;
+ 	} else {
+ 		struct apfs_wmount *wm = am->am_w;
+ 		int drain_err = 0;
+ 
+ 		(void)apfs_wio_drain(am, &drain_err);
+ 		if (drain_err != 0) {
++			wm->wm_errors++;
+ 			apfs_unlock_exclusive(am);
+ 			return drain_err;
+ 		}
+@@ -495,6 +586,8 @@ apfs_wflush(struct apfs_mount *am)
+ 			lck_spin_lock(&wm->wm_spin);
+ 			wm->wm_data_dirty = wm->wm_nmap > 0 || wm->wm_io > 0;
+ 			lck_spin_unlock(&wm->wm_spin);
++		} else {
++			wm->wm_errors++;
+ 		}
+ 	}
+ 	apfs_unlock_exclusive(am);
+@@ -630,9 +723,10 @@ apfs_wmount_attach(struct apfs_mount *am, struct apfs_devctx *dc)
+ 
+ /* At unmount, once vflush has pushed every file: the last commit, then the transaction goes. */
+ static int
+-apfs_wmount_detach(struct apfs_mount *am)
++apfs_wmount_detach(struct apfs_mount *am, bool force)
+ {
+ 	struct apfs_wmount *wm = am->am_w;
++	bool in_flight = false;
+ 	int error;
+ 
+ 	if (wm == NULL) {
+@@ -643,6 +737,22 @@ apfs_wmount_detach(struct apfs_mount *am)
+ 	apfs_unlock(am);
+ 	thread_call_cancel_wait(wm->wm_tick);
+ 	error = apfs_wcommit(am, true, 0, APFS_WHY_OTHER);
++	if (!force && error != 0) {
++		lck_spin_lock(&wm->wm_spin);
++		in_flight = wm->wm_io > 0 || wm->wm_nmap > 0;
++		lck_spin_unlock(&wm->wm_spin);
++		if (error == ETIMEDOUT || in_flight) {
++			/* Keep wm alive while in-flight I/O or retryable drain timeout keeps mount live. */
++			apfs_lock_exclusive(am);
++			wm->wm_closing = false;
++			if (!apfs_wtx_broken(wm->wm_wtx) &&
++			    (apfs_wtx_dirty(wm->wm_wtx) || apfs_wdata_dirty(am))) {
++				apfs_warm(wm);
++			}
++			apfs_unlock_exclusive(am);
++			return error;
++		}
++	}
+ 	lck_mtx_lock(&apfs_pool_lock);
+ 	if (apfs_data_mount == am) {
+ 		apfs_data_mount = NULL;
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops.c b/xnu/files/bsd/miscfs/apfs/apfs_vnops.c
+index 0f230bf..bf005f4 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops.c
+@@ -373,7 +373,7 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
+ 	 */
+ 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
+ 	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
+-		return am->am_w == NULL ? EROFS : EJUSTRETURN;
++		return apfs_wtx_broken(apfs_wtx_of(am)) ? EROFS : EJUSTRETURN;
+ 	}
+ 	/*
+ 	 * A name that is not there is remembered by the name cache, instead of asked for again --
+@@ -399,12 +399,12 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
+ 	struct vnode_attr *vap = ap->a_vap;
+ 	struct apfs_mount *am = APFS_VP_MOUNT(vp);
+ 	struct apfs_node *an = APFS_VP(vp);
+-	struct apfs_inode ino;
++	struct apfs_inode ino = an->an_ino;
+ 	uint64_t size = an->an_size;
+-	ino = an->an_ino;
+ 
+ 	VATTR_RETURN(vap, va_rdev, (dev_t)ino.rdev);
+ 	VATTR_RETURN(vap, va_nlink, vnode_isdir(vp) ? 2 : (an->an_orphan ? 0u : (uint32_t)(ino.nchildren > 0 ? ino.nchildren : 1)));
++	if (vnode_isdir(vp)) VATTR_RETURN(vap, va_nchildren, apfs_dir_nchildren(am, an));
+ 	VATTR_RETURN(vap, va_data_size, size);
+ 	VATTR_RETURN(vap, va_total_size, size);
+ 	VATTR_RETURN(vap, va_total_alloc, ino.alloced_size);
+@@ -420,7 +420,7 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
+ 	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(am->am_mp)->f_fsid.val[0]);
+ 	VATTR_RETURN(vap, va_filerev, 0);
+ 	VATTR_RETURN(vap, va_gen, 0);
+-	VATTR_RETURN(vap, va_write_gencount, ino.write_gen);   /* E5RT's cache fingerprint asks for it; the inode's counter is read from disk already */
++	VATTR_RETURN(vap, va_write_gencount, (vnode_isreg(vp) && apfs_wtx_of(am) != NULL && ubc_is_mapped_writable(vp)) ? 0u : ino.write_gen);
+ 	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
+ 	VATTR_RETURN(vap, va_dataprotect_class, ino.pclass != 0 ? ino.pclass : PROTECTION_CLASS_D);
+ 	VATTR_RETURN(vap, va_document_id, ino.doc_id);
+@@ -871,120 +871,7 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
+ 
+ /* ------------------------------------------------------------------ directories */
+ 
+-#define APFS_DIRSIZ(namlen) \
+-	((sizeof(struct dirent) - (MAXNAMLEN + 1)) + (((namlen) + 1 + 3) & ~3))
+-
+-struct apfs_rd_ctx {
+-	struct apfs_mount *rd_am;       /* whose identifiers the entries carry (apfs_graft_ino) */
+-	struct uio *rd_uio;
+-	off_t       rd_start;           /* where this call is to resume */
+-	off_t       rd_pos;             /* where we are in the stream of entries */
+-	int         rd_count;
+-	bool        rd_full;
+-	int         rd_error;
+-};
+-
+-static int
+-apfs_vnop_readdir_one(struct apfs_rd_ctx *rc, const char *name, size_t name_len,
+-    uint64_t file_id, uint8_t d_type)
+-{
+-	struct dirent de;
+-
+-	if (name_len > MAXNAMLEN) {
+-		return 0;               /* cannot be named through this interface; skip it */
+-	}
+-	bzero(&de, sizeof(de));
+-	de.d_fileno = (ino_t)apfs_graft_ino(rc->rd_am, file_id);
+-	de.d_type = d_type;
+-	de.d_namlen = (uint8_t)name_len;
+-	de.d_reclen = (uint16_t)APFS_DIRSIZ(name_len);
+-
+-	if (rc->rd_pos >= rc->rd_start) {
+-		if (uio_resid(rc->rd_uio) < (user_ssize_t)de.d_reclen) {
+-			rc->rd_full = true;
+-			return EEXIST;      /* stop the walk: no room for this one */
+-		}
+-		memcpy(de.d_name, name, name_len);
+-		rc->rd_error = uiomove((caddr_t)&de, de.d_reclen, rc->rd_uio);
+-		if (rc->rd_error) {
+-			return EEXIST;
+-		}
+-		rc->rd_count++;
+-	}
+-	rc->rd_pos += de.d_reclen;
+-	return 0;
+-}
+-
+-static int
+-apfs_readdir_cb(void *ctx, const char *name, size_t name_len, uint64_t file_id,
+-    uint8_t d_type)
+-{
+-	return apfs_vnop_readdir_one(ctx, name, name_len, file_id, d_type);
+-}
+-
+-static int
+-apfs_vnop_readdir(struct vnop_readdir_args *ap)
+-{
+-	vnode_t vp = ap->a_vp;
+-	struct apfs_mount *am = APFS_VP_MOUNT(vp);
+-	struct apfs_node *an = APFS_VP(vp);
+-	struct apfs_rd_ctx rc;
+-	int error;
+-
+-	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
+-		return EINVAL;
+-	}
+-	if (!vnode_isdir(vp)) {
+-		return ENOTDIR;
+-	}
+-	bzero(&rc, sizeof(rc));
+-	rc.rd_am = am;
+-	rc.rd_uio = ap->a_uio;
+-	rc.rd_start = uio_offset(ap->a_uio);
+-
+-	/*
+-	 * A directory's entries are a run of records in the tree with no index, so there is
+-	 * nothing to seek to: the walk starts at the beginning every time and skips what
+-	 * has already been handed over.  "." and ".." come first and are not in the tree.
+-	 */
+-	error = apfs_vnop_readdir_one(&rc, ".", 1, an->an_id, DT_DIR);
+-	if (error == 0) {
+-		error = apfs_vnop_readdir_one(&rc, "..", 2, an->an_parent, DT_DIR);
+-	}
+-	if (error == 0) {
+-		uint32_t i;
+-
+-		apfs_lock_shared(am);
+-		if (an->an_id < APFS_SYNTH_BASE) {
+-			error = apfs_readdir(&am->am_vol, an->an_id, apfs_readdir_cb, &rc);
+-		}
+-		/* the synthetic directories in this one, after what is on the volume */
+-		for (i = 0; error == 0 && i < am->am_nsynth; i++) {
+-			if (am->am_synth[i].parent == an->an_id) {
+-				error = apfs_vnop_readdir_one(&rc, am->am_synth[i].name,
+-				    strlen(am->am_synth[i].name), am->am_synth[i].id, DT_DIR);
+-			}
+-		}
+-		apfs_unlock_shared(am);
+-	}
+-	if (error == EEXIST) {
+-		error = 0;              /* we stopped it ourselves */
+-	}
+-	if (rc.rd_error != 0) {
+-		return rc.rd_error;
+-	}
+-	if (error != 0) {
+-		return error;
+-	}
+-	uio_setoffset(ap->a_uio, rc.rd_pos);
+-	if (ap->a_eofflag != NULL) {
+-		*ap->a_eofflag = rc.rd_full ? 0 : 1;
+-	}
+-	if (ap->a_numdirent != NULL) {
+-		*ap->a_numdirent = rc.rd_count;
+-	}
+-	return 0;
+-}
++#include "apfs_vnops_readdir.inc"
+ 
+ static int
+ apfs_vnop_readlink(struct vnop_readlink_args *ap)
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
+index b227eea..9df53f0 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
+@@ -37,7 +37,7 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
+ 	if (vpp != NULL) {
+ 		*vpp = NULLVP;
+ 	}
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	error = apfs_wname(cnp);
+@@ -105,11 +105,14 @@ apfs_wmake(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
+ 	apfs_lock_exclusive(am);
+ 	error = apfs_w_create(w, dn->an_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &a, &id);
+ 	if (error == 0 && t.set != 0) {
++		t.set |= APFS_WA_NOWGEN;
+ 		error = apfs_w_setattr(w, id, &t);
+ 	}
+ 	if (error == 0) {
+ 		apfs_node_refresh(am, dn);
+ 		apfs_wdirty(am, true);
++	} else {
++		apfs_wcheck_ro(am);
+ 	}
+ 	apfs_unlock_exclusive(am);
+ 	if (error) {
+@@ -173,7 +176,7 @@ apfs_vnop_link(struct vnop_link_args *ap)
+ 	struct componentname *cnp = ap->a_cnp;
+ 	int error;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (an->an_mount != am) {
+@@ -213,7 +216,7 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
+ 	uint64_t id = 0;
+ 	int error;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	error = apfs_wname(cnp);
+@@ -229,6 +232,8 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
+ 			an->an_orphan = an->an_ino.nchildren == 0;
+ 		}
+ 		apfs_wdirty(am, true);
++	} else {
++		apfs_wcheck_ro(am);
+ 	}
+ 	apfs_unlock_exclusive(am);
+ 	if (error == 0) {
+@@ -265,7 +270,7 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
+ 	uint64_t replaced = 0;
+ 	int error;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (tdn->an_mount != am) {
+@@ -298,6 +303,8 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
+ 			tn->an_orphan = !swap && !vnode_isdir(tvp) && tn->an_ino.nchildren == 0;
+ 		}
+ 		apfs_wdirty(am, true);
++	} else {
++		apfs_wcheck_ro(am);
+ 	}
+ 	apfs_unlock_exclusive(am);
+ 	if (error == 0) {
+@@ -336,7 +343,7 @@ apfs_vnop_renamex(struct vnop_renamex_args *ap)
+ 	return apfs_wrename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, flags);
+ }
+ 
+-/* clonefile(2): a copy with blocks of its own, made from what is on the device (apfs_wclone.inc). */
++/* clonefile(2): share blocks after draining outstanding source writes (apfs_wclone.inc). */
+ static int
+ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+ {
+@@ -352,7 +359,7 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+ 	int error;
+ 
+ 	*ap->a_vpp = NULLVP;
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (fn->an_mount != am) {
+@@ -368,9 +375,13 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+ 		if (vnode_isdir(fvp)) {
+ 			vnode_iterate(am->am_mp, 0, apfs_wpush_vnode, &pctx);
+ 		} else {
++			lck_rw_lock_shared(&fn->an_rwlock);
+ 			(void)apfs_wpush_vnode(fvp, &pctx);
+ 		}
+ 		if (pctx.error != 0) {
++			if (!vnode_isdir(fvp)) {
++				lck_rw_unlock_shared(&fn->an_rwlock);
++			}
+ 			return pctx.error;
+ 		}
+ 	}
+@@ -390,8 +401,25 @@ apfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+ 		top.set |= APFS_WA_FLAGS;
+ 		top.flags = vap->va_flags;
+ 	}
+-	error = APFS_WCALL(am, dn, NULL, apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
+-	    (size_t)cnp->cn_namelen, &top, flags, &id));
++	/* A pageout mapped before sharing can still write the old physical block.
++	 * Drain it and publish the new counts before another writer can map it. */
++	apfs_lock_exclusive(am);
++	(void)apfs_wio_drain(am, &error);
++	if (!error) {
++		error = apfs_w_clone(w, fn->an_id, dn->an_id, cnp->cn_nameptr,
++		    (size_t)cnp->cn_namelen, &top, flags, &id);
++	}
++	if (!error) {
++		apfs_node_refresh(am, fn);
++		apfs_node_refresh(am, dn);
++		apfs_wdirty(am, true);
++	} else {
++		apfs_wcheck_ro(am);
++	}
++	apfs_unlock_exclusive(am);
++	if (!vnode_isdir(fvp)) {
++		lck_rw_unlock_shared(&fn->an_rwlock);
++	}
+ 	if (error) {
+ 		return error;
+ 	}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_readdir.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_readdir.inc
+new file mode 100644
+index 0000000..b337c98
+--- /dev/null
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_readdir.inc
+@@ -0,0 +1,353 @@
++/*
++ * APFS directory enumeration with O(N) hash-cookie B-tree seek and native
++ * VNODE_READDIR_EXTENDED / VNODE_READDIR_REQSEEKOFF / VNODE_READDIR_SEEKOFF32
++ * support (included by apfs_vnops.c).
++ *
++ * Cookie layout (strictly monotonic, non-negative off_t):
++ *   0                          : "."
++ *   1                          : ".."
++ *   63-bit mode (default):
++ *     ((hash + 1) << 24) | sub : on-disk hashed record (22-bit hash, 24-bit
++ *                                collision ordinal within that hash bucket)
++ *     (1ULL << 24) + ord       : on-disk unhashed record (ordinal fallback)
++ *     0x4000000000000000 + idx : synthetic directory slot am_synth[idx]
++ *     0x7fffffffffffffff       : EOF
++ *   31-bit mode (VNODE_READDIR_SEEKOFF32):
++ *     ((hash + 1) << 8) | sub  : on-disk hashed record (22-bit hash, 8-bit sub)
++ *     (1ULL << 8) + ord        : on-disk unhashed record
++ *     0x70000000 + idx         : synthetic directory slot am_synth[idx]
++ *     0x7fffffff               : EOF
++ *
++ * A 1-entry pending staging slot lets every emitted struct direntry carry the
++ * exact cookie of the immediately following entry (or EOF) in d_seekoff, and
++ * sets uio_offset to the exact cookie of the next unemitted entry.
++ */
++#pragma once
++
++#define APFS_DIRSIZ(namlen) \
++	((sizeof(struct dirent) - (MAXNAMLEN + 1)) + (((namlen) + 1 + 3) & ~3))
++
++/* Matches XNU bsd/vfs/vfs_syscalls.c DIRENT64_LEN and native macOS APFS. */
++#define APFS_DIRENT64_LEN(namlen) \
++	((sizeof(struct direntry) + (namlen) - (MAXPATHLEN - 1) + 7) & ~7)
++
++#define APFS_RD_COOKIE_DOT      0ULL
++#define APFS_RD_COOKIE_DOTDOT   1ULL
++#define APFS_RD_HASH_MAX        0x3fffffu
++
++#define APFS_RD_64_HASH_SHIFT   24u
++#define APFS_RD_64_SUB_MASK     0x00ffffffULL
++#define APFS_RD_64_DISK_BASE    (1ULL << APFS_RD_64_HASH_SHIFT)
++#define APFS_RD_64_SYNTH_BASE   0x4000000000000000ULL
++#define APFS_RD_64_EOF          0x7fffffffffffffffULL
++
++#define APFS_RD_32_HASH_SHIFT   8u
++#define APFS_RD_32_SUB_MASK     0x000000ffULL
++#define APFS_RD_32_DISK_BASE    (1ULL << APFS_RD_32_HASH_SHIFT)
++#define APFS_RD_32_SYNTH_BASE   0x70000000ULL
++#define APFS_RD_32_EOF          0x7fffffffULL
++
++struct apfs_rd_ctx {
++	struct apfs_mount *rd_am;       /* whose identifiers the entries carry (apfs_graft_ino) */
++	struct uio *rd_uio;
++	uint64_t    rd_start;           /* incoming resume cookie */
++	uint64_t    rd_next;            /* next cookie to store in uio_offset */
++	uint32_t    rd_start_hash;      /* starting 22-bit hash for hashed B-tree seek */
++	uint32_t    rd_start_sub;       /* starting collision ordinal inside rd_start_hash */
++	uint64_t    rd_start_ord;       /* starting ordinal for unhashed volumes */
++	uint64_t    rd_cur_ord;         /* current ordinal for unhashed volumes */
++	uint32_t    rd_cur_hash;        /* hash of previous disk entry visited */
++	uint32_t    rd_cur_sub;         /* collision ordinal of current disk entry */
++	int         rd_count;
++	int         rd_error;
++	bool        rd_extended;        /* VNODE_READDIR_EXTENDED: struct direntry */
++	bool        rd_seek32;          /* VNODE_READDIR_SEEKOFF32: 31-bit cookies */
++	bool        rd_hashed;          /* vol->hashed_names */
++	bool        rd_have_hash;       /* at least one disk entry visited */
++	bool        rd_full;            /* stopped because uio had no room for next entry */
++	bool        rd_has_pending;     /* one staged entry awaiting its next_cookie */
++	uint16_t    rd_pend_namelen;
++	uint8_t     rd_pend_dtype;
++	uint64_t    rd_pend_fileid;
++	uint64_t    rd_pend_cookie;
++	char        rd_pend_name[MAXNAMLEN + 1];
++};
++
++static inline uint32_t
++apfs_rd_hash_shift(const struct apfs_rd_ctx *rc)
++{
++	return rc->rd_seek32 ? APFS_RD_32_HASH_SHIFT : APFS_RD_64_HASH_SHIFT;
++}
++
++static inline uint64_t
++apfs_rd_sub_mask(const struct apfs_rd_ctx *rc)
++{
++	return rc->rd_seek32 ? APFS_RD_32_SUB_MASK : APFS_RD_64_SUB_MASK;
++}
++
++static inline uint64_t
++apfs_rd_disk_base(const struct apfs_rd_ctx *rc)
++{
++	return rc->rd_seek32 ? APFS_RD_32_DISK_BASE : APFS_RD_64_DISK_BASE;
++}
++
++static inline uint64_t
++apfs_rd_synth_base(const struct apfs_rd_ctx *rc)
++{
++	return rc->rd_seek32 ? APFS_RD_32_SYNTH_BASE : APFS_RD_64_SYNTH_BASE;
++}
++
++static inline uint64_t
++apfs_rd_eof_cookie(const struct apfs_rd_ctx *rc)
++{
++	return rc->rd_seek32 ? APFS_RD_32_EOF : APFS_RD_64_EOF;
++}
++
++static inline uint64_t
++apfs_rd_hash_cookie(const struct apfs_rd_ctx *rc, uint32_t hash, uint32_t sub)
++{
++	return (((uint64_t)hash + 1ULL) << apfs_rd_hash_shift(rc)) | (uint64_t)sub;
++}
++
++static inline uint16_t
++apfs_rd_reclen(const struct apfs_rd_ctx *rc, size_t name_len)
++{
++	return rc->rd_extended
++	    ? (uint16_t)APFS_DIRENT64_LEN(name_len)
++	    : (uint16_t)APFS_DIRSIZ(name_len);
++}
++
++static int
++apfs_rd_emit_pending(struct apfs_rd_ctx *rc, uint64_t next_cookie)
++{
++	uint16_t reclen;
++
++	if (!rc->rd_has_pending) {
++		return 0;
++	}
++	reclen = apfs_rd_reclen(rc, rc->rd_pend_namelen);
++	if (uio_resid(rc->rd_uio) < (user_ssize_t)reclen) {
++		rc->rd_full = true;
++		rc->rd_next = rc->rd_pend_cookie;
++		return EEXIST;
++	}
++	if (rc->rd_extended) {
++		struct direntry de64;
++
++		bzero(&de64, reclen);
++		de64.d_ino = apfs_graft_ino(rc->rd_am, rc->rd_pend_fileid);
++		de64.d_seekoff = next_cookie;
++		de64.d_reclen = reclen;
++		de64.d_namlen = rc->rd_pend_namelen;
++		de64.d_type = rc->rd_pend_dtype;
++		memcpy(de64.d_name, rc->rd_pend_name, rc->rd_pend_namelen);
++		rc->rd_error = uiomove((caddr_t)&de64, reclen, rc->rd_uio);
++	} else {
++		struct dirent de;
++
++		bzero(&de, reclen);
++		de.d_fileno = (ino_t)apfs_graft_ino(rc->rd_am, rc->rd_pend_fileid);
++		de.d_reclen = reclen;
++		de.d_type = rc->rd_pend_dtype;
++		de.d_namlen = (uint8_t)rc->rd_pend_namelen;
++		memcpy(de.d_name, rc->rd_pend_name, rc->rd_pend_namelen);
++		rc->rd_error = uiomove((caddr_t)&de, reclen, rc->rd_uio);
++	}
++	if (rc->rd_error != 0) {
++		return EEXIST;
++	}
++	rc->rd_count++;
++	rc->rd_next = next_cookie;
++	rc->rd_has_pending = false;
++	return 0;
++}
++
++static int
++apfs_rd_push(struct apfs_rd_ctx *rc, const char *name, size_t name_len,
++    uint64_t file_id, uint8_t d_type, uint64_t cookie)
++{
++	uint16_t reclen;
++	int error;
++
++	if (name_len > MAXNAMLEN) {
++		return 0;               /* cannot be named through this interface; skip it */
++	}
++	error = apfs_rd_emit_pending(rc, cookie);
++	if (error != 0) {
++		return error;
++	}
++	reclen = apfs_rd_reclen(rc, name_len);
++	if (uio_resid(rc->rd_uio) < (user_ssize_t)reclen) {
++		rc->rd_full = true;
++		rc->rd_next = cookie;
++		return EEXIST;          /* stop immediately without reading another B-tree record */
++	}
++	memcpy(rc->rd_pend_name, name, name_len);
++	rc->rd_pend_name[name_len] = '\0';
++	rc->rd_pend_namelen = (uint16_t)name_len;
++	rc->rd_pend_dtype = d_type;
++	rc->rd_pend_fileid = file_id;
++	rc->rd_pend_cookie = cookie;
++	rc->rd_has_pending = true;
++	return 0;
++}
++
++static int
++apfs_readdir_cb(void *ctx, const char *name, size_t name_len, uint32_t name_hash,
++    uint64_t file_id, uint8_t d_type)
++{
++	struct apfs_rd_ctx *rc = ctx;
++	uint64_t cookie;
++
++	if (rc->rd_hashed) {
++		if (!rc->rd_have_hash || name_hash != rc->rd_cur_hash) {
++			rc->rd_have_hash = true;
++			rc->rd_cur_hash = name_hash;
++			rc->rd_cur_sub = 0;
++		} else {
++			rc->rd_cur_sub++;
++		}
++		if (name_hash < rc->rd_start_hash) {
++			return 0;
++		}
++		if (name_hash == rc->rd_start_hash && rc->rd_cur_sub < rc->rd_start_sub) {
++			return 0;
++		}
++		if (rc->rd_cur_sub > apfs_rd_sub_mask(rc)) {
++			rc->rd_error = EOVERFLOW;
++			return EEXIST;
++		}
++		cookie = apfs_rd_hash_cookie(rc, name_hash, rc->rd_cur_sub);
++	} else {
++		uint64_t ord = rc->rd_cur_ord++;
++		uint64_t max_ord = apfs_rd_synth_base(rc) - apfs_rd_disk_base(rc);
++
++		if (ord < rc->rd_start_ord) {
++			return 0;
++		}
++		if (ord >= max_ord) {
++			rc->rd_error = EOVERFLOW;
++			return EEXIST;
++		}
++		cookie = apfs_rd_disk_base(rc) + ord;
++	}
++	return apfs_rd_push(rc, name, name_len, file_id, d_type, cookie);
++}
++
++static int
++apfs_vnop_readdir(struct vnop_readdir_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct apfs_mount *am = APFS_VP_MOUNT(vp);
++	struct apfs_node *an = APFS_VP(vp);
++	struct apfs_rd_ctx rc;
++	off_t start_off;
++	uint64_t disk_base, synth_base, eof_cookie;
++	uint32_t synth_start = 0;
++	bool skip_disk = false;
++	int error = 0;
++
++	if ((ap->a_flags & VNODE_READDIR_REQSEEKOFF) != 0 &&
++	    (ap->a_flags & VNODE_READDIR_EXTENDED) == 0) {
++		return EINVAL;
++	}
++	if (!vnode_isdir(vp)) {
++		return ENOTDIR;
++	}
++	start_off = uio_offset(ap->a_uio);
++	if (start_off < 0) {
++		return EINVAL;
++	}
++
++	bzero(&rc, sizeof(rc));
++	rc.rd_am = am;
++	rc.rd_uio = ap->a_uio;
++	rc.rd_start = (uint64_t)start_off;
++	rc.rd_next = rc.rd_start;
++	rc.rd_extended = (ap->a_flags & VNODE_READDIR_EXTENDED) != 0;
++	rc.rd_seek32 = (ap->a_flags & VNODE_READDIR_SEEKOFF32) != 0;
++	rc.rd_hashed = am->am_vol.hashed_names;
++
++	disk_base = apfs_rd_disk_base(&rc);
++	synth_base = apfs_rd_synth_base(&rc);
++	eof_cookie = apfs_rd_eof_cookie(&rc);
++
++	if (rc.rd_start >= eof_cookie) {
++		if (ap->a_eofflag != NULL) {
++			*ap->a_eofflag = 1;
++		}
++		if (ap->a_numdirent != NULL) {
++			*ap->a_numdirent = 0;
++		}
++		return 0;
++	}
++
++	/* Decode resume cursor across ".", "..", on-disk B-tree, and synthetic entries. */
++	if (rc.rd_start >= synth_base) {
++		uint64_t sidx = rc.rd_start - synth_base;
++
++		skip_disk = true;
++		synth_start = (sidx > APFS_SYNTH_MAX) ? APFS_SYNTH_MAX : (uint32_t)sidx;
++	} else if (rc.rd_start >= disk_base) {
++		if (rc.rd_hashed) {
++			uint64_t raw_hash = (rc.rd_start >> apfs_rd_hash_shift(&rc)) - 1ULL;
++
++			if (raw_hash > APFS_RD_HASH_MAX) {
++				skip_disk = true;
++			} else {
++				rc.rd_start_hash = (uint32_t)raw_hash;
++				rc.rd_start_sub = (uint32_t)(rc.rd_start & apfs_rd_sub_mask(&rc));
++			}
++		} else {
++			rc.rd_start_ord = rc.rd_start - disk_base;
++		}
++	}
++
++	if (rc.rd_start <= APFS_RD_COOKIE_DOT) {
++		error = apfs_rd_push(&rc, ".", 1, an->an_id, DT_DIR, APFS_RD_COOKIE_DOT);
++	}
++	if (error == 0 && rc.rd_start <= APFS_RD_COOKIE_DOTDOT) {
++		error = apfs_rd_push(&rc, "..", 2, an->an_parent, DT_DIR, APFS_RD_COOKIE_DOTDOT);
++	}
++	if (error == 0) {
++		uint32_t i;
++
++		apfs_lock_shared(am);
++		if (!skip_disk && an->an_id < APFS_SYNTH_BASE) {
++			error = apfs_readdir_from(&am->am_vol, an->an_id, rc.rd_start_hash,
++			    apfs_readdir_cb, &rc);
++		}
++		for (i = synth_start; error == 0 && i < am->am_nsynth; i++) {
++			if (am->am_synth[i].parent == an->an_id) {
++				error = apfs_rd_push(&rc, am->am_synth[i].name,
++				    strlen(am->am_synth[i].name), am->am_synth[i].id, DT_DIR,
++				    synth_base + (uint64_t)i);
++			}
++		}
++		apfs_unlock_shared(am);
++	}
++	if (error == 0) {
++		error = apfs_rd_emit_pending(&rc, eof_cookie);
++	}
++	if (error == EEXIST) {
++		error = 0;              /* we stopped it ourselves */
++	}
++	if (rc.rd_error != 0) {
++		return rc.rd_error;
++	}
++	if (error != 0) {
++		return error;
++	}
++	if (rc.rd_count > 0) {
++		uio_setoffset(ap->a_uio, (off_t)rc.rd_next);
++	} else if (!rc.rd_full) {
++		uio_setoffset(ap->a_uio, (off_t)eof_cookie);
++	}
++	if (ap->a_eofflag != NULL) {
++		*ap->a_eofflag = rc.rd_full ? 0 : 1;
++	}
++	if (ap->a_numdirent != NULL) {
++		*ap->a_numdirent = rc.rd_count;
++	}
++	return 0;
++}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+index 802d0a6..6198527 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+@@ -4,7 +4,7 @@
+  * vnode.  Names are in apfs_vnops_dir.inc, commits in apfs_vfsops_write.inc.
+  *
+  * A file's contents go through the page cache and the cluster layer.  vnop_blockmap gives the
+- * pages their blocks as they go out (a hole gets new blocks, the rest is written where it is)
++ * pages their blocks as they go out (holes and shared blocks get private storage)
+  * and vnop_strategy counts every data write for the commit that has to wait for it.  Locks:
+  * the node's an_rwlock round a change of its size, then the mount's exclusive lock round each
+  * call into apfs_write.c.  The cluster layer is never entered with the mount's lock held,
+@@ -16,6 +16,8 @@
+ #include <sys/fsctl.h>
+ #include "apfs_write.h"
+ 
++_Static_assert(APFS_BSD_TRACKED == UF_TRACKED, "UF_TRACKED mismatch");
++
+ #define APFS_XATTR_MAX              (1024 * 1024)      /* the longest attribute set through here */
+ /*
+  * Blocks a write leaves free for pages already accepted: those get their blocks only when
+@@ -23,11 +25,79 @@
+  */
+ #define APFS_WSPARE_BLOCKS          16384
+ /* APFS's own fsctls that iOS 26 sends to a local apfs volume (ramfs_fsctl.inc has the callers) */
+-#define APFS_IOC_MAINTAIN_DIR_STATS _IOW('J', 2, uint64_t)
+-#define APFS_IOC_MARK_PURGEABLE     _IOWR('J', 68, uint64_t)
+-#define APFS_IOC_SET_SYNCROOT       _IOW('J', 72, uint32_t)
+-#define APFS_IOC_GET_SYNCROOT       _IOR('J', 72, uint32_t)
+-#define APFS_IOC_PARENT_SYNCROOT    _IOR('J', 74, uint64_t)
++struct apfs_dir_stats {
++	uint64_t version;               /* caller passes 1 */
++	uint64_t flags;                 /* 0 */
++	uint64_t num_children;          /* recursive descendant count */
++	uint64_t total_size;            /* recursive allocated bytes of descendants */
++	uint64_t gen_count;             /* >= 1, changes when descendants change */
++};
++struct apfs_clone_info {
++	uint64_t flags;                 /* bit 1: cloned */
++	uint64_t dstream_id;
++};
++struct apfs_fs_purgeable {
++	uint64_t words[29];             /* 0xE8 bytes */
++};
++struct apfs_dir_stats_op {
++	uint32_t version;               /* +0x00: 1 or 3 */
++	uint32_t op;                    /* +0x04: 0 = GET, 1 = SET */
++	uint64_t flags;                 /* +0x08: 0x04=SAF, 0x10=inconsistent, 0x02=by origin, 0x20=by key */
++	uint32_t valid_fields;          /* +0x10: bitmask (0x0B required by SpaceAttribution) */
++	uint32_t pad;                   /* +0x14 */
++	uint64_t origin_id;             /* +0x18: directory inode id */
++	uint64_t dir_stats_key;         /* +0x20: dir-stats key (equals origin_id here) */
++	uint64_t parent_dir_stats_key;  /* +0x28: parent dir-stats key, or 0 */
++	uint64_t gen_count;             /* +0x30 */
++	uint64_t num_children;          /* +0x38: recursive descendant count */
++	uint64_t total_size;            /* +0x40: recursive physical bytes */
++	uint64_t clone_size;            /* +0x48: cloned bytes */
++	uint64_t purgeable_size;        /* +0x50: purgeable bytes */
++	uint64_t reserved[23];          /* +0x58..+0x10F */
++};
++struct apfs_clonegroup_iterate {
++	uint64_t words[13];             /* 0x68 bytes */
++};
++struct apfs_update_purgency {
++	uint64_t words[3];
++};
++struct apfs_purgeable_info {
++	uint64_t words[6];
++};
++struct apfs_purgeable_ext {
++	uint64_t words[2];
++};
++_Static_assert(sizeof(struct apfs_dir_stats) == 40, "APFS_IOC_GET_DIR_STATS size");
++_Static_assert(sizeof(struct apfs_clone_info) == 16, "APFS_IOC_GET_CLONE_INFO size");
++_Static_assert(sizeof(struct apfs_fs_purgeable) == 0xE8, "APFS_IOC_GET_FS_PURGEABLE size");
++_Static_assert(sizeof(struct apfs_dir_stats_op) == 0x110, "APFS_IOC_DIR_STATS_OP size");
++_Static_assert(sizeof(struct apfs_clonegroup_iterate) == 0x68, "APFS_IOC_CLONEGROUP_ITERATE size");
++_Static_assert(sizeof(struct apfs_update_purgency) == 24, "APFS_IOC_UPDATE_PURGENCY size");
++_Static_assert(sizeof(struct apfs_purgeable_info) == 48, "APFS_IOC_GET_PURGEABLE_INFO size");
++_Static_assert(sizeof(struct apfs_purgeable_ext) == 16, "APFS_IOC_GET_PURGEABLE_EXT size");
++
++#define APFS_DIR_STATS_OP_GET        0u
++#define APFS_DIR_STATS_OP_SET        1u
++#define APFS_DIR_STATS_FLAG_BY_INO   0x02ULL
++#define APFS_DIR_STATS_FLAG_SAF      0x04ULL
++#define APFS_DIR_STATS_FLAG_BY_KEY   0x20ULL
++#define APFS_DIR_STATS_VALID_SAF     0x0Bu
++
++#define APFS_IOC_MAINTAIN_DIR_STATS  _IOW('J', 2, uint64_t)
++#define APFS_IOC_GET_CLONE_INFO      _IOR('J', 14, struct apfs_clone_info)
++#define APFS_IOC_GET_DIR_STATS       _IOWR('J', 32, struct apfs_dir_stats)
++#define APFS_IOC_MARK_PURGEABLE      _IOWR('J', 68, uint64_t)
++#define APFS_IOC_GET_PURGEABLE_FLAGS _IOR('J', 71, uint64_t)
++#define APFS_IOC_SET_SYNCROOT        _IOW('J', 72, uint32_t)
++#define APFS_IOC_GET_SYNCROOT        _IOR('J', 72, uint32_t)
++#define APFS_IOC_PARENT_SYNCROOT     _IOR('J', 74, uint64_t)
++#define APFS_IOC_UPDATE_PURGENCY     _IOWR('J', 79, struct apfs_update_purgency)
++#define APFS_IOC_GET_VOLUME_ROLE     _IOR('J', 108, uint16_t)
++#define APFS_IOC_GET_PURGEABLE_INFO  _IOR('J', 109, struct apfs_purgeable_info)
++#define APFS_IOC_GET_FS_PURGEABLE    _IOWR('J', 112, struct apfs_fs_purgeable)
++#define APFS_IOC_DIR_STATS_OP        _IOWR('J', 113, struct apfs_dir_stats_op)
++#define APFS_IOC_GET_PURGEABLE_EXT   _IOR('J', 123, struct apfs_purgeable_ext)
++#define APFS_IOC_CLONEGROUP_ITERATE  _IOWR('J', 135, struct apfs_clonegroup_iterate)
+ 
+ /* The inode record again after a change to the object; with the exclusive lock held. */
+ static void
+@@ -49,6 +119,14 @@ apfs_timespec_ns(struct timespec ts)
+ 	return ts.tv_sec < 0 ? 0 : (uint64_t)ts.tv_sec * NSEC_PER_SEC + (uint64_t)ts.tv_nsec;
+ }
+ 
++static inline void
++apfs_wcheck_ro(struct apfs_mount *am)
++{
++	if (apfs_wtx_broken(apfs_wtx_of(am))) {
++		vfs_setflags(am->am_mp, MNT_RDONLY);
++	}
++}
++
+ /* One call into apfs_write.c that changes `an` (and `other`, when not NULL). */
+ #define APFS_WCALL(am, an, other, call) ({                              \
+ 	int __e;                                                        \
+@@ -58,6 +136,8 @@ apfs_timespec_ns(struct timespec ts)
+ 	        apfs_node_refresh((am), (an));                          \
+ 	        apfs_node_refresh((am), (other));                       \
+ 	        apfs_wdirty(am, true);                                  \
++	} else {                                                        \
++	        apfs_wcheck_ro((am));                                   \
+ 	}                                                               \
+ 	apfs_unlock_exclusive(am);                                      \
+ 	__e;                                                            \
+@@ -133,7 +213,7 @@ apfs_vnop_write(struct vnop_write_args *ap)
+ 	user_ssize_t resid = uio_resid(uio);
+ 	off_t old, end, size;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		printf("apfs: write ino %llu refused: no write transaction (EROFS)\n", an->an_id);
+ 		return EROFS;
+ 	}
+@@ -164,7 +244,8 @@ apfs_vnop_write(struct vnop_write_args *ap)
+ 	size = MAX(old, end);
+ 	uint64_t bs = am->am_nx.block_size;
+ 	uint64_t need_blocks = ((uint64_t)uio_offset(uio) % bs + (uint64_t)resid + bs - 1) / bs;
+-	if (apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
++	if (need_blocks > UINT64_MAX - APFS_WSPARE_BLOCKS ||
++	    apfs_wtx_free_blocks(w) < need_blocks + APFS_WSPARE_BLOCKS) {
+ 		error = ENOSPC;
+ 		goto out;
+ 	}
+@@ -176,12 +257,28 @@ apfs_vnop_write(struct vnop_write_args *ap)
+ 		was_open = apfs_wtx_dirty(w);
+ 		apfs_unlock(am);
+ 		error = apfs_wresize(vp, an, (uint64_t)size, 0);
+-		if (error) {
+-			goto out;
+-		}
+ 		apfs_lock(am);
+ 		after_ops = apfs_wtx_ops(w);
+ 		apfs_unlock(am);
++		if (error) {
++			if (an->an_size > (uint64_t)old) {
++				bool reverted = false;
++
++				apfs_lock_exclusive(am);
++				if (!was_open && apfs_wtx_discard_solo(w, after_ops)) {
++					ubc_setsize(vp, (off_t)old);
++					an->an_size = (uint64_t)old;
++					an->an_ino = saved_ino;
++					an->an_wseq = saved_wseq;
++					reverted = true;
++				}
++				apfs_unlock_exclusive(am);
++				if (!reverted) {
++					(void)apfs_wresize(vp, an, (uint64_t)old, 0);
++				}
++			}
++			goto out;
++		}
+ 	}
+ 	error = cluster_write(vp, uio, old, size, 0, 0,
+ 	    ioflag & ~(IO_TAILZEROFILL | IO_HEADZEROFILL | IO_NOZEROVALID | IO_NOZERODIRTY));
+@@ -233,20 +330,30 @@ out:
+ static int
+ apfs_vnop_pageout(struct vnop_pageout_args *ap)
+ {
+-	struct apfs_node *an = APFS_VP(ap->a_vp);
++	vnode_t vp = ap->a_vp;
++	struct apfs_node *an = APFS_VP(vp);
++	struct apfs_mount *am = an->an_mount;
++	struct apfs_wtx *w = apfs_wtx_of(am);
+ 
+ 	if (ap->a_pl == NULL) {
+ 		return EINVAL;
+ 	}
+-	if (apfs_wtx_of(an->an_mount) == NULL || !vnode_isreg(ap->a_vp)) {
++	if (apfs_wtx_broken(w) || !vnode_isreg(vp)) {
+ 		if (!(ap->a_flags & UPL_NOCOMMIT)) {
+ 			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size,
+ 			    UPL_ABORT_FREE_ON_EMPTY);
+ 		}
+ 		return EROFS;
+ 	}
+-	return cluster_pageout(ap->a_vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
+-	           (off_t)an->an_size, ap->a_flags);
++	int error = cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
++	    (off_t)an->an_size, ap->a_flags);
++	if (error == 0 && ap->a_size != 0 && ap->a_f_offset < (off_t)an->an_size &&
++	    ubc_is_mapped_writable(vp)) {
++		struct apfs_wattr t = { .set = APFS_WA_MTIME, .mtime = apfs_now_ns() };
++
++		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
++	}
++	return error;
+ }
+ 
+ /*
+@@ -270,20 +377,21 @@ apfs_vnop_blockmap(struct vnop_blockmap_args *ap)
+ 		return ENOTSUP;
+ 	}
+ 	if (ap->a_flags & VNODE_WRITE) {
+-		bool grew = false;
+-
+ 		apfs_lock_exclusive(am);
+-		error = apfs_w_map(w, an->an_id, off, ap->a_size, false, &phys, &run);
+-		if (error == 0 && phys == 0) {
++		uint64_t before = apfs_wtx_ops(w);
++
++		error = apfs_wmap_wait(am);
++		if (!error) {
+ 			error = apfs_w_map(w, an->an_id, off, ap->a_size, true, &phys, &run);
+-			grew = error == 0;
+ 		}
+ 		if (error == 0 && phys != 0) {
+ 			apfs_wmap_add(am, phys, (MIN(run, (uint64_t)ap->a_size) + off % bs + bs - 1) / bs, an->an_id, off);
+ 		}
+-		if (grew) {             /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
++		if (!error && apfs_wtx_ops(w) != before) { /* after apfs_wmap_add: no checkpoint names the blocks before they are sent */
+ 			apfs_node_refresh(am, an);
+ 			apfs_wdirty(am, false);
++		} else if (error) {
++			apfs_wcheck_ro(am);
+ 		}
+ 		apfs_unlock_exclusive(am);
+ 	} else {
+@@ -323,7 +431,15 @@ apfs_vnop_strategy(struct vnop_strategy_args *ap)
+ 		buf_biodone(bp);
+ 		return error;
+ 	}
+-	if (!(buf_flags(bp) & B_READ) && apfs_wtx_of(am) != NULL) {
++	if (!(buf_flags(bp) & B_READ)) {
++		struct apfs_wtx *w = apfs_wtx_of(am);
++		if (apfs_wtx_broken(w)) {
++			apfs_wio_cancel(am, bp);
++			vnode_put(devvp);
++			buf_seterror(bp, EROFS);
++			buf_biodone(bp);
++			return EROFS;
++		}
+ 		apfs_wio_start(am, bp);
+ 	}
+ 	error = buf_strategy(devvp, ap);
+@@ -384,9 +500,14 @@ apfs_vnop_fsync(struct vnop_fsync_args *ap)
+ 	struct apfs_mount *am = an->an_mount;
+ 	bool wait = ap->a_waitfor == MNT_WAIT;
+ 
+-	if (apfs_wtx_of(am) == NULL) {
++	struct apfs_wtx *w = apfs_wtx_of(am);
++
++	if (w == NULL) {
+ 		return 0;
+ 	}
++	if (apfs_wtx_broken(w)) {
++		return EIO;
++	}
+ 	int error = apfs_sync_pages(vp, wait);
+ 	if (error != 0) {
+ 		return error;
+@@ -425,6 +546,245 @@ apfs_parent_syncroot(struct apfs_mount *am, struct apfs_node *an)
+ 	return found;
+ }
+ 
++#define APFS_DIRSTAT_QUEUE_MAX 2048
++#define APFS_DIRSTAT_BATCH_MAX 2048
++#define APFS_DIRSTAT_NODES_MAX 32768
++
++struct apfs_dirstat_walk {
++	uint64_t dirs[APFS_DIRSTAT_QUEUE_MAX];
++	uint64_t child_ids[APFS_DIRSTAT_BATCH_MAX];
++	uint32_t nchild;
++};
++
++static int
++apfs_dirstat_collect(void *ctx, const char *name __unused, size_t name_len __unused,
++    uint64_t file_id, uint8_t d_type __unused)
++{
++	struct apfs_dirstat_walk *wk = ctx;
++
++	if (wk->nchild < APFS_DIRSTAT_BATCH_MAX) {
++		wk->child_ids[wk->nchild++] = file_id;
++	}
++	return 0;
++}
++
++static bool
++apfs_dirstat_id_enabled_locked(struct apfs_mount *am, uint64_t id)
++{
++	if (am->am_dirstats == NULL) {
++		return false;
++	}
++	for (uint32_t i = 0; i < am->am_ndirstats; i++) {
++		if (am->am_dirstats[i] == id) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++apfs_dirstat_enabled_locked(struct apfs_mount *am, const struct apfs_node *an)
++{
++	if (an->an_ino.internal_flags & APFS_INODE_MAINTAIN_DIR_STATS) {
++		return true;
++	}
++	return apfs_dirstat_id_enabled_locked(am, an->an_id);
++}
++
++static int
++apfs_dirstat_enable(struct apfs_mount *am, uint64_t id)
++{
++	uint64_t *fresh = NULL;
++
++	if (am->am_dirstats == NULL) {
++		fresh = kalloc_data(APFS_DIRSTAT_MAX * sizeof(*fresh), Z_WAITOK | Z_ZERO);
++		if (fresh == NULL) {
++			return ENOMEM;
++		}
++	}
++	apfs_lock_exclusive(am);
++	if (am->am_dirstats == NULL) {
++		am->am_dirstats = fresh;
++		fresh = NULL;
++	}
++	bool present = false;
++	for (uint32_t i = 0; i < am->am_ndirstats; i++) {
++		if (am->am_dirstats[i] == id) {
++			present = true;
++			break;
++		}
++	}
++	if (!present) {
++		if (am->am_ndirstats < APFS_DIRSTAT_MAX) {
++			am->am_dirstats[am->am_ndirstats++] = id;
++		} else {
++			am->am_dirstats[am->am_dirstat_next % APFS_DIRSTAT_MAX] = id;
++			am->am_dirstat_next++;
++		}
++	}
++	apfs_unlock_exclusive(am);
++	if (fresh != NULL) {
++		kfree_data(fresh, APFS_DIRSTAT_MAX * sizeof(*fresh));
++	}
++	return 0;
++}
++
++/*
++ * Recursive directory statistics for APFS_IOC_GET_DIR_STATS.  Computed on demand without setting
++ * on-disk APFS_INODE_MAINTAIN_DIR_STATS (which requires matching APFS_TYPE_DIR_STATS B-tree records
++ * for fsck_apfs); child ids are collected before apfs_inode_get so apfs_readdir's cursor stays valid.
++ * The volume's lock is taken for one listing or one inode at a time: a tree of thousands of files takes
++ * seconds, and everything else on the volume waits for it. One that changes meanwhile is counted as found.
++ */
++static int
++apfs_dir_stats_compute(struct apfs_mount *am, struct apfs_node *an, struct apfs_dir_stats *out)
++{
++	struct apfs_dirstat_walk *wk;
++	struct apfs_inode ino, cino;
++	uint64_t bs, num_children = 0, total_size = 0, gen = 1;
++	uint32_t qhead = 0, qtail = 0;
++	int error;
++
++	wk = kalloc_data(sizeof(*wk), Z_WAITOK);
++	if (wk == NULL) {
++		return ENOMEM;
++	}
++	apfs_lock_shared(am);
++	if (!apfs_dirstat_enabled_locked(am, an)) {
++		apfs_unlock_shared(am);
++		kfree_data(wk, sizeof(*wk));
++		return ENOTSUP;
++	}
++	error = apfs_inode_get(&am->am_vol, an->an_id, &ino);
++	if (error != 0) {
++		apfs_unlock_shared(am);
++		kfree_data(wk, sizeof(*wk));
++		return error;
++	}
++	apfs_unlock_shared(am);
++	bs = am->am_nx.block_size != 0 ? am->am_nx.block_size : 4096;
++	gen = 1 + (uint64_t)ino.write_gen;
++	wk->dirs[qtail++] = an->an_id;
++	while (qhead < qtail && num_children < APFS_DIRSTAT_NODES_MAX) {
++		uint64_t dir_id = wk->dirs[qhead++];
++
++		wk->nchild = 0;
++		apfs_lock_shared(am);
++		error = apfs_readdir(&am->am_vol, dir_id, apfs_dirstat_collect, wk);
++		apfs_unlock_shared(am);
++		if (error != 0) {
++			break;
++		}
++		for (uint32_t i = 0; i < wk->nchild && num_children < APFS_DIRSTAT_NODES_MAX; i++) {
++			num_children++;
++			apfs_lock_shared(am);
++			int missing = apfs_inode_get(&am->am_vol, wk->child_ids[i], &cino);
++			apfs_unlock_shared(am);
++			if (missing != 0) {
++				continue;
++			}
++			gen += (uint64_t)cino.write_gen + 1;
++			if ((cino.mode & APFS_S_IFMT) == APFS_S_IFDIR) {
++				if (qtail < APFS_DIRSTAT_QUEUE_MAX) {
++					wk->dirs[qtail++] = wk->child_ids[i];
++				}
++			} else if ((cino.mode & APFS_S_IFMT) == APFS_S_IFREG) {
++				uint64_t sz = cino.alloced_size;
++				if (sz == 0 && cino.size > 0) {
++					sz = ((cino.size + bs - 1) / bs) * bs;
++				}
++				total_size += sz;
++			}
++		}
++	}
++	kfree_data(wk, sizeof(*wk));
++	if (error != 0) {
++		return error;
++	}
++	out->flags = 0;
++	out->num_children = num_children;
++	out->total_size = total_size;
++	out->gen_count = gen != 0 ? gen : 1;
++	return 0;
++}
++
++static int
++apfs_dir_stats_op(struct apfs_mount *am, vnode_t vp, struct apfs_node *an, struct apfs_wtx *w,
++    struct apfs_dir_stats_op *req)
++{
++	if (req->op == APFS_DIR_STATS_OP_SET) {
++		int error;
++
++		if (!vnode_isdir(vp)) {
++			return EINVAL;
++		}
++		if (apfs_wtx_broken(w)) {
++			return EROFS;
++		}
++		error = apfs_dirstat_enable(am, an->an_id);
++		if (error != 0) {
++			return error;
++		}
++		req->flags = APFS_DIR_STATS_FLAG_SAF;
++		req->valid_fields = APFS_DIR_STATS_VALID_SAF;
++		req->origin_id = an->an_id;
++		req->dir_stats_key = an->an_id;
++		req->parent_dir_stats_key = 0;
++		return 0;
++	}
++	if (req->op != APFS_DIR_STATS_OP_GET) {
++		return EINVAL;
++	}
++	if ((req->flags & (APFS_DIR_STATS_FLAG_BY_KEY | APFS_DIR_STATS_FLAG_BY_INO)) != 0) {
++		uint64_t target = (req->flags & APFS_DIR_STATS_FLAG_BY_KEY) != 0 ?
++		    req->dir_stats_key : req->origin_id;
++		struct apfs_inode ino;
++		bool enabled;
++		int error;
++
++		if (target == 0) {
++			return EINVAL;
++		}
++		apfs_lock_shared(am);
++		error = apfs_inode_get(&am->am_vol, target, &ino);
++		enabled = (error == 0) &&
++		    ((ino.internal_flags & APFS_INODE_MAINTAIN_DIR_STATS) != 0 ||
++		    apfs_dirstat_id_enabled_locked(am, target));
++		apfs_unlock_shared(am);
++		if (error != 0) {
++			return error;
++		}
++		if (!enabled) {
++			return ENOTSUP;
++		}
++		req->flags = APFS_DIR_STATS_FLAG_SAF;
++		req->valid_fields = APFS_DIR_STATS_VALID_SAF;
++		req->origin_id = target;
++		req->dir_stats_key = target;
++		req->parent_dir_stats_key = 0;
++		return 0;
++	}
++	if (!vnode_isdir(vp)) {
++		return EINVAL;
++	}
++	struct apfs_dir_stats ds = { .version = 1 };
++	int error = apfs_dir_stats_compute(am, an, &ds);
++	if (error != 0) {
++		return error;
++	}
++	req->flags = APFS_DIR_STATS_FLAG_SAF;
++	req->valid_fields = APFS_DIR_STATS_VALID_SAF;
++	req->origin_id = an->an_id;
++	req->dir_stats_key = an->an_id;
++	req->parent_dir_stats_key = 0;
++	req->gen_count = ds.gen_count;
++	req->num_children = ds.num_children;
++	req->total_size = ds.total_size;
++	req->clone_size = 0;
++	req->purgeable_size = 0;
++	return 0;
++}
++
+ static int
+ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
+ {
+@@ -451,24 +811,19 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
+ 		bool compressible = !(cas->new_flags & UF_COMPRESSED) || apfs_has_decmpfs(am, an);
+ 		int error = 0;
+ 
+-		if (w == NULL) {
++		if (apfs_wtx_broken(w)) {
+ 			return EROFS;
+ 		}
+ 		apfs_lock_exclusive(am);
+ 		apfs_node_refresh(am, an);
+ 		cas->actual_flags = an->an_ino.bsd_flags;
+ 		if (cas->actual_flags == cas->expected_flags) {
+-			uint32_t doc;
+-
+ 			a.set = APFS_WA_FLAGS;
+ 			a.flags = cas->new_flags;
+ 			if (!compressible && !(cas->actual_flags & UF_COMPRESSED)) {
+ 				a.flags &= ~UF_COMPRESSED;
+ 			}
+ 			error = apfs_w_setattr(w, an->an_id, &a);
+-			if (error == 0 && (a.flags & UF_TRACKED)) {
+-				error = apfs_w_docid(w, an->an_id, &doc);
+-			}
+ 			if (error == 0) {
+ 				apfs_node_refresh(am, an);
+ 				apfs_wdirty(am, true);
+@@ -477,14 +832,55 @@ apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
+ 		apfs_unlock_exclusive(am);
+ 		return error;
+ 	}
+-	case APFS_IOC_MARK_PURGEABLE:
+ 	case APFS_IOC_MAINTAIN_DIR_STATS:
+-		return 0;               /* nothing is purged and no directory stats are kept */
++		if (!vnode_isdir(vp)) {
++			return EINVAL;
++		}
++		if (apfs_wtx_broken(w)) {
++			return EROFS;
++		}
++		return apfs_dirstat_enable(am, an->an_id);
++	case APFS_IOC_GET_CLONE_INFO: {
++		struct apfs_clone_info *ci = (struct apfs_clone_info *)ap->a_data;
++		ci->flags = 0;
++		ci->dstream_id = an->an_id;
++		return 0;
++	}
++	case APFS_IOC_GET_DIR_STATS:
++		if (!vnode_isdir(vp)) {
++			return EINVAL;
++		}
++		return apfs_dir_stats_compute(am, an, (struct apfs_dir_stats *)ap->a_data);
++	case APFS_IOC_DIR_STATS_OP:
++		return apfs_dir_stats_op(am, vp, an, w, (struct apfs_dir_stats_op *)ap->a_data);
++	case APFS_IOC_GET_VOLUME_ROLE: {
++		uint16_t role = am->am_vol.role;
++		if (role == APFS_VOL_ROLE_NONE && am->am_w != NULL) {
++			role = APFS_VOL_ROLE_DATA;
++		}
++		*(uint16_t *)ap->a_data = role;
++		return 0;
++	}
++	case APFS_IOC_MARK_PURGEABLE:
++	case APFS_IOC_UPDATE_PURGENCY:
++		return 0;               /* nothing is purged */
++	case APFS_IOC_GET_PURGEABLE_FLAGS:
++		*(uint64_t *)ap->a_data = 0;
++		return 0;
++	case APFS_IOC_GET_PURGEABLE_INFO:
++		bzero(ap->a_data, sizeof(struct apfs_purgeable_info));
++		return 0;
++	case APFS_IOC_GET_FS_PURGEABLE:
++		bzero(ap->a_data, sizeof(struct apfs_fs_purgeable));
++		return 0;
++	case APFS_IOC_GET_PURGEABLE_EXT:
++	case APFS_IOC_CLONEGROUP_ITERATE:
++		return ENOTSUP;
+ 	case APFS_IOC_SET_SYNCROOT:
+ 		if (!vnode_isdir(vp)) {
+ 			return ENOTDIR;
+ 		}
+-		if (w == NULL) {
++		if (apfs_wtx_broken(w)) {
+ 			return EROFS;
+ 		}
+ 		a.set = APFS_WA_IFLAGS;
+@@ -516,10 +912,9 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
+ 	struct apfs_mount *am = an->an_mount;
+ 	struct apfs_wtx *w = apfs_wtx_of(am);
+ 	struct apfs_wattr a = { 0 };
+-	bool track = false;
+ 	int error = 0;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
+@@ -567,7 +962,6 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
+ 		}
+ 		a.set |= APFS_WA_FLAGS;
+ 		a.flags = vap->va_flags;
+-		track = (vap->va_flags & UF_TRACKED) != 0;
+ 		VATTR_SET_SUPPORTED(vap, va_flags);
+ 	}
+ 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
+@@ -605,14 +999,11 @@ apfs_vnop_setattr(struct vnop_setattr_args *ap)
+ 	}
+ 	apfs_lock_exclusive(am);
+ 	error = apfs_w_setattr(w, an->an_id, &a);
+-	if (error == 0 && track) {
+-		uint32_t doc;
+-
+-		error = apfs_w_docid(w, an->an_id, &doc);
+-	}
+ 	if (error == 0) {
+ 		apfs_node_refresh(am, an);
+ 		apfs_wdirty(am, true);
++	} else {
++		apfs_wcheck_ro(am);
+ 	}
+ 	apfs_unlock_exclusive(am);
+ 	return error;
+@@ -630,7 +1021,7 @@ apfs_vnop_setxattr(struct vnop_setxattr_args *ap)
+ 	void *data;
+ 	int error;
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (ap->a_name == NULL) {
+@@ -658,7 +1049,7 @@ apfs_vnop_removexattr(struct vnop_removexattr_args *ap)
+ 	struct apfs_mount *am = an->an_mount;
+ 	struct apfs_wtx *w = apfs_wtx_of(am);
+ 
+-	if (w == NULL) {
++	if (apfs_wtx_broken(w)) {
+ 		return EROFS;
+ 	}
+ 	if (ap->a_name == NULL) {
+@@ -705,7 +1096,7 @@ apfs_vnop_pathconf(struct vnop_pathconf_args *ap)
+ static int
+ apfs_vnop_open(struct vnop_open_args *ap)
+ {
+-	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)) == NULL) {
++	if ((ap->a_mode & (FWRITE | O_TRUNC)) && apfs_wtx_broken(apfs_wtx_of(APFS_VP_MOUNT(ap->a_vp)))) {
+ 		printf("apfs: open ino %llu for write refused: no write transaction (EROFS)\n",
+ 		    APFS_VP(ap->a_vp)->an_id);
+ 		return EROFS;
+@@ -726,8 +1117,22 @@ apfs_vnop_mmap(__unused struct vnop_mmap_args *ap)
+ }
+ 
+ static int
+-apfs_vnop_mnomap(__unused struct vnop_mnomap_args *ap)
++apfs_vnop_mnomap(struct vnop_mnomap_args *ap)
+ {
++	vnode_t vp = ap->a_vp;
++	struct apfs_node *an = APFS_VP(vp);
++
++	if (an == NULL) {
++		return 0;
++	}
++	struct apfs_mount *am = an->an_mount;
++	struct apfs_wtx *w = apfs_wtx_of(am);
++
++	if (w != NULL && vnode_isreg(vp) && ubc_is_mapped_writable(vp)) {
++		struct apfs_wattr t = { .set = APFS_WA_CTIME, .ctime = apfs_now_ns() };
++
++		(void)APFS_WCALL(am, an, NULL, apfs_w_setattr(w, an->an_id, &t));
++	}
+ 	return 0;
+ }
+ 
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wclone.inc b/xnu/files/bsd/miscfs/apfs/apfs_wclone.inc
+index fc97eea..13a6db0 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wclone.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wclone.inc
+@@ -1,23 +1,13 @@
+ /*
+- * clonefile(2) on a writable volume (included by apfs_write.c after apfs_wxattr.inc): a copy of
+- * a file, a symbolic link or a whole directory tree, made in one transaction.
+- *
+- * The copy has blocks of its own.  APFS shares the source's extents and copies a block only
+- * when one side writes it; that needs reference counts on shared extents and copy-on-write in
+- * vnop_blockmap, which this engine does not do yet, so the cost here is the copy of the data
+- * and the space for it.  What the copy has of its source: the type, mode and owner (unless the
+- * caller says otherwise for the top), the BSD flags, the times, the protection class, the
+- * extended attributes and the contents.  Hard links inside a tree become separate files.
+- *
+- * Everything is looked up and the space counted before the first change; after it, a failure
+- * poisons the transaction (wtx_poison), as for every other operation.
++ * clonefile(2) builds distinct inodes and streams. Their file extents refer to the
++ * same physical runs until a write. Hard links inside a tree become separate files.
++ * Included by apfs_write.c after apfs_wxattr.inc.
+  */
+ #pragma once
+ 
+ #define WCL_MAX_ITEMS    262144          /* objects in one tree */
+-#define WCL_CHUNK        (1024 * 1024)   /* data copied at a time */
++#define WCL_CHUNK        WVAL_MAX        /* inline attributes and symlink targets */
+ #define WCL_NONE         UINT32_MAX
+-#define WCL_MIN(a, b)    ((a) < (b) ? (a) : (b))
+ 
+ struct wcl_item {
+ 	uint64_t src;
+@@ -33,7 +23,7 @@ struct wcl {
+ 	struct wcl_item *items;
+ 	uint32_t         n, cap;
+ 	uint32_t         dir;           /* the item readdir is filling in */
+-	uint64_t         blocks;        /* data blocks the copy needs */
++	uint64_t         blocks;        /* metadata reserve for the extent records */
+ 	int              error;
+ };
+ 
+@@ -82,23 +72,58 @@ wcl_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype)
+ 	return c->error;
+ }
+ 
++/* A single long file extent can span many reference records after another
++ * clone is edited. Budget for those records before creating the destination. */
++static int
++wcl_count_stream(struct wcl *c, uint64_t stream, uint64_t alloced)
++{
++	struct apfs_wtx *w = c->w;
++
++	for (uint64_t off = 0; off < alloced;) {
++		struct wext e;
++		int error = we_find(w, stream, off, &e);
++
++		if (error || e.logical != off || e.len > alloced - off) {
++			return EIO;
++		}
++		c->blocks++;
++		if (e.phys != 0) {
++			uint64_t left = e.len / w->bs;
++			for (uint64_t p = e.phys; left != 0;) {
++				struct wpe r;
++
++				error = wpe_find(w, &w->eref, p, &r);
++				if (error || r.refs == INT32_MAX) {
++					return error ? EIO : EOVERFLOW;
++				}
++				if (r.end - p >= left) {
++					break;
++				}
++				c->blocks++;
++				left -= r.end - p;
++				p = r.end;
++			}
++		}
++		off += e.len;
++	}
++	return 0;
++}
++
+ static int
+ wcl_xattr_count(void *ctx, const char *name, size_t len, const struct apfs_xattr *xa)
+ {
+ 	struct wcl *c = ctx;
+ 
+-	if (len >= 128 || strncmp(name, "com.apple.fs.", 13) == 0) {
+-		return 0;
+-	}
++	(void)name;
++	(void)len;
++	c->blocks++;
+ 	if (xa->flags & APFS_XATTR_DATA_STREAM) {
+-		c->blocks += (xa->stream_size + c->w->bs - 1) / c->w->bs;
+-	} else if (xa->data_len > APFS_XATTR_MAX_EMBEDDED_SIZE) {
+-		c->blocks += (xa->data_len + c->w->bs - 1) / c->w->bs;
++		return xa->data_len < 48 ? EIO : wcl_count_stream(c, xa->stream_id, w_le64(xa->data + 16));
+ 	}
+ 	return 0;
+ }
+ 
+-/* Every object of the tree, parents before children, and the data blocks they hold. */
++/* Every object of the tree, parents before children, and a metadata budget independent of file sizes. */
+ static int
+ wcl_collect(struct wcl *c)
+ {
+@@ -121,7 +146,7 @@ wcl_collect(struct wcl *c)
+ 			uint64_t size, alloced;
+ 
+ 			wi_dstream(i, &size, &alloced);
+-			c->blocks += (alloced - WCL_MIN(alloced, wi_sparse(i))) / c->w->bs;
++			error = wcl_count_stream(c, w_le64(i->f + WINO_PRIVATE), alloced);
+ 		}
+ 		if (error == 0) {
+ 			error = apfs_xattr_list(c->w->vol, c->items[k].src, wcl_xattr_count, c);
+@@ -133,90 +158,123 @@ wcl_collect(struct wcl *c)
+ 	return error;
+ }
+ 
+-/* The source's extents into blocks of the copy's own, `buf` (WCL_CHUNK bytes) at a time. */
+ static int
+-wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst, uint8_t *buf)
++wcl_stream(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint64_t alloced)
+ {
+-	uint64_t size, alloced, stream = w_le64(si->f + WINO_PRIVATE), off = 0;
+-	struct apfs_nx *nx = w->nx;
+-	int error;
+-
+-	wi_dstream(si, &size, &alloced);
+-	if (size == 0) {
+-		return 0;
+-	}
+-	error = apfs_w_truncate(w, dst, size);
+-	while (error == 0 && off < alloced) {
++	for (uint64_t off = 0; off < alloced;) {
+ 		struct wext e;
++		int error = we_find(w, src, off, &e);
+ 
+-		error = we_find(w, stream, off, &e);
+-		if (error) {
+-			break;
++		if (error || e.logical != off || e.len > alloced - off) {
++			return EIO;
+ 		}
+-		for (uint64_t at = off; error == 0 && e.phys != 0 && at < e.logical + e.len;) {
+-			uint64_t n = WCL_MIN((uint64_t)WCL_CHUNK, e.logical + e.len - at), phys, run;
+-
+-			error = apfs_w_map(w, dst, at, n, true, &phys, &run);
+-			if (error == 0 && phys == 0) {
+-				error = EIO;
+-			}
+-			if (error == 0) {
+-				n = WCL_MIN(n, run);
+-				error = nx->dev.read(nx->dev.ctx, (e.phys + (at - e.logical) / w->bs) * w->bs, buf, n);
+-			}
+-			if (error == 0) {
+-				error = nx->dev.write(nx->dev.ctx, phys * w->bs, buf, n);
+-			}
+-			at += n;
++		if (e.phys != 0) {
++			error = wpe_change(w, e.phys, e.len / w->bs, true);
++		}
++		if (!error) {
++			error = we_put(w, dst, &e);
++		}
++		if (error) {
++			return error;
+ 		}
+-		off = e.logical + e.len;
++		off += e.len;
+ 	}
+-	return error;
++	return 0;
+ }
+ 
+-struct wcl_xattrs {
+-	char     (*names)[128];
+-	uint32_t n, cap;
+-};
+-
+ static int
+-wcl_xattr_name(void *ctx, const char *name, size_t len, __unused const struct apfs_xattr *xa)
++wcl_data(struct apfs_wtx *w, struct winode *si, uint64_t dst)
+ {
+-	struct wcl_xattrs *x = ctx;
++	uint64_t size, alloced;
++	wi_dstream(si, &size, &alloced);
++	if (alloced == 0) {
++		return 0;
++	}
++	struct winode *di = apfs_alloc(sizeof(*di));
++	int error = di == NULL ? ENOMEM : wi_load(w, dst, di);
+ 
+-	if (len >= 128 || strncmp(name, "com.apple.fs.", 13) == 0) {
+-		return 0;                       /* the file system's own (a link's target) */
++	if (!error) {
++		error = wi_stream(w, di, true);
+ 	}
+-	if (x->n == x->cap) {
+-		return E2BIG;
++	if (!error) {
++		error = wcl_stream(w, w_le64(si->f + WINO_PRIVATE), dst, alloced);
+ 	}
+-	memcpy(x->names[x->n], name, len);
+-	x->names[x->n][len] = 0;
+-	x->n++;
+-	return 0;
++	if (!error) {
++		error = wi_set_dstream(di, size, alloced);
++	}
++	if (!error) {
++		error = wi_set_sparse(di, wi_sparse(si));
++	}
++	uint64_t flags = APFS_INODE_WAS_CLONED | APFS_INODE_WAS_EVER_CLONED;
++	if (!error && (wi_flags(si) & flags) != flags) {
++		wi_set_flag(si, flags, true);
++		error = wi_store(w, si);
++	}
++	if (!error) {
++		wi_set_flag(di, flags, true);
++		error = wi_store(w, di);
++	}
++	if (di != NULL) {
++		apfs_free(di, sizeof(*di));
++	}
++	return error;
+ }
+ 
+-/* The source's extended attributes onto the copy (`buf` holds WCL_CHUNK bytes). */
++/* Inline values fit the scratch block. Out-of-line attributes get separate stream
++ * IDs so replacing or removing a resource fork drops only this inode's references. */
+ static int
+-wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *buf)
++wcl_xattrs(struct apfs_wtx *w, uint64_t src, uint64_t dst, uint8_t *v)
+ {
+-	struct wcl_xattrs x = { .cap = 64 };
++	uint8_t probe[WTX_KEYMAX], key[WTX_KEYMAX];
++	uint16_t pl = wk_simple(probe, src, APFS_TYPE_XATTR), kl, vl;
++	struct winode *di = NULL;
+ 	int error;
+ 
+-	x.names = apfs_alloc(x.cap * sizeof(*x.names));
+-	if (x.names == NULL) {
+-		return ENOMEM;
+-	}
+-	error = apfs_xattr_list(w->vol, src, wcl_xattr_name, &x);
+-	for (uint32_t k = 0; error == 0 && k < x.n; k++) {
+-		size_t len = 0;
+-
+-		error = apfs_xattr_read(w->vol, src, x.names[k], buf, WCL_CHUNK, &len);
+-		if (error == 0) {
+-			error = apfs_w_setxattr(w, dst, x.names[k], buf, len, 0);
++	for (bool after = false;; after = true) {
++		error = wr_next(w, &w->fs, src, APFS_TYPE_XATTR, probe, pl, after, key, &kl, v, &vl, WVAL_MAX);
++		if (error == ENOENT) {
++			error = di == NULL ? 0 : wi_store(w, di);
++			break;
++		}
++		if (error || kl < 12 || w_le16(key + 8) != kl - 10 || key[kl - 1] != 0 || vl < 4) {
++			error = EIO;
++			break;
++		}
++		memcpy(probe, key, kl);
++		pl = kl;
++		const char *name = (const char *)key + 10;
++		if (strncmp(name, "com.apple.fs.", 13) == 0) {
++			continue;
++		}
++		if (di == NULL) {
++			di = apfs_alloc(sizeof(*di));
++			error = di == NULL ? ENOMEM : wi_load(w, dst, di);
++			if (error) {
++				break;
++			}
+ 		}
++		if (w_le16(v) & APFS_XATTR_DATA_STREAM) {
++			if (vl < 52) {
++				error = EIO;
++				break;
++			}
++			uint64_t stream = w->vol->next_obj_id++;
++			error = wcl_stream(w, w_le64(v + 4), stream, w_le64(v + 20));
++			if (error) {
++				break;
++			}
++			w_put_le64(v + 4, stream);
++		}
++		wx_set_flag(di, name, true);
++		wk_simple(key, dst, APFS_TYPE_XATTR);
++		error = wbt_put(w, &w->fs, key, kl, v, vl);
++		if (error) {
++			break;
++		}
++	}
++	if (di != NULL) {
++		apfs_free(di, sizeof(*di));
+ 	}
+-	apfs_free(x.names, x.cap * sizeof(*x.names));
+ 	return error;
+ }
+ 
+@@ -261,13 +319,13 @@ wcl_make(struct wcl *c, uint32_t k, uint64_t top_dir, const struct apfs_wattr *t
+ 		error = apfs_w_create(w, dir, it->name, it->namelen, &a, &it->made);
+ 	}
+ 	if (error == 0 && (a.mode & APFS_S_IFMT) == APFS_S_IFREG) {
+-		error = wcl_data(w, si, it->made, buf);
++		error = wcl_data(w, si, it->made);
+ 	}
+ 	if (error == 0) {
+ 		error = wcl_xattrs(w, it->src, it->made, buf);
+ 	}
+ 	if (error == 0) {
+-		t.set = APFS_WA_FLAGS | APFS_WA_CRTIME | APFS_WA_MTIME | APFS_WA_ATIME;
++		t.set = APFS_WA_FLAGS | APFS_WA_CRTIME | APFS_WA_MTIME | APFS_WA_ATIME | APFS_WA_NOWGEN;
+ 		t.flags = k == 0 && (top->set & APFS_WA_FLAGS) ? top->flags : w_le32(si->f + WINO_BSDFLAGS);
+ 		t.crtime = w_le64(si->f + WINO_CRTIME);
+ 		t.mtime = w_le64(si->f + WINO_MTIME);
+@@ -316,7 +374,7 @@ apfs_w_clone(struct apfs_wtx *w, uint64_t src, uint64_t dir, const char *name, s
+ 	for (uint32_t k = 0; error == 0 && k < c.n; k++) {
+ 		error = wcl_make(&c, k, dir, top, flags, si, buf);
+ 		if (error) {
+-			wtx_poison(w, error);
++			apfs_wtx_poison(w, error);
+ 			error = EIO;
+ 		}
+ 	}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wfs.inc b/xnu/files/bsd/miscfs/apfs/apfs_wfs.inc
+index 43a764c..78e7b6b 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wfs.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wfs.inc
+@@ -98,7 +98,8 @@ wfs_cmp(const struct wtree *t, const uint8_t *a, uint16_t al, const uint8_t *b,
+ 		if (al >= 10 && bl >= 10) {
+ 			return wk_strcmp(a + 10, al - 10u, b + 10, bl - 10u);
+ 		}
+-		return 0;
++		/* The eight-byte probe sorts before the first name, including at a leaf split. */
++		return al < bl ? -1 : al > bl ? 1 : 0;
+ 	case APFS_TYPE_FILE_EXTENT:
+ 	case APFS_TYPE_SIBLING_LINK:
+ 		if (al >= 16 && bl >= 16) {
+@@ -114,7 +115,8 @@ wfs_cmp(const struct wtree *t, const uint8_t *a, uint16_t al, const uint8_t *b,
+ 		if (al >= 10 && bl >= 10) {
+ 			return wk_strcmp(a + 10, al - 10u, b + 10, bl - 10u);
+ 		}
+-		return 0;
++		/* The eight-byte probe sorts before the first name, including at a leaf split. */
++		return al < bl ? -1 : al > bl ? 1 : 0;
+ 	default:
+ 		return 0;
+ 	}
+@@ -415,6 +417,44 @@ wi_touch(struct winode *i, bool mtime)
+ 	}
+ }
+ 
++/* Increment the 32-bit write generation counter, skipping 0 (invalid in Darwin). */
++static void
++wi_bump_wgen(struct winode *i)
++{
++	uint32_t gen = w_le32(i->f + WINO_WGEN) + 1u;
++
++	w_put_le32(i->f + WINO_WGEN, gen == 0 ? 1u : gen);
++}
++
++static int
++wi_ensure_docid(struct apfs_wtx *w, struct winode *i, uint32_t *docid)
++{
++	struct wxf *x = wi_xf(i, APFS_INO_EXT_TYPE_DOCUMENT_ID);
++
++	if (x != NULL && x->len == 4) {
++		if (docid != NULL) {
++			*docid = w_le32(x->data);
++		}
++		return 0;
++	}
++	uint32_t next = w_le32(w->vsb + VSB_NEXT_DOC_ID);
++	uint8_t d[4];
++	int error;
++
++	if (next < WDOC_ID_MIN) {
++		next = WDOC_ID_MIN;
++	}
++	w_put_le32(d, next);
++	error = wi_xf_set(i, APFS_INO_EXT_TYPE_DOCUMENT_ID, 0, d, 4);
++	if (error == 0) {
++		w_put_le32(w->vsb + VSB_NEXT_DOC_ID, next + 1);
++		if (docid != NULL) {
++			*docid = next;
++		}
++	}
++	return error;
++}
++
+ static void
+ wvsb_add(struct apfs_wtx *w, uint32_t off, int64_t delta)
+ {
+@@ -642,44 +682,7 @@ we_find(struct apfs_wtx *w, uint64_t stream, uint64_t off, struct wext *e)
+ 	return off < e->logical + e->len ? 0 : ENOENT;
+ }
+ 
+-/* The extent-reference record of a run of physical blocks the stream owns. */
+-static int
+-wpe_put(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, uint64_t owner)
+-{
+-	uint8_t k[8], v[20];
+-
+-	w_put_le64(v, blocks | (WKIND_NEW << APFS_PEXT_KIND_SHIFT));
+-	w_put_le64(v + 8, owner);
+-	w_put_le32(v + 16, 1);
+-	return wbt_put(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT), v, 20);
+-}
+-
+-static int
+-wpe_del(struct apfs_wtx *w, uint64_t phys)
+-{
+-	uint8_t k[8];
+-
+-	return wbt_del(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT));
+-}
+-
+-/* Data blocks no longer in the stream: their reference record, and the blocks at commit. */
+-static int
+-we_release(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, bool whole_record)
+-{
+-	int error = 0;
+-
+-	if (whole_record) {
+-		error = wpe_del(w, phys);
+-	}
+-	if (error == 0) {
+-		error = wsp_free_later(w, phys, blocks, true);
+-	}
+-	if (error == 0) {
+-		w->vol->alloc_count -= blocks;
+-		wvsb_add(w, VSB_FREED, (int64_t)blocks);
+-	}
+-	return error;
+-}
++#include "apfs_wref.inc"
+ 
+ /*
+  * Cut the stream at byte `from` (a multiple of the block size): every extent after it goes,
+@@ -701,10 +704,7 @@ we_cut(struct apfs_wtx *w, uint64_t stream, uint64_t from, uint64_t *holes)
+ 		if (e.phys != 0) {
+ 			uint64_t kb = keep / w->bs;
+ 
+-			error = we_release(w, e.phys + kb, (e.len - keep) / w->bs, false);
+-			if (error == 0) {
+-				error = wpe_put(w, e.phys, kb, stream);
+-			}
++			error = wpe_change(w, e.phys + kb, (e.len - keep) / w->bs, false);
+ 		} else {
+ 			*holes += e.len - keep;
+ 		}
+@@ -728,7 +728,7 @@ we_cut(struct apfs_wtx *w, uint64_t stream, uint64_t from, uint64_t *holes)
+ 			error = we_get(w, k, v, vl, &e);
+ 		}
+ 		if (error == 0 && e.phys != 0) {
+-			error = we_release(w, e.phys, e.len / w->bs, true);
++			error = wpe_change(w, e.phys, e.len / w->bs, false);
+ 		} else if (error == 0) {
+ 			*holes += e.len;
+ 		}
+@@ -789,7 +789,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks,
+ 		struct wext pre = e, mid = { L, nb * w->bs, p }, post = { L + nb * w->bs, e.logical + e.len - L - nb * w->bs, 0 };
+ 
+ 		pre.len = L - e.logical;
+-		join = join && prev.phys + prev.len / w->bs == p;
++		join = join && prev.phys + prev.len / w->bs == p && wpe_extendable(w, &prev, stream);
+ 		if (join) {
+ 			prev.len += nb * w->bs;
+ 			error = we_put(w, stream, &prev);
+@@ -797,7 +797,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks,
+ 				error = we_del(w, stream, e.logical);
+ 			}
+ 			if (error == 0) {
+-				error = wpe_put(w, prev.phys, prev.len / w->bs, stream);
++				error = wpe_put(w, prev.phys, prev.len / w->bs, stream, 1);
+ 			}
+ 		} else {
+ 			error = pre.len != 0 ? we_put(w, stream, &pre) : 0;     /* (else mid takes its key) */
+@@ -805,7 +805,7 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks,
+ 				error = we_put(w, stream, &mid);
+ 			}
+ 			if (error == 0) {
+-				error = wpe_put(w, p, nb, stream);
++				error = wpe_put(w, p, nb, stream, 1);
+ 			}
+ 		}
+ 		if (error == 0 && post.len > 0) {
+@@ -843,20 +843,20 @@ we_map(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t want_blocks,
+ 			return error;
+ 		}
+ 		/* right after the last data extent, on the disk too: that extent just grows */
+-		if (tail && e.phys + e.len / w->bs == p) {
++		if (tail && e.phys + e.len / w->bs == p && wpe_extendable(w, &e, stream)) {
+ 			uint64_t start = e.phys;
+ 
+ 			e.len += nb * w->bs;
+ 			error = we_put(w, stream, &e);
+ 			if (error == 0) {
+-				error = wpe_put(w, start, e.len / w->bs, stream);
++				error = wpe_put(w, start, e.len / w->bs, stream, 1);
+ 			}
+ 		} else {
+ 			struct wext ne = { L, nb * w->bs, p };
+ 
+ 			error = we_put(w, stream, &ne);
+ 			if (error == 0) {
+-				error = wpe_put(w, p, nb, stream);
++				error = wpe_put(w, p, nb, stream, 1);
+ 			}
+ 		}
+ 		if (error) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wops.inc b/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
+index 2f8353e..f22406f 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
+@@ -3,7 +3,7 @@
+  *
+  * Each one looks everything up and checks it first, and makes sure of the space it may need,
+  * before its first change; after that only a device error or an exhausted kernel heap can
+- * stop it, and those poison the transaction (wtx_poison) instead of leaving half an operation
++ * stop it, and those poison the transaction (apfs_wtx_poison) instead of leaving half an operation
+  * in it.
+  */
+ #pragma once
+@@ -17,10 +17,12 @@ wop_begin(struct apfs_wtx *w, uint64_t data_blocks)
+ 	if (w->broken) {
+ 		return EIO;
+ 	}
+-	if (wsp_free_blocks(w) < WOP_RESERVE + data_blocks) {
++	if (data_blocks > UINT64_MAX - WOP_RESERVE || wsp_free_blocks(w) < WOP_RESERVE + data_blocks) {
+ 		return ENOSPC;
+ 	}
+-	uint64_t max_chunks = 1 + (data_blocks + WOP_RESERVE + w->sp.per_chunk - 1) / w->sp.per_chunk;
++	uint64_t need = WOP_RESERVE + data_blocks;
++	uint64_t max_chunks = 1 + (need > UINT64_MAX - w->sp.per_chunk ? w->sp.chunk_count :
++	    (need + w->sp.per_chunk - 1) / w->sp.per_chunk);
+ 	if (wsp_ip_free_blocks(w) < wsp_ip_commit_need(w, max_chunks)) {
+ 		return ENOSPC;
+ 	}
+@@ -33,7 +35,7 @@ static int
+ wop_end(struct apfs_wtx *w, int error)
+ {
+ 	if (error != 0) {
+-		wtx_poison(w, error);
++		apfs_wtx_poison(w, error);
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -66,7 +68,7 @@ apfs_wtx_dirty_blocks(const struct apfs_wtx *w)
+ uint64_t
+ apfs_wtx_free_blocks(const struct apfs_wtx *w)
+ {
+-	return w->sp.free_count > WOP_RESERVE ? w->sp.free_count - WOP_RESERVE : 0;
++	return (w != NULL && w->sp.free_count > WOP_RESERVE) ? w->sp.free_count - WOP_RESERVE : 0;
+ }
+ 
+ void
+@@ -130,6 +132,9 @@ wdir_adjust(struct apfs_wtx *w, uint64_t dir, int delta)
+ 	if (error == 0) {
+ 		wi_set_nlink(d, wi_nlink(d) + delta);
+ 		wi_touch(d, true);
++		if (delta != 0) {
++			wi_bump_wgen(d);
++		}
+ 		error = wi_store(w, d);
+ 	}
+ 	apfs_free(d, sizeof(*d));
+@@ -209,6 +214,7 @@ apfs_w_create(struct apfs_wtx *w, uint64_t dir, const char *name, size_t len,
+ 	w_put_le64(i->f + WINO_IFLAGS, APFS_INODE_NO_RSRC_FORK);
+ 	wi_set_nlink(i, type == APFS_S_IFDIR ? 0 : 1);
+ 	w_put_le32(i->f + WINO_PCLASS, a->pclass);
++	w_put_le32(i->f + WINO_WGEN, 1);
+ 	w_put_le32(i->f + WINO_UID, a->uid);
+ 	w_put_le32(i->f + WINO_GID, a->gid);
+ 	w_put_le16(i->f + WINO_MODE, a->mode);
+@@ -888,6 +894,9 @@ apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a)
+ 		}
+ 		if (a->set & APFS_WA_FLAGS) {
+ 			w_put_le32(i->f + WINO_BSDFLAGS, a->flags);
++			if ((a->flags & APFS_BSD_TRACKED) && !(a->set & APFS_WA_NODOCID)) {
++				error = wi_ensure_docid(w, i, NULL);
++			}
+ 		}
+ 		if (a->set & APFS_WA_PCLASS) {
+ 			w_put_le32(i->f + WINO_PCLASS, a->pclass);
+@@ -905,8 +914,14 @@ apfs_w_setattr(struct apfs_wtx *w, uint64_t id, const struct apfs_wattr *a)
+ 		if (a->set & APFS_WA_IFLAGS) {
+ 			w_put_le64(i->f + WINO_IFLAGS, (w_le64(i->f + WINO_IFLAGS) | a->iflags_on) & ~a->iflags_off);
+ 		}
+-		w_put_le64(i->f + WINO_CTIME, (a->set & APFS_WA_CTIME) ? a->ctime : apfs_now_ns());
+-		error = wop_end(w, wi_store(w, i));
++		if (error == 0) {
++			if ((a->set & ~(APFS_WA_ATIME | APFS_WA_NOWGEN)) != 0 && !(a->set & APFS_WA_NOWGEN)) {
++				wi_bump_wgen(i);
++			}
++			w_put_le64(i->f + WINO_CTIME, (a->set & APFS_WA_CTIME) ? a->ctime : apfs_now_ns());
++			error = wi_store(w, i);
++		}
++		error = wop_end(w, error);
+ 	}
+ 	if (i != NULL) {
+ 		apfs_free(i, sizeof(*i));
+@@ -954,12 +969,15 @@ wi_resize(struct apfs_wtx *w, struct winode *i, uint64_t size)
+ 		error = we_find(w, stream, cur, &e);
+ 		if (error == 0 && e.phys != 0) {
+ 			uint8_t *blk = apfs_alloc(w->bs);
+-			uint64_t at = (e.phys + (cur - e.logical) / w->bs) * w->bs;
++			uint64_t phys, run;
+ 
+-			error = blk == NULL ? ENOMEM : w->nx->dev.read(w->nx->dev.ctx, at, blk, w->bs);
++			error = blk == NULL ? ENOMEM : apfs_w_map(w, i->id, cur, w->bs - cur % w->bs, true, &phys, &run);
++			if (error == 0) {
++				error = w->nx->dev.read(w->nx->dev.ctx, phys * w->bs, blk, w->bs);
++			}
+ 			if (error == 0) {
+ 				memset(blk + cur % w->bs, 0, w->bs - cur % w->bs);
+-				error = w->nx->dev.write(w->nx->dev.ctx, at, blk, w->bs);
++				error = w->nx->dev.write(w->nx->dev.ctx, phys * w->bs, blk, w->bs);
+ 			}
+ 			if (blk != NULL) {
+ 				apfs_free(blk, w->bs);
+@@ -1004,9 +1022,15 @@ apfs_w_truncate(struct apfs_wtx *w, uint64_t id, uint64_t size)
+ 		error = EFBIG;
+ 	}
+ 	if (error == 0) {
++		uint64_t old_size = 0, old_alloc = 0;
++
++		wi_dstream(i, &old_size, &old_alloc);
+ 		error = wi_resize(w, i, size);
+ 		if (error == 0) {
+ 			wi_touch(i, true);
++			if (size != old_size) {
++				wi_bump_wgen(i);
++			}
+ 			error = wi_store(w, i);
+ 		}
+ 		error = wop_end(w, error);
+@@ -1033,32 +1057,33 @@ apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool all
+ 	}
+ 	wi_dstream(i, &size, &alloced);
+ 	holes = wi_sparse(i);
+-	if (off >= alloced || !alloc) {
+-		/* past the stream, or only asked where: no change */
+-		if (off >= alloced) {
+-			*phys = 0;
+-			*run = len;
+-			goto out;
+-		}
+-		error = we_map(w, w_le64(i->f + WINO_PRIVATE), off, want, false, &alloced, &holes, &nb, &got);
+-	} else {
+-		error = wop_begin(w, want);
+-		if (error == 0) {
+-			error = we_map(w, w_le64(i->f + WINO_PRIVATE), off, want, true, &alloced, &holes, &nb, &got);
+-			if (error == 0) {
+-				error = wi_set_sparse(i, holes);
+-			}
+-			if (error == 0) {
+-				uint64_t s, a;
++	uint64_t stream = w_le64(i->f + WINO_PRIVATE);
++	if (alloc && w->broken) {
++		error = EIO;
++		goto out;
++	}
++	if (off >= alloced) {
++		*phys = 0;
++		*run = len;
++		goto out;
++	}
++	error = we_map(w, stream, off, want, false, &alloced, &holes, &nb, &got);
++	if (!error && alloc && nb != 0) {
++		bool shared;
+ 
+-				wi_dstream(i, &s, &a);
+-				error = wi_set_dstream(i, s, alloced);
+-			}
+-			if (error == 0) {
+-				error = wi_store(w, i);
+-			}
+-			error = wop_end(w, error);
++		error = wpe_write_run(w, stream, nb, &got, &shared);
++		if (!error && shared && (error = wop_begin(w, got)) == 0) {
++			error = wop_end(w, we_detach(w, stream, off, len, &nb, &got));
++		}
++	} else if (!error && alloc && (error = wop_begin(w, got)) == 0) {
++		error = we_map(w, stream, off, got, true, &alloced, &holes, &nb, &got);
++		if (!error) {
++			error = wi_set_sparse(i, holes);
++		}
++		if (!error) {
++			error = wi_store(w, i);
+ 		}
++		error = wop_end(w, error);
+ 	}
+ 	if (error == 0) {
+ 		uint64_t first = off % w->bs;
+@@ -1082,7 +1107,7 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
+ 	uint8_t *blk = apfs_alloc(w->bs);
+ 	uint64_t size, alloced, end = off + len;
+ 	const uint8_t *src = buf;
+-	int error = (i == NULL || blk == NULL) ? ENOMEM : wop_begin(w, (len + w->bs - 1) / w->bs + 1);
++	int error = (i == NULL || blk == NULL) ? ENOMEM : wop_begin(w, (len + w->bs - 1) / w->bs + 16);
+ 
+ 	if (error == 0) {
+ 		error = wi_load(w, id, i);
+@@ -1118,7 +1143,7 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
+ 
+ 		error = apfs_w_map(w, id, off, want, false, &phys, &run);
+ 		fresh = error == 0 && phys == 0;
+-		if (error == 0 && fresh) {
++		if (error == 0) {
+ 			error = apfs_w_map(w, id, off, want, true, &phys, &run);
+ 		}
+ 		if (error) {
+@@ -1150,9 +1175,14 @@ apfs_w_write(struct apfs_wtx *w, uint64_t id, uint64_t off, const void *buf, siz
+ 		error = wi_load(w, id, i);
+ 		if (error == 0) {
+ 			wi_touch(i, true);
++			if (len > 0) {
++				wi_bump_wgen(i);
++			}
+ 			error = wi_store(w, i);
+ 		}
+ 		error = wop_end(w, error);
++	} else if (w->open) {
++		error = wop_end(w, error);
+ 	}
+ out:
+ 	if (i != NULL) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wref.inc b/xnu/files/bsd/miscfs/apfs/apfs_wref.inc
+new file mode 100644
+index 0000000..02c47f6
+--- /dev/null
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wref.inc
+@@ -0,0 +1,227 @@
++/*
++ * Physical extent references, included by apfs_wfs.inc. A file extent can span several
++ * reference records after a partial overwrite of its clone. Only the last reference
++ * returns a run to the space manager. All offsets here are container blocks.
++ */
++#pragma once
++
++struct wpe {
++	uint64_t start, end, owner;
++	uint32_t refs;
++};
++
++static int
++wpe_find(struct apfs_wtx *w, struct wtree *tree, uint64_t p, struct wpe *r)
++{
++	uint8_t probe[8], k[WTX_KEYMAX], v[20];
++	uint16_t kl, vl;
++	int error = wbt_floor(w, tree, probe, wk_simple(probe, p, APFS_TYPE_EXTENT), k, &kl, v, &vl, sizeof(v));
++
++	if (error) {
++		return error;
++	}
++	if (kl != 8 || wk_type(k) != APFS_TYPE_EXTENT || vl != sizeof(v) ||
++	    w_le64(v) >> APFS_PEXT_KIND_SHIFT != WKIND_NEW) {
++		apfs_log("write: eref malformed at phys %llu (kl=%u type=%u vl=%u)\n",
++		    (unsigned long long)p, kl, kl >= 8 ? wk_type(k) : 0u, vl);
++		return EIO;
++	}
++	r->start = wk_id(k);
++	uint64_t blocks = w_le64(v) & APFS_PEXT_LEN_MASK;
++
++	r->owner = w_le64(v + 8);
++	r->refs = w_le32(v + 16);
++	if (r->refs == 0 || r->refs > INT32_MAX || !blocks_are_free_ground(w->nx, r->start, blocks)) {
++		apfs_log("write: eref invalid at phys %llu (start=%llu blks=%llu refs=%u)\n",
++		    (unsigned long long)p, (unsigned long long)r->start,
++		    (unsigned long long)blocks, r->refs);
++		return EIO;
++	}
++	r->end = r->start + blocks;
++	return p >= r->start && p < r->end ? 0 : ENOENT;
++}
++
++static int
++wpe_put(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, uint64_t owner, uint32_t refs)
++{
++	uint8_t k[8], v[20];
++
++	w_put_le64(v, blocks | (WKIND_NEW << APFS_PEXT_KIND_SHIFT));
++	w_put_le64(v + 8, owner);
++	w_put_le32(v + 16, refs);
++	return wbt_put(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT), v, sizeof(v));
++}
++
++static int
++wpe_drop_last(struct apfs_wtx *w, uint64_t phys, uint64_t blocks, bool remove_key)
++{
++	uint8_t k[8];
++	int error = remove_key ? wbt_del(w, &w->eref, k, wk_simple(k, phys, APFS_TYPE_EXTENT)) : 0;
++
++	if (error == 0) {
++		error = wsp_free_later(w, phys, blocks, true);
++	}
++	if (error == 0) {
++		w->vol->alloc_count -= blocks;
++		wvsb_add(w, VSB_FREED, (int64_t)blocks);
++	}
++	return error;
++}
++
++/* Keep the original allocating stream as owner, including after it drops its reference. */
++static int
++wpe_change(struct apfs_wtx *w, uint64_t p, uint64_t blocks, bool retain)
++{
++	while (blocks != 0) {
++		struct wpe r;
++		int error = wpe_find(w, &w->eref, p, &r);
++
++		if (error) {
++			apfs_log("write: eref %s phys %llu (+%llu) failed (%d)\n",
++			    retain ? "retain" : "release", (unsigned long long)p,
++			    (unsigned long long)blocks, error);
++			return error == ENOENT ? EIO : error;
++		}
++		if (retain && r.refs == INT32_MAX) {
++			return EOVERFLOW;
++		}
++		uint64_t n = blocks < r.end - p ? blocks : r.end - p;
++
++		if (p != r.start) {
++			error = wpe_put(w, r.start, p - r.start, r.owner, r.refs);
++		}
++		if (!error && p + n < r.end) {
++			error = wpe_put(w, p + n, r.end - p - n, r.owner, r.refs);
++		}
++		if (!error) {
++			if (!retain && r.refs == 1) {
++				error = wpe_drop_last(w, p, n, p == r.start);
++			} else {
++				error = wpe_put(w, p, n, r.owner, retain ? r.refs + 1 : r.refs - 1);
++			}
++		}
++		if (error) {
++			return error;
++		}
++		p += n;
++		blocks -= n;
++	}
++	return 0;
++}
++
++/* Extending a logical extent must not reset the counts of an already split range. */
++static bool
++wpe_extendable(struct apfs_wtx *w, const struct wext *e, uint64_t stream)
++{
++	struct wpe r;
++
++	return wpe_find(w, &w->eref, e->phys, &r) == 0 && r.refs == 1 && r.owner == stream &&
++	       r.start == e->phys && r.end - r.start == e->len / w->bs;
++}
++
++/* A reference dropped in this transaction is still live in the last checkpoint. */
++static int
++wpe_write_run(struct apfs_wtx *w, uint64_t stream, uint64_t p, uint64_t *n, bool *shared)
++{
++	struct wpe r;
++	int error = wpe_find(w, &w->eref, p, &r);
++
++	if (error) {
++		apfs_log("write: eref write_run stream %llu phys %llu failed (%d)\n",
++		    (unsigned long long)stream, (unsigned long long)p, error);
++		return error == ENOENT ? EIO : error;
++	}
++	if (*n > r.end - p) {
++		*n = r.end - p;
++	}
++	*shared = r.refs > 1;
++	if (!*shared && w->open && w->eref.root != w->saved_vol.extentref_oid) {
++		struct wtree committed = w->eref;
++
++		committed.root = committed.root_oid = w->saved_vol.extentref_oid;
++		error = wpe_find(w, &committed, p, &r);
++		if (error == ENOENT) {
++			return 0;
++		}
++		if (error) {
++			return error;
++		}
++		if (*n > r.end - p) {
++			*n = r.end - p;
++		}
++		/* A clone can outlive its source before either change reaches disk.
++		 * The previous checkpoint then has just one reference, to the source. */
++		*shared = r.refs > 1 || r.owner != stream;
++	}
++	return 0;
++}
++
++/* Only the edges of a partial write need their previous bytes. The caller supplies
++ * all other bytes and completes the data writes before publishing the checkpoint. */
++static int
++we_copy_block(struct apfs_wtx *w, uint64_t from, uint64_t to)
++{
++	uint8_t *buf = apfs_alloc(w->bs);
++	int error = buf == NULL ? ENOMEM : w->nx->dev.read(w->nx->dev.ctx, from * w->bs, buf, w->bs);
++
++	if (!error) {
++		error = w->nx->dev.write(w->nx->dev.ctx, to * w->bs, buf, w->bs);
++	}
++	if (buf != NULL) {
++		apfs_free(buf, w->bs);
++	}
++	return error;
++}
++
++static int
++we_detach(struct apfs_wtx *w, uint64_t stream, uint64_t off, uint64_t len, uint64_t *phys, uint64_t *blocks)
++{
++	struct wext e;
++	uint64_t p, n, start = off - off % w->bs;
++	int error = we_find(w, stream, start, &e);
++
++	if (error) {
++		return error;
++	}
++	error = wtx_begin(w);
++	if (error) {
++		return error;
++	}
++	error = wsp_alloc(w, 0, *blocks, &p, &n);
++	if (error) {
++		return error;
++	}
++	if (start != off) {
++		error = we_copy_block(w, *phys, p);
++	}
++	uint64_t end = start + n * w->bs;
++	if (!error && len < end - off && (n > 1 || start == off)) {
++		error = we_copy_block(w, *phys + n - 1, p + n - 1);
++	}
++	if (!error) {
++		w->vol->alloc_count += n;
++		wvsb_add(w, VSB_ALLOCED, (int64_t)n);
++		error = wpe_put(w, p, n, stream, 1);
++	}
++	if (!error) {
++		error = wpe_change(w, *phys, n, false);
++	}
++	if (!error && e.logical < start) {
++		struct wext pre = { e.logical, start - e.logical, e.phys };
++
++		error = we_put(w, stream, &pre);
++	}
++	if (!error) {
++		struct wext mid = { start, n * w->bs, p };
++
++		error = we_put(w, stream, &mid);
++	}
++	if (!error && end < e.logical + e.len) {
++		struct wext post = { end, e.logical + e.len - end, *phys + n };
++
++		error = we_put(w, stream, &post);
++	}
++	*phys = p;
++	*blocks = n;
++	return error;
++}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_write.c b/xnu/files/bsd/miscfs/apfs/apfs_write.c
+index 975dc50..5a337b1 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_write.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_write.c
+@@ -341,9 +341,7 @@ apfs_write_in_place(struct apfs_vol *vol, uint64_t obj_id, uint64_t off, const v
+ 	}
+ 
+ 	/*
+-	 * An extent at a time.  Looking one up walks the stream's extents from the front, so a
+-	 * write across a badly fragmented file costs more than it looks -- which is fine for what
+-	 * this is for (a file of a few extents written whole) and would not be for a filesystem.
++	 * An extent at a time, each looked up by its offset.
+ 	 */
+ 	while (left > 0) {
+ 		struct apfs_extent ext;
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_write.h b/xnu/files/bsd/miscfs/apfs/apfs_write.h
+index fb3fdc1..cb32fc8 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_write.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs_write.h
+@@ -51,6 +51,7 @@ void apfs_wtx_detach(struct apfs_wtx *w);
+ int  apfs_wtx_commit(struct apfs_wtx *w);
+ bool apfs_wtx_dirty(const struct apfs_wtx *w);          /* changes not yet committed */
+ bool apfs_wtx_broken(const struct apfs_wtx *w);
++void apfs_wtx_poison(struct apfs_wtx *w, int error); /* discard a failed transaction and stop writes */
+ uint64_t apfs_wtx_ops(const struct apfs_wtx *w);        /* mutating ops begun on this handle */
+ bool apfs_wtx_discard_solo(struct apfs_wtx *w, uint64_t expected_ops);
+ uint32_t apfs_wtx_dirty_blocks(const struct apfs_wtx *w);
+@@ -98,6 +99,9 @@ int apfs_w_rename(struct apfs_wtx *w, uint64_t fdir, const char *fname, size_t f
+ #define APFS_WA_CRTIME 0x080
+ #define APFS_WA_PCLASS 0x100
+ #define APFS_WA_IFLAGS 0x200                    /* internal flags: iflags_on set, iflags_off cleared */
++#define APFS_WA_NOWGEN 0x400                    /* initial attribute copy on create/clone; preserve write_gen */
++#define APFS_WA_NODOCID 0x800                   /* preserve existing doc_id during raw ANNFS migration */
++#define APFS_BSD_TRACKED 0x00000040u            /* matches UF_TRACKED in bsd/sys/stat.h */
+ struct apfs_wattr {
+ 	uint32_t set;                       /* APFS_WA_* */
+ 	uint16_t mode;                      /* permission bits only; the type stays */
+@@ -112,8 +116,8 @@ int apfs_w_truncate(struct apfs_wtx *w, uint64_t id, uint64_t size);
+ 
+ /*
+  * Where bytes [off, off + len) of a regular file are: *phys the block off lands in (0 for a
+- * hole when !alloc), *run how many bytes from off on are contiguous there.  alloc gives
+- * blocks to what is a hole within the file's length.
++ * hole when !alloc), *run how many bytes from off on are contiguous there.  alloc gives a write private
++ * blocks within the file, including holes and shared extents. Finish the write before commit.
+  */
+ int apfs_w_map(struct apfs_wtx *w, uint64_t id, uint64_t off, uint64_t len, bool alloc,
+     uint64_t *phys, uint64_t *run);
+@@ -129,7 +133,7 @@ int apfs_w_rmxattr(struct apfs_wtx *w, uint64_t id, const char *name);
+ 
+ /*
+  * clonefile(2): a copy of the object src (a file, a link or a directory tree) named `name` in
+- * dir, with blocks of its own (apfs_wclone.inc).  top's MODE, UID, GID and FLAGS are what the
++ * dir, sharing data blocks until a write (apfs_wclone.inc).  top's MODE, UID, GID and FLAGS are what the
+  * copy at the top gets instead of its source's; with APFS_WCLONE_OWNER every object under it
+  * takes top's owner as well.
+  */
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
+index 5e1f32a..2459f76 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
+@@ -496,6 +496,8 @@ wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count)
+ 		int error;
+ 
+ 		if (ch == NULL) {
++			apfs_log("write: spaceman free_now out-of-range block %llu (+%llu)\n",
++			    (unsigned long long)addr, (unsigned long long)count);
+ 			return EIO;
+ 		}
+ 		here = ch->addr + ch->blocks - addr;
+@@ -508,6 +510,8 @@ wsp_free_now(struct apfs_wtx *w, uint64_t addr, uint64_t count)
+ 		}
+ 		for (uint64_t i = 0; i < here; i++) {
+ 			if (!bit_get(ch->bitmap, (uint32_t)(addr - ch->addr + i))) {
++				apfs_log("write: spaceman free_now block %llu already free\n",
++				    (unsigned long long)(addr + i));
+ 				return EIO;             /* freeing what is free: a tree was misread */
+ 			}
+ 		}
+@@ -597,8 +601,12 @@ wsp_ip_commit_need(const struct apfs_wtx *w, uint64_t extra_chunks)
+ 			dirty_cibs++;
+ 		}
+ 	}
++	uint64_t total_extra = extra_chunks;
++	if (sp->nfreed > 0) {
++		total_extra = (total_extra > UINT64_MAX - sp->nfreed) ? UINT64_MAX : total_extra + sp->nfreed;
++	}
+ 	uint64_t clean_chunks = sp->chunk_count > dirty_chunks ? sp->chunk_count - dirty_chunks : 0;
+-	uint64_t new_chunks = extra_chunks < clean_chunks ? extra_chunks : clean_chunks;
++	uint64_t new_chunks = total_extra < clean_chunks ? total_extra : clean_chunks;
+ 	uint64_t clean_cibs = sp->cib_count > dirty_cibs ? sp->cib_count - dirty_cibs : 0;
+ 	uint64_t new_cibs = new_chunks < clean_cibs ? new_chunks : clean_cibs;
+ 	uint64_t cabs = (dirty_cibs + new_cibs) > 0 ? sp->cab_count : 0;
+@@ -679,6 +687,8 @@ wsp_commit(struct apfs_wtx *w)
+ 			uint64_t here;
+ 
+ 			if (ch == NULL) {
++				apfs_log("write: spaceman commit out-of-range freed block %llu (+%llu)\n",
++				    (unsigned long long)addr, (unsigned long long)count);
+ 				return EIO;
+ 			}
+ 			here = ch->addr + ch->blocks - addr;
+@@ -818,16 +828,35 @@ wsp_commit(struct apfs_wtx *w)
+ 		uint16_t head = w_le16(sp->sm + SM_IP_FREE_HEAD);
+ 		uint16_t tail = w_le16(sp->sm + SM_IP_FREE_TAIL);
+ 		uint16_t old = w_le16(sp->sm + bm_off);
+-		uint16_t after = w_le16(sp->sm + next_off + 2 * head);
++		uint16_t new_head;
+ 
+-		if (head == old) {
++		if (head >= sp->ip_bm_blocks || tail >= sp->ip_bm_blocks ||
++		    old >= sp->ip_bm_blocks || head == old) {
++			apfs_log("write: spaceman ip bitmap ring exhausted or corrupt (h=%u t=%u old=%u n=%u)\n",
++			    head, tail, old, sp->ip_bm_blocks);
+ 			error = EIO;
+ 			goto out;
+ 		}
+-		w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
+-		w_put_le16(sp->sm + next_off + 2 * tail, old);
+-		w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
+-		w_put_le16(sp->sm + SM_IP_FREE_HEAD, after);
++		if (head == tail) {
++			/* 2-slot ring (singleton free list): old becomes the sole free slot. */
++			new_head = old;
++			w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
++			w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
++		} else {
++			uint16_t after = w_le16(sp->sm + next_off + 2 * head);
++
++			if (after >= sp->ip_bm_blocks || after == head || after == old) {
++				apfs_log("write: spaceman ip bitmap ring next link corrupt (h=%u after=%u n=%u)\n",
++				    head, after, sp->ip_bm_blocks);
++				error = EIO;
++				goto out;
++			}
++			new_head = after;
++			w_put_le16(sp->sm + next_off + 2 * head, 0xffff);
++			w_put_le16(sp->sm + next_off + 2 * tail, old);
++			w_put_le16(sp->sm + next_off + 2 * old, 0xffff);
++		}
++		w_put_le16(sp->sm + SM_IP_FREE_HEAD, new_head);
+ 		w_put_le16(sp->sm + SM_IP_FREE_TAIL, old);
+ 		w_put_le16(sp->sm + bm_off, head);
+ 		w_put_le64(sp->sm + w_le32(sp->sm + SM_IP_XID_OFF), w->xid);
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wtx.h b/xnu/files/bsd/miscfs/apfs/apfs_wtx.h
+index 1437665..da6c2e5 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wtx.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wtx.h
+@@ -144,6 +144,10 @@ struct apfs_wtx {
+ 	struct apfs_vol  saved_vol;
+ 	uint64_t         saved_nx_omap_root;
+ 	uint64_t         saved_next_oid;
++	uint64_t         saved_vol_omap_obj;
++	uint64_t         saved_nx_omap_obj;
++	uint64_t         saved_vsb_addr;
++	uint64_t         saved_free_count;
+ 	uint8_t         *saved_vsb;
+ 
+ 	/* counters */
+@@ -157,7 +161,6 @@ struct apfs_wtx {
+ /* apfs_wtx.inc */
+ static const uint8_t *wtx_find(struct apfs_wtx *w, uint64_t addr);
+ static int  wtx_begin(struct apfs_wtx *w);
+-static void wtx_poison(struct apfs_wtx *w, int error);
+ static int  wtx_new_block(struct apfs_wtx *w, bool vol_owned, uint64_t *addr, uint8_t **data);
+ static int  wtx_writable(struct apfs_wtx *w, uint64_t addr, bool vol_owned, uint64_t *new_addr, uint8_t **data);
+ static void wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned);
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wtx.inc b/xnu/files/bsd/miscfs/apfs/apfs_wtx.inc
+index 21bb3ae..07d5b5d 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wtx.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wtx.inc
+@@ -122,6 +122,10 @@ wtx_begin(struct apfs_wtx *w)
+ 	w->saved_vol = *w->vol;
+ 	w->saved_nx_omap_root = w->nx->omap.tree.root;
+ 	w->saved_next_oid = w->next_oid;
++	w->saved_vol_omap_obj = w->vol_omap_obj;
++	w->saved_nx_omap_obj = w->nx_omap_obj;
++	w->saved_vsb_addr = w->vsb_addr;
++	w->saved_free_count = w->sp.free_count;
+ 	memcpy(w->saved_vsb, w->vsb, w->bs);
+ 	w->nx->view_xid = w->xid;
+ 	w->open = true;
+@@ -183,11 +187,13 @@ wtx_writable(struct apfs_wtx *w, uint64_t addr, bool vol_owned, uint64_t *new_ad
+ 	/* the cache may have handed old's memory to another block during the allocation */
+ 	error = apfs_meta_block(w->nx, addr, &old);
+ 	if (error) {
++		wtx_release(w, naddr, vol_owned);
+ 		return error;
+ 	}
+ 	memcpy(ndata, old, w->bs);
+ 	error = wsp_free_later(w, addr, 1, vol_owned);
+ 	if (error) {
++		wtx_release(w, naddr, vol_owned);
+ 		return error;
+ 	}
+ 	if (vol_owned) {
+@@ -208,12 +214,12 @@ wtx_release(struct apfs_wtx *w, uint64_t addr, bool vol_owned)
+ 	if (wtx_lookup(w, addr) != NULL) {
+ 		wtx_unlink(w, addr);
+ 		if (wsp_free_now(w, addr, 1) != 0) {
+-			wtx_poison(w, EIO);
++			apfs_wtx_poison(w, EIO);
+ 		}
+ 		return;
+ 	}
+ 	if (wsp_free_later(w, addr, 1, vol_owned) != 0) {
+-		wtx_poison(w, EIO);
++		apfs_wtx_poison(w, EIO);
+ 	}
+ }
+ 
+@@ -238,7 +244,7 @@ wsp_ip_put(struct apfs_wtx *w, uint64_t addr, const uint8_t *data, bool raw)
+  * goes back to what the last checkpoint says, and nothing more is written on this mount.
+  */
+ void
+-wtx_poison(struct apfs_wtx *w, int error)
++apfs_wtx_poison(struct apfs_wtx *w, int error)
+ {
+ 	if (w->broken) {
+ 		return;
+@@ -246,12 +252,35 @@ wtx_poison(struct apfs_wtx *w, int error)
+ 	apfs_log("write: transaction %llu failed (%d), discarded; the volume is read-only from now on\n",
+ 	    (unsigned long long)w->xid, error);
+ 	w->broken = true;
++	if (w->nx != NULL) {
++		w->nx->writable = false;
++	}
+ 	if (w->open) {
+ 		wtx_drop_all(w);
++		w->sp.nfreed = 0;
++		w->sp.nip_freed = 0;
++		for (uint64_t c = 0; c < w->sp.chunk_count; c++) {
++			w->sp.chunks[c].dirty = false;
++		}
++		for (uint32_t c = 0; c < w->sp.cib_count; c++) {
++			w->sp.cib_dirty[c] = false;
++		}
++		w->sp.free_count = w->saved_free_count;
+ 		*w->vol = w->saved_vol;
+ 		w->nx->omap.tree.root = w->saved_nx_omap_root;
+ 		w->next_oid = w->saved_next_oid;
++		w->vol_omap_obj = w->saved_vol_omap_obj;
++		w->nx_omap_obj = w->saved_nx_omap_obj;
++		w->vsb_addr = w->saved_vsb_addr;
+ 		memcpy(w->vsb, w->saved_vsb, w->bs);
++		w->fs.root = w->vol->tree.root;
++		w->fs.root_oid = w->vol->tree.root_oid;
++		w->omap.root = w->vol->omap.tree.root;
++		w->omap.root_oid = w->vol->omap.tree.root;
++		w->eref.root = w->vol->extentref_oid;
++		w->eref.root_oid = w->vol->extentref_oid;
++		w->nx_omap.root = w->nx->omap.tree.root;
++		w->nx_omap.root_oid = w->nx->omap.tree.root;
+ 		w->nx->view_xid = 0;
+ 		w->open = false;
+ 		apfs_nx_cache_flush(w->nx);
+@@ -273,7 +302,7 @@ apfs_wtx_discard_solo(struct apfs_wtx *w, uint64_t expected_ops)
+ 	for (uint32_t i = 0; i < WTX_HASH; i++) {
+ 		for (struct wblk *b = w->hash[i]; b != NULL; b = b->next) {
+ 			if (wsp_free_now(w, b->addr, 1) != 0) {
+-				wtx_poison(w, EIO);
++				apfs_wtx_poison(w, EIO);
+ 				return false;
+ 			}
+ 		}
+@@ -675,7 +704,7 @@ fail:
+ 	if (ck.cpm != NULL) {
+ 		apfs_free(ck.cpm, w->bs);
+ 	}
+-	wtx_poison(w, error);
++	apfs_wtx_poison(w, error);
+ 	return error;
+ }
+ 
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wxattr.inc b/xnu/files/bsd/miscfs/apfs/apfs_wxattr.inc
+index 3cee75f..c0300d9 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wxattr.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wxattr.inc
+@@ -136,6 +136,7 @@ apfs_w_setxattr(struct apfs_wtx *w, uint64_t id, const char *name, const void *d
+ 	if (error == 0) {
+ 		wx_set_flag(i, name, true);
+ 		wi_touch(i, false);
++		wi_bump_wgen(i);
+ 		error = wi_store(w, i);
+ 	}
+ 	error = wop_end(w, error);
+@@ -187,6 +188,7 @@ apfs_w_rmxattr(struct apfs_wtx *w, uint64_t id, const char *name)
+ 		if (error == 0) {
+ 			wx_set_flag(i, name, false);
+ 			wi_touch(i, false);
++			wi_bump_wgen(i);
+ 			error = wi_store(w, i);
+ 		}
+ 		error = wop_end(w, error);
+@@ -210,23 +212,12 @@ apfs_w_docid(struct apfs_wtx *w, uint64_t id, uint32_t *docid)
+ 	if (error == 0 && (x = wi_xf(i, APFS_INO_EXT_TYPE_DOCUMENT_ID)) != NULL && x->len == 4) {
+ 		*docid = w_le32(x->data);
+ 	} else if (error == 0) {
+-		uint32_t next = w_le32(w->vsb + VSB_NEXT_DOC_ID);
+-		uint8_t d[4];
+-
+-		if (next < WDOC_ID_MIN) {
+-			next = WDOC_ID_MIN;
+-		}
+ 		error = wop_begin(w, 0);
+ 		if (error == 0) {
+-			w_put_le32(d, next);
+-			error = wi_xf_set(i, APFS_INO_EXT_TYPE_DOCUMENT_ID, 0, d, 4);
++			error = wi_ensure_docid(w, i, docid);
+ 			if (error == 0) {
+ 				error = wi_store(w, i);
+ 			}
+-			if (error == 0) {
+-				w_put_le32(w->vsb + VSB_NEXT_DOC_ID, next + 1);
+-				*docid = next;
+-			}
+ 			error = wop_end(w, error);
+ 		}
+ 	}
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+index f8500e7..574199e 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+@@ -65,6 +65,17 @@ uint64_t annibale_gpu_address_at(uint64_t want, uint64_t size, uint32_t * refusa
+ #define GPU_REFUSE_NOT_READY    1    /* the GPU is going or gone (its health check inside the reservation refused) */
+ #define GPU_REFUSE_NO_RANGE     2    /* no free span in the GPU's address space */
+ #define GPU_REFUSE_NO_TABLE     3    /* no page table for the span: the table slots or the memory for one */
++/* NativeAdrenoABI v2: every process gets its own slice of the global GPU IOVA window.
++ * Adreno8 keeps one page table for all clients, so handing every process the same
++ * 12 GiB range makes all processes allocate their small BOs at the same top-down
++ * addresses (0x3fffc0000), and annibale_gpu_address_at() then refuses every BO of
++ * the second process.  Split the window into per-client slots instead. */
++#define NAP_VA_BASE             0x100000000ull
++#define NAP_VA_TOTAL            0x300000000ull
++#define NAP_VA_SLOTS            12u
++#define NAP_VA_SLOT_SIZE        (NAP_VA_TOTAL / NAP_VA_SLOTS)   /* 1 GiB each */
++#define NAP_VA_SLOT_NONE        0xffffffffu
++static uint32_t gNativeVaSlots;          /* bit n: slot n is owned by one native client */
+ void adreno8_bo_report_final_no_range(uint64_t size, uint32_t pending_fence);
+ void annibale_gpu_address_free(uint64_t address, uint64_t size);
+ void annibale_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsigned * holes, unsigned * most,
+@@ -855,6 +866,7 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 	uint32_t                fNativePriorityFg;
+ 	uint32_t                fNativePriorityBg;
+ 	uint32_t                fNativeLastFence;
++	uint32_t                fNativeVaSlot;          /* slice of the global GPU IOVA window (NAP_VA_SLOT_NONE if none) */
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	uint32_t lastUse(uint32_t handle);
+@@ -879,6 +891,8 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 	IOReturn show(const struct annibale_show * request);
+ 	IOReturn iogpuControlMethod(uint32_t selector, IOExternalMethodArguments * args);
+ 	IOReturn nativeAdrenoMethod(IOExternalMethodArguments * args);
++	bool nativeReserveVaSlot(void);
++	void nativeReleaseVaSlot(void);
+ 
+ public:
+ 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
+@@ -901,6 +915,7 @@ AnnibaleGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32
+ 	fTask = owningTask;
+ 	fClientType = type & 0xffffu;
+ 	fPid = proc_selfpid();
++	fNativeVaSlot = NAP_VA_SLOT_NONE;
+ 	return true;
+ }
+ 
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+index 9cffc12..a811a26 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -234,6 +234,7 @@ AnnibaleGPUUserClient::clientClose(void)
+ 		IOLockUnlock(gGPULock);
+ 		gpuGarbageFlush(&garbage);
+ 	}
++	nativeReleaseVaSlot();
+ 	if (!isInactive()) {
+ 		terminate();
+ 	}
+@@ -256,6 +257,7 @@ AnnibaleGPUUserClient::free(void)
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+ 	}
++	nativeReleaseVaSlot();
+ 	IOUserClient::free();
+ }
+ 
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc b/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
+index 385f17d..c8c8c00 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
+@@ -152,6 +152,37 @@ struct nap_surface_gen_reply { uint64_t gen; };
+ /* A NativeMetal BO handle is the shared fBuffers slot index + 1, same as MSM DRM handles. */
+ #define NAP_HANDLE(h) (((h) > 0 && (h) <= GPU_BUFFERS) ? &fBuffers[(h) - 1] : NULL)
+ 
++bool
++AnnibaleGPUUserClient::nativeReserveVaSlot(void)
++{
++	if (gGPULock == NULL) return false;
++	IOLockLock(gGPULock);
++	if (fNativeVaSlot < NAP_VA_SLOTS) {
++		IOLockUnlock(gGPULock);
++		return true;
++	}
++	uint32_t free_mask = ((1u << NAP_VA_SLOTS) - 1u) & ~gNativeVaSlots;
++	if (free_mask != 0) {
++		uint32_t slot = (uint32_t) __builtin_ctz(free_mask);
++		gNativeVaSlots |= 1u << slot;
++		fNativeVaSlot = slot;
++	}
++	IOLockUnlock(gGPULock);
++	return fNativeVaSlot < NAP_VA_SLOTS;
++}
++
++void
++AnnibaleGPUUserClient::nativeReleaseVaSlot(void)
++{
++	if (fNativeVaSlot >= NAP_VA_SLOTS || gGPULock == NULL) return;
++	IOLockLock(gGPULock);
++	if (fNativeVaSlot < NAP_VA_SLOTS) {
++		gNativeVaSlots &= ~(1u << fNativeVaSlot);
++		fNativeVaSlot = NAP_VA_SLOT_NONE;
++	}
++	IOLockUnlock(gGPULock);
++}
++
+ IOReturn
+ AnnibaleGPUUserClient::nativeAdrenoMethod(IOExternalMethodArguments * args)
+ {
+@@ -209,8 +240,12 @@ AnnibaleGPUUserClient::nativeAdrenoMethod(IOExternalMethodArguments * args)
+ 		d.gmem_bytes = 0x260000u;
+ 		d.gmem_base = 0;
+ 		d.uche_trap_base = 0x1fffffffff000ull;
+-		d.va_start = 0x100000000ull;
+-		d.va_size = 0x300000000ull;
++		if (!nativeReserveVaSlot()) {
++			IOLog("AnnibaleGPU[native]: no free GPU IOVA slot for pid %d\n", fPid);
++			return kIOReturnNoResources;
++		}
++		d.va_start = NAP_VA_BASE + (uint64_t) fNativeVaSlot * NAP_VA_SLOT_SIZE;
++		d.va_size = NAP_VA_SLOT_SIZE;
+ 		d.highest_bank_bit = 16;
+ 		d.ubwc_swizzle = 6;
+ 		d.macrotile_mode = 1;

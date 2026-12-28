@@ -1,0 +1,61 @@
+# 待办与候选
+
+按「能在一轮内验证」的单位拆分。每条写清现状、判据、依赖；做完就删掉，结论进 `docs/progress/`。
+
+## 1. 图形（当前主线）
+
+| 编号 | 事项 | 现状 | 判据 |
+|---|---|---|---|
+| G1 | 纹理 BO_MAP 修复上机 | `diag17` 已构建未验证 | `newTextureWithDescriptor -> nil` = 0 |
+| G2 | 去掉 DRAW-SKIP 后画面完整性 | 已删代码，未上机 | `DRAW-SKIP` = 0，桌面每 pass 多条 draw |
+| G3 | BootUI 退出 | `Sustaining the boot overlay: pid 27` | 该行消失、桌面无覆盖层 |
+| G4 | A8XX 采样器字段回归 | 已按 Mesa 重排 | 带 mip 的纹理采样结果正确（非全黑/全白） |
+| G5 | UBWC 解压路径 | 未验证 | 压缩纹理（fmt 43 等）创建成功且内容正确 |
+| G6 | `compiler-shim` 的 A740 硬编码分支 | 未审计 | 全量 shader 语料无 A740 分支命中 |
+| G7 | SSBO / `ldib` 语义 | 未覆盖 | 计算着色器写回 buffer 校验通过 |
+| G8 | 4 KB scanout 锚点与 16 KB 页共存 | 保持旧契约 | BO_IMPORT 无 `kIOReturnBadArgument` |
+
+## 2. 系统与存储
+
+| 编号 | 事项 | 现状 | 判据 |
+|---|---|---|---|
+| S1 | `/private/var` 可写链路 | 未验收 | 写入文件后重启仍在 |
+| S2 | APFS clonefile / 回滚 | 已移植 K90 v0.3.9 | clone 后再写不影响源文件 |
+| S3 | 持久启动（B 槽） | 未做 | 断电重启可进 iOS |
+| S4 | 开机菜单与安全模式 | 未做 | 菜单可选 Android / iOS / fastboot |
+| S5 | NVRAM 持久化 | 分区已建 | 写入后重启可读 |
+| S6 | `xnu26/patches/42` EL0 计时器同步 | 未覆盖 | clean rebuild 后时钟正常 |
+
+## 3. 外设（未开始）
+
+| 编号 | 事项 | 依赖 |
+|---|---|---|
+| P1 | 触摸多点与手势 | NT38771 驱动参数、`backboardd` 手势链 |
+| P2 | 亮度 / 原彩 / 手电 | 面板 DBV 表、`CoreBrightness` 契约 |
+| P3 | 音频（扬声器 / 麦克风） | ADSP 固件、AU 接口、mixer 拓扑 |
+| P4 | USB 原生设备模式 | DWC3 地址、`usbmux` 链路 |
+| P5 | Wi-Fi（WCN7750） | PCIe/MHI 参数、固件、出厂地址 |
+| P6 | 蓝牙 | HCI 传输、固件 |
+| P7 | 基带 | MHI/IPA/QMI 真值 |
+| P8 | 相机 / 视频编解码 | sensor、Iris 固件 |
+| P9 | 传感器（IMU / ALS / 接近） | SSC 订阅、HID 上报 |
+
+## 4. 工程
+
+| 编号 | 事项 | 说明 |
+|---|---|---|
+| E1 | 内核独立仓库 + 子模块 | 见[路线图 §4](../plan/2026-12-28-roadmap.md#4-仓库形态演进) |
+| E2 | 用户态独立仓库 | 同上 |
+| E3 | 硬件真值表 | 每个驱动一行：K90 参考 → onyx DT/sysfs → 状态 |
+| E4 | 日志自动判据 | 把[真机手册](../plan/device-test-playbook.md)的判据做成脚本，`capture_boot.py` 后直接给结论 |
+| E5 | `patches/kernel/` 与 `onyx-port` 自动比对 | 防止补丁序列漂移 |
+
+## 5. 已关闭
+
+- GPU RSC 基址野地址（`0x16520000` → `0x17a20000`）：`patches/legacy-uefi/phase2-gpu-rsc-base.patch`
+- GMU 固件别名与 speed bin：`phase2-gpu-firmware-alias.patch`
+- 签名 `ContextService.xpc` panic：三个 boot-arg，见[签名绕过记录](../progress/2026-12-21-signature-bypass.md)
+- APFS synthetic 目录 `EEXIST`：内核提交 `825ba15`
+- per-client GPU IOVA slot：`diag14`
+- LRZ base 寄存器：`diag15`
+- A8XX 描述符布局：`diag16`

@@ -1,0 +1,1215 @@
+From 55bf5d8587c37ce2674263efbe24e3f1efd04148 Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sat, 19 Dec 2026 19:53:55 +0800
+Subject: [PATCH 08/23] display: fix overlay flip guard, sampling window and
+ blend cost
+
+Stop overlayAfterLayers() from calling flip_band() or compositing into
+an unchanged frame: when dirtyBand() skips drawing, the off-screen flip
+target still holds the previous frame, so forcing flip.drew flipped a
+stale buffer onto the panel and widened flip.stale on partial updates.
+Disabling the overlay via sysctl now restores the currently shown buffer
+in place immediately, and enabling the overlay falls back cleanly from
+fb_dpu_scale instead of writing panel geometry into a source-scaled
+buffer.
+
+Reduce per-frame overlay overhead and fix metric sampling:
+- Split non-island overlay rows in drawRows() into three spans so only
+  the overlay width writes through mirror storage instead of staging
+  the full 1156-pixel panel row through islandRow; avoid WC readback in
+  YUV/composite hooks and mark the mirror valid on full-frame redraws.
+- Vectorize premultiplied srcOver blending in ordinary memory with a
+  division-free exact /255 formula, copy blended rows to scanout in one
+  memcpy, and fast-fill the card body outside the four 16x16 corners.
+- Move accelerometer fallback polling inside the 250 ms sample cadence
+  and run it only when orientd's orientation is missing or stale.
+- Switch FPS accounting from a fixed 48-frame ring to a 500 ms time
+  window (1000 ms fallback for <4 fps, 250 ms pause boundary) so hitches
+  are counted and recovery from 10 fps no longer trails for 4.8 s; widen
+  the trend chart to 0..120 fps. Use relaxed atomics for GPU retired
+  ticks and repair the three host tests broken by the initial overlay
+  integration.
+
+Tested: 8 host tests pass (test-framebuffer-overlay.py,
+test-framebuffer-yuv-composite.py, test-fb-dpu-scale.py,
+test-fb-flip-rows.py, test-fb-scale.py, test-fb-island.py,
+test-annibale-gpu-dispatch.py, test-annibale-cpufreq.py); kernel
+12377-fb-overlay7 builds (22,140,616 bytes, SHA-256
+56850863b25bdc78688611f6d6856100af60d18e2eb4245ffdf08b878af11711).
+On device (fbov5, fb_src_tl=1, 38 C battery): tour passes with no GPU
+fault, panic or submissions-closed regression; static Settings/CC show
+0.0 changed share and 0 fps; runtime disable restores idle screen with
+no residue; portrait overlayAfterLayers median net cost drops to 50 us
+(p90 73 us), unchanged frames 1 us, landscape game 77 us (p90 109 us).
+Refs: docs/analysis/2026-12-19-framebuffer-performance-overlay.md
+
+(cherry picked from commit 4aae580f04c8a5e1f64b2a7086e73b7419b51e5e)
+---
+ tools/tests/test-annibale-gpu-dispatch.py     |   2 +
+ tools/tests/test-fb-flip-rows.py              |  14 ++
+ tools/tests/test-fb-island.py                 |   5 +-
+ tools/tests/test-framebuffer-overlay.py       | 117 +++++++++++----
+ xnu/files/bsd/dev/adreno8/adreno8_hfi.c       |   2 +-
+ .../bsd/dev/annibale/annibale_gpu_dispatch.c  |   4 +-
+ .../iokit/Kernel/MiniFramebufferMirror.h      |  55 ++++++-
+ .../iokit/Kernel/MiniFramebufferOverlay.h     |  99 ++++++++++---
+ .../iokit/Kernel/MiniFramebufferOverlay.inc   | 134 ++++++++++--------
+ .../Kernel/MiniFramebufferOverlayRender.inc   |  94 ++++++------
+ .../iokit/Kernel/MiniFramebufferRows.inc      |  97 ++++++++++---
+ xnu/files/iokit/Kernel/MiniFramebufferYuv.inc |  40 +++++-
+ .../iokit/Kernel/MiniIOMobileFramebuffer.cpp  |   1 +
+ 13 files changed, 473 insertions(+), 191 deletions(-)
+
+diff --git a/tools/tests/test-annibale-gpu-dispatch.py b/tools/tests/test-annibale-gpu-dispatch.py
+index e7fb121..355058b 100644
+--- a/tools/tests/test-annibale-gpu-dispatch.py
++++ b/tools/tests/test-annibale-gpu-dispatch.py
+@@ -50,6 +50,7 @@ static bool PE_parse_boot_argn(const char *key, void *value, unsigned size) {
+ }
+ void adreno8_speed_tick(void);
+ void adreno8_speed_idle_tick(void);
++extern uint64_t adreno8_retired_total;
+ void adreno8_speed_state(uint32_t *mhz, uint32_t *changes);
+ static void adreno8_to_memory(vm_offset_t address, uint64_t size) {
+     assert((address == 0x1000 && size == 4096) || (!address && !size)); cache_calls++;
+@@ -139,6 +140,7 @@ bool adreno8_context_close(void) { assert(bo_open); close_calls++; return true;
+ bool adreno8_gpu_faulted(void) { return !bo_open; }
+ void adreno8_speed_tick(void) { assert(bo_open); speed_ticks++; }
+ void adreno8_speed_idle_tick(void) { assert(bo_open); }
++uint64_t adreno8_retired_total = 1920;
+ void adreno8_speed_state(uint32_t *mhz, uint32_t *changes) { *mhz = 342; *changes = 2; }
+ void adreno8_hfi_worked(uint64_t *u, uint32_t *c, uint32_t by[7]) { *u = *c = 3; for (unsigned i=0;i<7;i++) by[i]=3; }
+ bool AnnibaleGPUStart(void) { assert(bo_open); publish_calls++; return publish_ok; }
+diff --git a/tools/tests/test-fb-flip-rows.py b/tools/tests/test-fb-flip-rows.py
+index 4d65680..d273221 100755
+--- a/tools/tests/test-fb-flip-rows.py
++++ b/tools/tests/test-fb-flip-rows.py
+@@ -9,6 +9,7 @@ import tempfile
+ ROOT = Path(__file__).resolve().parents[2]
+ SCALE_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferScale.h"
+ ISLAND_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"
++MIRROR_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferMirror.h"
+ DPU_SCALE_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc"
+ ROWS_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferRows.inc"
+ FB_CPP = ROOT / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
+@@ -34,6 +35,7 @@ FB_HARNESS = r"""
+ #include <vector>
+ #include "MiniFramebufferScale.h"
+ #include "MiniFramebufferIsland.h"
++#include "MiniFramebufferMirror.h"
+ 
+ #define FOURCC(a, b, c, d) (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
+     ((uint32_t)(uint8_t)(c) << 8) | (uint32_t)(uint8_t)(d))
+@@ -160,6 +162,17 @@ public:
+     uint32_t *fIslandRow[8] = { NULL };
+     struct fb_island_mask fIsland = {}, fIslandCopy = {};
+     bool fIslandFresh = false;
++    struct fb_pixel_mirror *fTestMirror = NULL;
++    bool fTestMirrorValid = false;
++
++    struct fb_pixel_mirror *overlayMirror(void) { return fTestMirror; }
++    void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
++        if (fTestMirror != NULL && x0 <= fTestMirror->x0 && y0 <= fTestMirror->y0 &&
++            x1 >= fTestMirror->x0 + (int32_t)fTestMirror->width &&
++            y1 >= fTestMirror->y0 + (int32_t)fTestMirror->height) {
++            fTestMirrorValid = true;
++        }
++    }
+ 
+     void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
+     bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+@@ -836,6 +849,7 @@ def run_fb_case(rows_text: str, dpu_copy_text: str) -> subprocess.CompletedProce
+         td = Path(tmp)
+         (td / "MiniFramebufferScale.h").write_text(SCALE_H.read_text())
+         (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
++        (td / "MiniFramebufferMirror.h").write_text(MIRROR_H.read_text())
+         code = render_fb_harness(FB_HARNESS, rows_text, dpu_copy_text)
+         src = td / "test_fb.cpp"
+         exe = td / "test_fb"
+diff --git a/tools/tests/test-fb-island.py b/tools/tests/test-fb-island.py
+index d4f3232..e7b4652 100644
+--- a/tools/tests/test-fb-island.py
++++ b/tools/tests/test-fb-island.py
+@@ -458,6 +458,7 @@ def driver_case(mod, rows_text: str) -> subprocess.CompletedProcess:
+         td = Path(tmp)
+         (td / "MiniFramebufferScale.h").write_text(mod.SCALE_H.read_text())
+         (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
++        (td / "MiniFramebufferMirror.h").write_text(mod.MIRROR_H.read_text())
+         src = td / "test_island_driver.cpp"
+         exe = td / "test_island_driver"
+         src.write_text(code)
+@@ -494,11 +495,11 @@ def main() -> int:
+ 
+     call = ("\t\t/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */\n"
+             "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n")
+-    guard = "\t\tif (fSingleLayer) {\n\t\t\tfb_island_row(&fIsland, y, out, false);\n\t\t}\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"
++    guard = call
+     copy = "fb_island_row(&fIslandCopy, r,"
+     mutations = {
+         "drawRows() call dropped": rows_text.replace(call, ""),
+-        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, out, false);\n\t\tif (out != to) {\n\t\t\tmemcpy(to + cx0,"),
++        "one-layer guard dropped": rows_text.replace(guard, "\t\tfb_island_row(&fIsland, y, out, false);\n"),
+         "copy mask dropped": rows_text.replace(copy, "(void)(&fIslandCopy, r,"),
+     }
+     for label, text in mutations.items():
+diff --git a/tools/tests/test-framebuffer-overlay.py b/tools/tests/test-framebuffer-overlay.py
+index df2553d..aa5e945 100755
+--- a/tools/tests/test-framebuffer-overlay.py
++++ b/tools/tests/test-framebuffer-overlay.py
+@@ -23,50 +23,102 @@ static uint32_t channel(uint32_t px, unsigned shift) {
+ }
+ 
+ static void test_frame_stats(void) {
+-    uint32_t intervals[] = { 8000, 10000, 12000, 40000 };
+-    uint32_t fps;
+-
+-    fps = fb_overlay_fps_x100(intervals, 4);
+-    assert(fps == 5714);
+-    assert(fb_overlay_fps_x100(intervals, 0) == 0);
+-    assert(fb_overlay_frame_interval_live(89999));
+-    assert(!fb_overlay_frame_interval_live(90000));
++    struct fb_overlay_frame_ring ring = {};
++    uint64_t t = 1000000ull;
++
++    assert(fb_overlay_fps_window_x100(&ring, t) == 0);
++    assert(fb_overlay_frame_interval_live(8333));
++    assert(fb_overlay_frame_interval_live(120000));
++    assert(fb_overlay_frame_interval_live(249999));
++    assert(!fb_overlay_frame_interval_live(250000));
+     assert(!fb_overlay_frame_interval_live(0));
++
++    /* 120 fps steady burst over 500 ms */
++    for (unsigned i = 0; i < 60; i++) {
++        t += 8333;
++        fb_overlay_frame_record(&ring, 8333, t);
++    }
++    uint32_t fps120 = fb_overlay_fps_window_x100(&ring, t);
++    assert(fps120 >= 11990 && fps120 <= 12010);
++
++    /* Stale after > 500 ms with no new frame */
++    assert(fb_overlay_fps_window_x100(&ring, t + 500001) == 0);
+ }
+ 
+-static void test_frame_pause_recording(void) {
+-    uint32_t intervals[FB_OVERLAY_FRAMES] = {};
+-    uint32_t next = 0, count = 0, pauses = 0;
+-
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 90000);
+-    assert(count == 1 && pauses == 1);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
+-    assert(count == 2 && pauses == 0);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 90000);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 100000);
+-    assert(count == 1 && pauses == 2 && next == 1 && intervals[0] == 100000);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 100000);
+-    assert(count == 2 && pauses == 3);
+-    fb_overlay_frame_record(intervals, &next, &count, &pauses, 8000);
+-    assert(count == 3 && pauses == 0);
++static void test_frame_window_and_pauses(void) {
++    struct fb_overlay_frame_ring ring = {};
++    uint64_t t = 2000000ull;
++
++    /* 10 fps sustained (100 ms intervals) stays accurately reported as 10 fps */
++    for (unsigned i = 0; i < 10; i++) {
++        t += 100000;
++        fb_overlay_frame_record(&ring, 100000, t);
++    }
++    assert(fb_overlay_fps_window_x100(&ring, t) == 1000);
++
++    /* Switching from 10 fps to 120 fps recovers completely within 500 ms (no 4.8 s tail) */
++    for (unsigned i = 0; i < 61; i++) {
++        t += 8333;
++        fb_overlay_frame_record(&ring, 8333, t);
++    }
++    uint32_t recovered = fb_overlay_fps_window_x100(&ring, t);
++    assert(recovered >= 11990 && recovered <= 12010);
++
++    /* Single 120 ms hitch during 30 fps gameplay IS counted (not silently hidden) */
++    memset(&ring, 0, sizeof(ring));
++    t = 5000000ull;
++    for (unsigned i = 0; i < 12; i++) {
++        t += 33333;
++        fb_overlay_frame_record(&ring, 33333, t);
++    }
++    t += 120000;
++    fb_overlay_frame_record(&ring, 120000, t);
++    uint32_t with_hitch = fb_overlay_fps_window_x100(&ring, t);
++    assert(with_hitch > 2000 && with_hitch < 2700);
++
++    /* Single >= 250 ms idle gap starts a fresh gesture burst without dragging FPS down */
++    memset(&ring, 0, sizeof(ring));
++    t = 9000000ull;
++    fb_overlay_frame_record(&ring, 800000, t);
++    assert(ring.count == 0 && ring.pause_streak == 1);
++    t += 8333;
++    fb_overlay_frame_record(&ring, 8333, t);
++    assert(ring.count == 1 && ring.pause_streak == 0);
++    assert(fb_overlay_fps_window_x100(&ring, t) >= 11990);
++
++    /* Consecutive >= 250 ms intervals (sustained ~3.3 fps) report low rate via 1 s fallback window */
++    t += 300000;
++    fb_overlay_frame_record(&ring, 300000, t);
++    t += 300000;
++    fb_overlay_frame_record(&ring, 300000, t);
++    uint32_t slow = fb_overlay_fps_window_x100(&ring, t);
++    assert(slow >= 330 && slow <= 340);
+ }
+ 
+ static void test_opaque_blend(void) {
+     uint32_t state = 0x12345678u;
++    uint32_t under[153], over[153], out[153];
+ 
+     for (unsigned i = 0; i < 10000; i++) {
+         state = state * 1664525u + 1013904223u;
+         uint32_t dst = 0xff000000u | (state & 0xffffffu);
+         state = state * 1664525u + 1013904223u;
+         uint32_t src = state;
+-        uint32_t alpha = src >> 24;
++        uint32_t alpha = (i % 17 == 0) ? 0u : (i % 19 == 0) ? 255u : (src >> 24);
+         uint32_t r = ((src >> 16) & 0xffu) * alpha / 255u;
+         uint32_t g = ((src >> 8) & 0xffu) * alpha / 255u;
+         uint32_t b = (src & 0xffu) * alpha / 255u;
+ 
+         src = (alpha << 24) | (r << 16) | (g << 8) | b;
+         assert(fb_pixel_src_over_opaque(dst, src) == fb_pixel_src_over(dst, src));
++        if (i < 153) {
++            under[i] = dst;
++            over[i] = src;
++        }
++    }
++    fb_pixel_src_over_opaque_row(out, under, over, 153);
++    for (unsigned i = 0; i < 153; i++) {
++        assert(out[i] == fb_pixel_src_over(under[i], over[i]));
+     }
+ }
+ 
+@@ -173,11 +225,20 @@ static void test_render(void) {
+     assert(channel(pixels[0], 24) == 0);
+     assert(channel(pixels[75 * FB_OVERLAY_RENDER_WIDTH + 220], 24) > 100);
+     assert(count_where(pixels, 18, 8, 135, 50, false, false, true) > 80);
+-    assert(count_where(pixels, 244, 16, 416, 56, true, false, false) > 40);
++    unsigned green_120 = count_where(pixels, 244, 16, 416, 56, true, false, false);
++    assert(green_120 > 120);
+ 
+     fill_input(&input, 6000);
+     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
+-    assert(count_where(pixels, 244, 16, 416, 56, false, true, false) > 40);
++    unsigned yellow_60 = count_where(pixels, 244, 16, 416, 56, false, false, false);
++    assert(yellow_60 > 0);
++
++    fill_input(&input, 3000);
++    fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH, FB_OVERLAY_RENDER_HEIGHT, &input);
++    unsigned red_30 = count_where(pixels, 244, 16, 416, 56, false, true, false);
++    assert(red_30 > 120);
++    /* 30 fps should occupy a clearly visible band (~1/4 height), far shorter than 120 fps */
++    assert(red_30 * 2 < green_120);
+ 
+     fb_overlay_render(pixels, FB_OVERLAY_RENDER_WIDTH - 1, FB_OVERLAY_RENDER_HEIGHT, &input);
+     delete[] pixels;
+@@ -185,7 +246,7 @@ static void test_render(void) {
+ 
+ int main(void) {
+     test_frame_stats();
+-    test_frame_pause_recording();
++    test_frame_window_and_pauses();
+     test_opaque_blend();
+     test_mirror_clipping();
+     test_layout_rotation();
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+index 6e6785e..b383ca7 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+@@ -194,7 +194,7 @@ adreno8_retire_note(const uint32_t *msg)
+ 	retired_by[bucket]++;
+ 	retired_count++;
+ 	retired_ticks += ticks;
+-	adreno8_retired_total += ticks;
++	__atomic_fetch_add(&adreno8_retired_total, ticks, __ATOMIC_RELAXED);
+ }
+ 
+ /* What the notifications said since this was last asked (annibale_gpu_worked's contract). */
+diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+index cc024b6..200f61f 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
++++ b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+@@ -302,7 +302,9 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
+ void
+ annibale_gpu_busy_total(uint64_t *microseconds)
+ {
+-	*microseconds = annibale_platform_is_annibale() ? adreno8_retired_total * 10 / 192 : 0;
++	uint64_t total = annibale_platform_is_annibale() ?
++	    __atomic_load_n(&adreno8_retired_total, __ATOMIC_RELAXED) : 0;
++	*microseconds = total * 10 / 192;
+ }
+ 
+ void
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferMirror.h b/xnu/files/iokit/Kernel/MiniFramebufferMirror.h
+index fc4812a..acd032d 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferMirror.h
++++ b/xnu/files/iokit/Kernel/MiniFramebufferMirror.h
+@@ -36,13 +36,20 @@ fb_pixel_src_over(uint32_t dst, uint32_t src)
+ 	return outb | (outg << 8) | (outr << 16) | (outa << 24);
+ }
+ 
++static inline uint32_t
++fb_div255_round(uint32_t x)
++{
++	uint32_t t = x + 128u;
++	return (t + (t >> 8)) >> 8;
++}
++
+ static inline uint32_t
+ fb_pixel_src_over_opaque(uint32_t dst, uint32_t src)
+ {
+ 	uint32_t sa = src >> 24;
+ 
+ 	if (sa == 0u) {
+-		return dst;
++		return dst | 0xff000000u;
+ 	}
+ 	if (sa == 255u) {
+ 		return src;
+@@ -50,13 +57,53 @@ fb_pixel_src_over_opaque(uint32_t dst, uint32_t src)
+ 	uint32_t inverse = 255u - sa;
+ 	uint32_t sr = (src >> 16) & 0xffu, sg = (src >> 8) & 0xffu, sb = src & 0xffu;
+ 	uint32_t dr = (dst >> 16) & 0xffu, dg = (dst >> 8) & 0xffu, db = dst & 0xffu;
+-	uint32_t outr = sr + (dr * inverse + 127u) / 255u;
+-	uint32_t outg = sg + (dg * inverse + 127u) / 255u;
+-	uint32_t outb = sb + (db * inverse + 127u) / 255u;
++	uint32_t outr = sr + fb_div255_round(dr * inverse);
++	uint32_t outg = sg + fb_div255_round(dg * inverse);
++	uint32_t outb = sb + fb_div255_round(db * inverse);
+ 
+ 	return outb | (outg << 8) | (outr << 16) | 0xff000000u;
+ }
+ 
++typedef uint8_t  fb_ov_u8x16 __attribute__((vector_size(16)));
++typedef uint8_t  fb_ov_u8x8 __attribute__((vector_size(8)));
++typedef uint16_t fb_ov_u16x8 __attribute__((vector_size(16)));
++
++/* Premultiplied srcOver over an opaque row in ordinary memory; exact match for fb_pixel_src_over_opaque(). */
++static inline void
++fb_pixel_src_over_opaque_row(uint32_t * __restrict out, const uint32_t * __restrict under,
++    const uint32_t * __restrict over, uint32_t count)
++{
++	uint32_t i = 0;
++
++	for (; i + 4 <= count; i += 4) {
++		fb_ov_u8x16 dst, src;
++
++		__builtin_memcpy(&dst, under + i, sizeof(dst));
++		__builtin_memcpy(&src, over + i, sizeof(src));
++		fb_ov_u16x8 d_lo = __builtin_convertvector(__builtin_shufflevector(dst, dst, 0, 1, 2, 3, 4, 5, 6, 7), fb_ov_u16x8);
++		fb_ov_u16x8 d_hi = __builtin_convertvector(__builtin_shufflevector(dst, dst, 8, 9, 10, 11, 12, 13, 14, 15), fb_ov_u16x8);
++		fb_ov_u16x8 s_lo = __builtin_convertvector(__builtin_shufflevector(src, src, 0, 1, 2, 3, 4, 5, 6, 7), fb_ov_u16x8);
++		fb_ov_u16x8 s_hi = __builtin_convertvector(__builtin_shufflevector(src, src, 8, 9, 10, 11, 12, 13, 14, 15), fb_ov_u16x8);
++		fb_ov_u16x8 inv_lo = (fb_ov_u16x8){ 255, 255, 255, 255, 255, 255, 255, 255 } -
++		    __builtin_shufflevector(s_lo, s_lo, 3, 3, 3, 3, 7, 7, 7, 7);
++		fb_ov_u16x8 inv_hi = (fb_ov_u16x8){ 255, 255, 255, 255, 255, 255, 255, 255 } -
++		    __builtin_shufflevector(s_hi, s_hi, 3, 3, 3, 3, 7, 7, 7, 7);
++		fb_ov_u16x8 t_lo = d_lo * inv_lo + (fb_ov_u16x8){ 128, 128, 128, 128, 128, 128, 128, 128 };
++		fb_ov_u16x8 t_hi = d_hi * inv_hi + (fb_ov_u16x8){ 128, 128, 128, 128, 128, 128, 128, 128 };
++		fb_ov_u16x8 r_lo = s_lo + ((t_lo + (t_lo >> 8)) >> 8);
++		fb_ov_u16x8 r_hi = s_hi + ((t_hi + (t_hi >> 8)) >> 8);
++		fb_ov_u8x8 lo8 = __builtin_convertvector(r_lo, fb_ov_u8x8);
++		fb_ov_u8x8 hi8 = __builtin_convertvector(r_hi, fb_ov_u8x8);
++		fb_ov_u8x16 res = __builtin_shufflevector(lo8, hi8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) |
++		    (fb_ov_u8x16){ 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff };
++
++		__builtin_memcpy(out + i, &res, sizeof(res));
++	}
++	for (; i < count; i++) {
++		out[i] = fb_pixel_src_over_opaque(under[i], over[i]);
++	}
++}
++
+ struct fb_pixel_mirror {
+ 	uint32_t *pixels;
+ 	int32_t x0, y0;
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h
+index 56a4931..dac8abd 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h
+@@ -8,6 +8,7 @@
+ #define FB_OVERLAY_WIDTH        440u
+ #define FB_OVERLAY_HEIGHT       150u
+ #define FB_OVERLAY_FRAMES       48u
++#define FB_OVERLAY_FRAME_RING   128u
+ #define FB_OVERLAY_MAX_CPUS     16u
+ 
+ #define FB_OVERLAY_ORIENTATION_PORTRAIT         1u
+@@ -18,8 +19,20 @@
+ #define FB_OVERLAY_ROTATE_CCW   1u
+ #define FB_OVERLAY_ROTATE_CW    2u
+ 
+-#define FB_OVERLAY_FRAME_PAUSE_US   90000u
+-#define FB_OVERLAY_FRAME_STALE_MS   500u
++/* A single gap >= 250 ms starts a new animation burst; 100..249 ms hitches and low-rate refreshes stay counted. */
++#define FB_OVERLAY_FRAME_PAUSE_US       250000u
++#define FB_OVERLAY_FPS_WINDOW_US        500000u
++#define FB_OVERLAY_FPS_LONG_WINDOW_US   1000000u
++#define FB_OVERLAY_FRAME_STALE_US       500000u
++
++struct fb_overlay_frame_ring {
++	uint64_t at_us[FB_OVERLAY_FRAME_RING];
++	uint32_t interval_us[FB_OVERLAY_FRAME_RING];
++	uint32_t next;
++	uint32_t count;
++	uint32_t pause_streak;
++	uint64_t last_frame_us;
++};
+ 
+ static inline bool
+ fb_overlay_frame_interval_live(uint32_t microseconds)
+@@ -28,30 +41,75 @@ fb_overlay_frame_interval_live(uint32_t microseconds)
+ }
+ 
+ static inline void
+-fb_overlay_frame_record(uint32_t intervals[FB_OVERLAY_FRAMES], uint32_t *next, uint32_t *count,
+-    uint32_t *pause_streak, uint32_t microseconds)
++fb_overlay_frame_record(struct fb_overlay_frame_ring *ring, uint32_t microseconds, uint64_t at_us)
+ {
++	if (microseconds == 0) {
++		return;
++	}
++	if (microseconds > FB_OVERLAY_FPS_LONG_WINDOW_US) {
++		microseconds = FB_OVERLAY_FPS_LONG_WINDOW_US;
++	}
++	ring->last_frame_us = at_us;
+ 	if (fb_overlay_frame_interval_live(microseconds)) {
+-		*pause_streak = 0;
++		ring->pause_streak = 0;
+ 	} else {
+-		if (microseconds < FB_OVERLAY_FRAME_PAUSE_US) {
+-			*pause_streak = 0;
++		ring->pause_streak++;
++		if (ring->pause_streak < 2) {
+ 			return;
+ 		}
+-		(*pause_streak)++;
+-		if (*pause_streak < 2) {
+-			return;
++		if (ring->pause_streak == 2) {
++			ring->next = 0;
++			ring->count = 0;
++		}
++	}
++	ring->at_us[ring->next] = at_us;
++	ring->interval_us[ring->next] = microseconds;
++	ring->next = (ring->next + 1) % FB_OVERLAY_FRAME_RING;
++	if (ring->count < FB_OVERLAY_FRAME_RING) {
++		ring->count++;
++	}
++}
++
++static inline uint32_t
++fb_overlay_fps_window_x100(const struct fb_overlay_frame_ring *ring, uint64_t now_us)
++{
++	uint64_t total_short = 0, total_long = 0;
++	uint32_t count_short = 0, count_long = 0;
++
++	if (ring->count == 0 || ring->last_frame_us == 0 || now_us < ring->last_frame_us) {
++		return 0;
++	}
++	uint64_t idle_us = now_us - ring->last_frame_us;
++	if (idle_us > FB_OVERLAY_FPS_LONG_WINDOW_US ||
++	    (ring->pause_streak < 2 && idle_us > FB_OVERLAY_FRAME_STALE_US)) {
++		return 0;
++	}
++	uint32_t limit = ring->count <= FB_OVERLAY_FRAME_RING ? ring->count : FB_OVERLAY_FRAME_RING;
++	for (uint32_t offset = 1; offset <= limit; offset++) {
++		uint32_t idx = (ring->next + FB_OVERLAY_FRAME_RING - offset) % FB_OVERLAY_FRAME_RING;
++		uint64_t ts = ring->at_us[idx];
++
++		if (ts > now_us) {
++			continue;
++		}
++		uint64_t age = now_us - ts;
++		if (age > FB_OVERLAY_FPS_LONG_WINDOW_US) {
++			break;
+ 		}
+-		if (*pause_streak == 2) {
+-			*next = 0;
+-			*count = 0;
++		total_long += ring->interval_us[idx];
++		count_long++;
++		if (age <= FB_OVERLAY_FPS_WINDOW_US) {
++			total_short += ring->interval_us[idx];
++			count_short++;
+ 		}
+ 	}
+-	intervals[*next] = microseconds;
+-	*next = (*next + 1) % FB_OVERLAY_FRAMES;
+-	if (*count < FB_OVERLAY_FRAMES) {
+-		(*count)++;
++	uint32_t count = count_short != 0 ? count_short : count_long;
++	uint64_t total = count_short != 0 ? total_short : total_long;
++	if (count == 0 || total == 0) {
++		return 0;
+ 	}
++	uint64_t fps = (uint64_t)count * 100000000ull / total;
++	return fps > 99900 ? 99900 : (uint32_t)fps;
+ }
+ 
+ struct fb_overlay_layout {
+@@ -100,14 +158,9 @@ struct fb_overlay_state {
+ 	uint64_t last_gpu_us;
+ 	uint64_t cpu_idle[FB_OVERLAY_MAX_CPUS];
+ 	bool cpu_idle_valid[FB_OVERLAY_MAX_CPUS];
+-	uint32_t frame_us[FB_OVERLAY_FRAMES];
+-	uint32_t frame_next;
+-	uint32_t frame_count;
+-	uint32_t frame_pause_streak;
++	struct fb_overlay_frame_ring frames;
+ 	uint32_t fps_history[FB_OVERLAY_FRAMES];
+ 	uint32_t fps_history_next;
+ 	uint32_t fps_history_count;
+-	uint64_t last_frame_at;
+-	uint64_t frame_stale;
+ 	struct fb_overlay_metrics metrics;
+ };
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
+index d48fdbc..8704cb7 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
+@@ -61,7 +61,6 @@ IOMobileFramebuffer::overlayStart(void)
+ 	bzero(&fOverlay, sizeof(fOverlay));
+ 	nanoseconds_to_absolutetime(250 * NSEC_PER_MSEC, &fOverlay.sample_period);
+ 	nanoseconds_to_absolutetime(3ull * NSEC_PER_SEC, &fOverlay.orientation_timeout);
+-	nanoseconds_to_absolutetime(FB_OVERLAY_FRAME_STALE_MS * NSEC_PER_MSEC, &fOverlay.frame_stale);
+ 	fOverlay.supported = fPanelWidth >= FB_OVERLAY_HEIGHT + 48 && fPanelHeight >= FB_OVERLAY_WIDTH + 48;
+ 	if (!fOverlay.supported) {
+ 		return;
+@@ -73,6 +72,17 @@ IOMobileFramebuffer::overlayStart(void)
+ 	}
+ }
+ 
++static void
++fb_overlay_restore_buffer(uint8_t *base, uint32_t row_bytes,
++    const struct fb_overlay_layout *old, const uint32_t *shadow)
++{
++	for (uint32_t row = 0; row < old->height; row++) {
++		uint32_t *scanout = (uint32_t *)(base + (size_t)(old->y0 + row) * row_bytes) + old->x0;
++
++		memcpy(scanout, shadow + row * old->width, old->width * sizeof(uint32_t));
++	}
++}
++
+ static uint32_t
+ fb_overlay_motion_orientation(struct fb_overlay_state * overlay)
+ {
+@@ -114,7 +124,6 @@ fb_overlay_effective_orientation(struct fb_overlay_state * overlay, uint64_t now
+ void
+ IOMobileFramebuffer::overlayPrepareMirror(void)
+ {
+-	const struct fb_overlay_layout *capture;
+ 	unsigned target;
+ 	uint64_t now;
+ 
+@@ -127,33 +136,52 @@ IOMobileFramebuffer::overlayPrepareMirror(void)
+ 	    fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0,
+ 	    fb_overlay_effective_orientation(&fOverlay, now));
+ 	if (fOverlay.drawn[target] &&
+-	    !fb_overlay_layout_same(&fOverlay.target_layout[target], &fOverlay.layout)) {
++	    (!fOverlay.enabled || !fb_overlay_layout_same(&fOverlay.target_layout[target], &fOverlay.layout))) {
+ 		fOverlay.restore[target] = true;
+ 	}
+-	capture = fOverlay.restore[target] ? &fOverlay.target_layout[target] : &fOverlay.layout;
++	/* Restore stale overlay pixels on the off-screen target before layers draw so the mirror can track the new layout directly. */
++	if (fOverlay.restore[target]) {
++		if (fOverlay.valid[target] && fBase != NULL) {
++			fb_overlay_restore_buffer(fBase, fRowBytes, &fOverlay.target_layout[target], fOverlay.shadow[target]);
++		}
++		fOverlay.restore[target] = false;
++		fOverlay.drawn[target] = false;
++		fOverlay.valid[target] = false;
++	}
++	if (!fOverlay.enabled) {
++		fOverlay.mirror.pixels = NULL;
++		return;
++	}
+ 	fOverlay.mirror.pixels = fOverlay.shadow[target];
+-	fOverlay.mirror.x0 = (int32_t)capture->x0;
+-	fOverlay.mirror.y0 = (int32_t)capture->y0;
+-	fOverlay.mirror.width = capture->width;
+-	fOverlay.mirror.height = capture->height;
++	fOverlay.mirror.x0 = (int32_t)fOverlay.layout.x0;
++	fOverlay.mirror.y0 = (int32_t)fOverlay.layout.y0;
++	fOverlay.mirror.width = fOverlay.layout.width;
++	fOverlay.mirror.height = fOverlay.layout.height;
+ }
+ 
+ struct fb_pixel_mirror *
+ IOMobileFramebuffer::overlayMirror(void)
+ {
+-	return fOverlay.prepared && fOverlay.mirror.pixels != NULL &&
+-	       (fOverlay.enabled || fOverlay.restore[0] || fOverlay.restore[1]) ? &fOverlay.mirror : NULL;
++	return fOverlay.prepared && fOverlay.enabled && fOverlay.mirror.pixels != NULL ? &fOverlay.mirror : NULL;
+ }
+ 
+ void
+-IOMobileFramebuffer::overlayNoteFrame(uint32_t microseconds, uint64_t frame_at)
++IOMobileFramebuffer::overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+ {
+-	if (microseconds > 1000000) {
+-		microseconds = 1000000;
++	if (!fOverlay.prepared || !fOverlay.enabled || fOverlay.mirror.pixels == NULL) {
++		return;
++	}
++	if (x0 <= fOverlay.mirror.x0 && y0 <= fOverlay.mirror.y0 &&
++	    x1 >= fOverlay.mirror.x0 + (int32_t)fOverlay.mirror.width &&
++	    y1 >= fOverlay.mirror.y0 + (int32_t)fOverlay.mirror.height) {
++		fOverlay.valid[fb_overlay_target()] = true;
+ 	}
+-	fb_overlay_frame_record(fOverlay.frame_us, &fOverlay.frame_next, &fOverlay.frame_count,
+-	    &fOverlay.frame_pause_streak, microseconds);
+-	fOverlay.last_frame_at = frame_at;
++}
++
++void
++IOMobileFramebuffer::overlayNoteFrame(uint32_t microseconds, uint64_t frame_at)
++{
++	fb_overlay_frame_record(&fOverlay.frames, microseconds, micros(frame_at));
+ }
+ 
+ static void
+@@ -179,10 +207,13 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
+ 	uint32_t cpu_mhz[2], changes;
+ 	int32_t cpu_tenths[2], gpu_tenths;
+ 
+-	fOverlay.motion_orientation = fb_overlay_motion_orientation(&fOverlay);
+ 	if (fOverlay.sample_at != 0 && now - fOverlay.sample_at < fOverlay.sample_period) {
+ 		return;
+ 	}
++	/* Only poll the accelerometer fallback at the 250 ms cadence and only when orientd is absent or stale. */
++	if (fOverlay.interface_at == 0 || now - fOverlay.interface_at >= fOverlay.orientation_timeout) {
++		fOverlay.motion_orientation = fb_overlay_motion_orientation(&fOverlay);
++	}
+ 	if (fOverlay.sample_at == 0) {
+ 		fb_overlay_prime_counters(&fOverlay);
+ 		fOverlay.sample_at = now;
+@@ -209,7 +240,7 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
+ 			continue;
+ 		}
+ 		if (fOverlay.cpu_idle_valid[cpu]) {
+-			uint64_t idle_span = idle - fOverlay.cpu_idle[cpu];
++			uint64_t idle_span = idle >= fOverlay.cpu_idle[cpu] ? idle - fOverlay.cpu_idle[cpu] : 0;
+ 
+ 			if (idle_span > span) {
+ 				idle_span = span;
+@@ -258,13 +289,7 @@ IOMobileFramebuffer::overlaySample(uint64_t now)
+ 	metrics->mem_used_mb = (uint32_t)(memory_used >> 20);
+ 	metrics->mem_pct = memory_total != 0 ? (uint32_t)(memory_used * 100 / memory_total) : 0;
+ 
+-	if (fOverlay.last_frame_at != 0 && now >= fOverlay.last_frame_at &&
+-	    now - fOverlay.last_frame_at > fOverlay.frame_stale) {
+-		fOverlay.frame_next = 0;
+-		fOverlay.frame_count = 0;
+-		fOverlay.frame_pause_streak = 0;
+-	}
+-	metrics->fps_x100 = fb_overlay_fps_x100(fOverlay.frame_us, fOverlay.frame_count);
++	metrics->fps_x100 = fb_overlay_fps_window_x100(&fOverlay.frames, micros(now));
+ 	fOverlay.fps_history[fOverlay.fps_history_next] = metrics->fps_x100;
+ 	fOverlay.fps_history_next = (fOverlay.fps_history_next + 1) % FB_OVERLAY_FRAMES;
+ 	if (fOverlay.fps_history_count < FB_OVERLAY_FRAMES) {
+@@ -303,34 +328,17 @@ IOMobileFramebuffer::overlayAfterLayers(void)
+ {
+ 	struct fb_overlay_render_input input;
+ 	const struct fb_overlay_layout *layout;
++	uint32_t rowbuf[FB_OVERLAY_WIDTH];
+ 	unsigned target;
+ 
+-	if (!fOverlay.prepared) {
++	if (!fOverlay.prepared || !fOverlay.enabled || dpuScale.active) {
+ 		return;
+ 	}
+-	target = fb_overlay_target();
+-	if (fOverlay.restore[target]) {
+-		const struct fb_overlay_layout *old = &fOverlay.target_layout[target];
+-
+-		if (fOverlay.valid[target]) {
+-			int32_t rows0 = (int32_t)old->y0;
+-			int32_t rows1 = (int32_t)(old->y0 + old->height);
+-
+-			for (uint32_t row = 0; row < old->height; row++) {
+-				uint32_t * scanout = (uint32_t *)(fBase + (old->y0 + row) * fRowBytes) + old->x0;
+-
+-				memcpy(scanout, fOverlay.shadow[target] + row * old->width,
+-				    old->width * sizeof(uint32_t));
+-			}
+-			flip_band(&rows0, &rows1, rows0, rows1);
+-		}
+-		fOverlay.restore[target] = false;
+-		fOverlay.drawn[target] = false;
+-		fOverlay.valid[target] = false;
+-	}
+-	if (!fOverlay.enabled) {
++	/* Never force a flip on an unchanged frame: the off-screen target still holds the prior frame. */
++	if (flip.ready && !flip.drew) {
+ 		return;
+ 	}
++	target = fb_overlay_target();
+ 	overlaySample(mach_absolute_time());
+ 	layout = &fOverlay.layout;
+ 	if (!fOverlay.valid[target]) {
+@@ -368,15 +376,8 @@ IOMobileFramebuffer::overlayAfterLayers(void)
+ 		const uint32_t * under = fOverlay.shadow[target] + row * layout->width;
+ 		const uint32_t * over = panel_pixels + row * layout->width;
+ 
+-		for (uint32_t column = 0; column < layout->width; column++) {
+-			scanout[column] = fb_pixel_src_over_opaque(under[column], over[column]);
+-		}
+-	}
+-	{
+-		int32_t rows0 = (int32_t)layout->y0;
+-		int32_t rows1 = (int32_t)(layout->y0 + layout->height);
+-
+-		flip_band(&rows0, &rows1, rows0, rows1);
++		fb_pixel_src_over_opaque_row(rowbuf, under, over, layout->width);
++		memcpy(scanout, rowbuf, layout->width * sizeof(uint32_t));
+ 	}
+ 	fOverlay.target_layout[target] = *layout;
+ 	fOverlay.drawn[target] = true;
+@@ -395,10 +396,27 @@ IOMobileFramebuffer::overlaySetEnabled(bool enabled)
+ 	}
+ 	fOverlay.enabled = enabled;
+ 	if (enabled) {
++		fOverlay.restore[0] = fOverlay.restore[1] = false;
++		fOverlay.valid[0] = fOverlay.valid[1] = false;
+ 		fOverlay.generation++;
+ 	} else {
+-		for (unsigned target = 0; target < 2; target++) {
+-			fOverlay.restore[target] = fOverlay.drawn[target];
++		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
++		uint8_t *shown_base = flip.ready ? flip.va[shown] : fBase;
++
++		/* Restore the currently scanned-out buffer in place so disabling takes effect immediately even when idle. */
++		if (shown_base != NULL && fOverlay.drawn[shown] && fOverlay.valid[shown]) {
++			fb_overlay_restore_buffer(shown_base, fRowBytes, &fOverlay.target_layout[shown], fOverlay.shadow[shown]);
++			fOverlay.drawn[shown] = false;
++			fOverlay.valid[shown] = false;
++			fOverlay.restore[shown] = false;
++		} else {
++			fOverlay.restore[shown] = fOverlay.drawn[shown];
++		}
++		if (flip.ready) {
++			unsigned other = shown ^ 1;
++			fOverlay.restore[other] = fOverlay.drawn[other];
++		} else {
++			fOverlay.restore[1] = false;
+ 		}
+ 	}
+ }
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferOverlayRender.inc b/xnu/files/iokit/Kernel/MiniFramebufferOverlayRender.inc
+index b58a3e0..129a87c 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlayRender.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlayRender.inc
+@@ -245,26 +245,6 @@ fb_overlay_text(uint32_t *out, uint32_t width, uint32_t height,
+ 	}
+ }
+ 
+-static uint32_t
+-fb_overlay_fps_x100(const uint32_t *intervals, uint32_t count)
+-{
+-	uint64_t total = 0;
+-	uint32_t mean_us;
+-
+-	if (count == 0 || count > FB_OVERLAY_RENDER_FRAMES) {
+-		return 0;
+-	}
+-	for (uint32_t index = 0; index < count; index++) {
+-		total += intervals[index];
+-	}
+-	mean_us = (uint32_t)(total / count);
+-	if (mean_us == 0) {
+-		return 0;
+-	}
+-	uint64_t fps = 100000000ull / mean_us;
+-	return fps > 99900 ? 99900 : (uint32_t)fps;
+-}
+-
+ static uint32_t
+ fb_overlay_load_rgb(uint32_t percent)
+ {
+@@ -280,10 +260,10 @@ fb_overlay_load_rgb(uint32_t percent)
+ static uint32_t
+ fb_overlay_chart_rgb(uint32_t fps_x100)
+ {
+-	if (fps_x100 < 7500) {
++	if (fps_x100 < 4500) {
+ 		return 0xff6b5f;
+ 	}
+-	if (fps_x100 < 10500) {
++	if (fps_x100 < 8500) {
+ 		return 0xffc95c;
+ 	}
+ 	return 0x76e39b;
+@@ -338,9 +318,10 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
+ 
+ 	fb_overlay_fill_round(out, width, height, x, y, w, h, 6,
+ 	    fb_overlay_premultiply(0x26313f, 125));
++	/* Reference lines at 30, 60 and 90 fps across the 0..120 fps range. */
+ 	for (index = 0; index < 3; index++) {
+-		uint32_t fraction = index == 0 ? 6000 : index == 1 ? 9000 : 12000;
+-		int32_t gy = y + h - 3 - (int32_t)(((fraction - 6000) * (uint32_t)(h - 5)) / 6000);
++		uint32_t ref_fps = (index + 1u) * 3000u;
++		int32_t gy = y + h - 3 - (int32_t)((ref_fps * (uint32_t)(h - 5)) / 12000u);
+ 		int32_t dot;
+ 
+ 		for (dot = x + 5; dot < x + w - 5; dot += 5) {
+@@ -361,15 +342,51 @@ fb_overlay_render_chart(uint32_t *out, uint32_t width, uint32_t height,
+ 		int32_t bx = x + 6 + (int32_t)(slot * inner_w / FB_OVERLAY_RENDER_FRAMES);
+ 		int32_t step = (int32_t)(inner_w / FB_OVERLAY_RENDER_FRAMES);
+ 		int32_t bar_w = step > 4 ? step - 3 : step - 1;
+-		uint32_t clamped = fps < 6000 ? 6000 : fps > 12000 ? 12000 : fps;
+-		int32_t bar_h = 2 + (int32_t)(((clamped - 6000) * (uint32_t)(h - 5)) / 6000);
++		uint32_t clamped = fps > 12000u ? 12000u : fps;
++		int32_t bar_h = fps == 0 ? 1 : 2 + (int32_t)((clamped * (uint32_t)(h - 5)) / 12000u);
+ 
+ 		if (bar_w < 1) {
+ 			bar_w = 1;
+ 		}
+ 		fb_overlay_fill_rect(out, width, height,
+ 		    bx, y + h - 2 - bar_h, bar_w, bar_h,
+-		    fb_overlay_premultiply(fb_overlay_chart_rgb(fps), 245));
++		    fb_overlay_premultiply(fps == 0 ? 0x526070 : fb_overlay_chart_rgb(fps), fps == 0 ? 140 : 245));
++	}
++}
++
++static void
++fb_overlay_render_card_bg(uint32_t *out, uint32_t width, uint32_t height)
++{
++	const int32_t w = (int32_t)width, h = (int32_t)height, r = 16;
++	const uint32_t base_px = fb_overlay_premultiply(0x060a12, 176);
++	const uint32_t top_px = fb_pixel_src_over(base_px, fb_overlay_premultiply(0xffffff, 8));
++	const uint32_t border_px = fb_overlay_premultiply(0x91a8bf, 105);
++
++	memset(out, 0, width * height * sizeof(*out));
++	for (int32_t y = 0; y < h; y++) {
++		uint32_t *row = out + (uint32_t)y * width;
++		uint32_t fill = y < h / 2 ? top_px : base_px;
++
++		if (y >= r && y < h - r) {
++			row[0] = border_px;
++			for (int32_t x = 1; x < w - 1; x++) {
++				row[x] = fill;
++			}
++			row[w - 1] = border_px;
++			continue;
++		}
++		for (int32_t x = 0; x < w; x++) {
++			if (x >= r && x < w - r) {
++				row[x] = (y == 0 || y == h - 1) ? border_px : fill;
++				continue;
++			}
++			if (!fb_overlay_inside_round(x, y, w, h, r)) {
++				continue;
++			}
++			bool inner = x >= 1 && y >= 1 &&
++			    fb_overlay_inside_round(x - 1, y - 1, w - 2, h - 2, r - 1);
++			row[x] = inner ? fill : border_px;
++		}
+ 	}
+ }
+ 
+@@ -380,32 +397,11 @@ fb_overlay_render(uint32_t *out, uint32_t width, uint32_t height,
+ 	char fps_text[12], temp_text[32], line[16], detail[16];
+ 	char cpu_temp[8], gpu_temp[8], battery_temp[8];
+ 	static const int32_t columns[3] = { 18, 160, 302 };
+-	int32_t x, y;
+ 
+ 	if (width != FB_OVERLAY_RENDER_WIDTH || height != FB_OVERLAY_RENDER_HEIGHT) {
+ 		return;
+ 	}
+-	memset(out, 0, width * height * sizeof(*out));
+-	for (y = 0; y < (int32_t)height; y++) {
+-		for (x = 0; x < (int32_t)width; x++) {
+-			bool outer = fb_overlay_inside_round(x, y, (int32_t)width, (int32_t)height, 16);
+-			bool inner = x >= 1 && y >= 1 &&
+-			    fb_overlay_inside_round(x - 1, y - 1, (int32_t)width - 2, (int32_t)height - 2, 15);
+-			uint32_t pixel;
+-
+-			if (!outer) {
+-				continue;
+-			}
+-			pixel = fb_overlay_premultiply(0x060a12, 176);
+-			if (y < (int32_t)height / 2) {
+-				pixel = fb_pixel_src_over(pixel, fb_overlay_premultiply(0xffffff, 8));
+-			}
+-			if (!inner) {
+-				pixel = fb_overlay_premultiply(0x91a8bf, 105);
+-			}
+-			out[(uint32_t)y * width + (uint32_t)x] = pixel;
+-		}
+-	}
++	fb_overlay_render_card_bg(out, width, height);
+ 
+ 	snprintf(fps_text, sizeof(fps_text), "%u", (input->fps_x100 + 50) / 100);
+ 	fb_overlay_text(out, width, height, 18, 9, 2, "FPS", 0x8da0b5, 235);
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferRows.inc b/xnu/files/iokit/Kernel/MiniFramebufferRows.inc
+index aa5c52f..09be90d 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferRows.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferRows.inc
+@@ -78,6 +78,26 @@ fb_clock_mhz(void)
+  * masked there and copied out once. Without one it is masked where it lies, as it was: 362x106
+  * pixels read back cost 20 to 30 ms a frame whenever those rows changed (g37f).
+  */
++static inline void
++fb_draw_span(const uint32_t * from, uint32_t * __restrict dst, const uint32_t * column,
++    const uint16_t * weight, int32_t x0, int32_t x1, uint32_t sw, bool filter, bool is_l10r)
++{
++	if (x1 <= x0) {
++		return;
++	}
++	if (filter && !is_l10r) {
++		scaleRow(from, dst, column + x0, weight + x0, (uint32_t) (x1 - x0), sw);
++	} else if (is_l10r) {
++		for (int32_t x = x0; x < x1; x++) {
++			dst[x - x0] = l10r_to_bgra(from[column[x]]);
++		}
++	} else {
++		for (int32_t x = x0; x < x1; x++) {
++			dst[x - x0] = from[column[x]];
++		}
++	}
++}
++
+ void
+ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * islandRow)
+ {
+@@ -99,7 +119,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+ 		bool island_row = fSingleLayer && (uint32_t) (y - fIsland.y0) < (uint32_t) fIsland.h;
+ 		bool overlay_row = mirror != NULL && (uint32_t) (y - mirror->y0) < mirror->height;
+-		out = islandRow != NULL && (island_row || overlay_row) ? islandRow : to;
++		out = islandRow != NULL && island_row ? islandRow : to;
+ 		if (job->unscaled) {
+ 			int32_t r = y - py0;
+ 
+@@ -108,19 +128,41 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				continue;
+ 			}
+ 			/* not scaled at all */
++			const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
+ 			if (is_l10r) {
+-				const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
+-				for (int32_t x = 0; x < sw; x++) {
+-					out[px0 + x] = l10r_to_bgra(srcRow[x]);
++				if (out == to && overlay_row) {
++					int32_t mx0 = px0 > mirror->x0 ? px0 : mirror->x0;
++					int32_t mx1 = px0 + sw < mirror->x0 + (int32_t) mirror->width ?
++					    px0 + sw : mirror->x0 + (int32_t) mirror->width;
++					uint32_t * mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
++
++					for (int32_t x = 0; x < sw; x++) {
++						uint32_t px = l10r_to_bgra(srcRow[x]);
++						int32_t dx = px0 + x;
++
++						to[dx] = px;
++						if (dx >= mx0 && dx < mx1) {
++							mrow[dx - mirror->x0] = px;
++						}
++					}
++				} else {
++					for (int32_t x = 0; x < sw; x++) {
++						out[px0 + x] = l10r_to_bgra(srcRow[x]);
++					}
+ 				}
+ 			} else {
+-				memcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
++				memcpy(out + px0, srcRow, (size_t) sw * 4);
++				if (out == to && overlay_row) {
++					fb_pixel_mirror_row(mirror, y, srcRow, px0, (uint32_t) sw);
++				}
+ 			}
+ 			if (fSingleLayer) {
+ 				fb_island_row(&fIsland, y, out, false);
+ 			}
+ 			if (out != to) {
+-				fb_pixel_mirror_row(mirror, y, out + px0, px0, (uint32_t) sw);
++				if (overlay_row) {
++					fb_pixel_mirror_row(mirror, y, out + px0, px0, (uint32_t) sw);
++				}
+ 				memcpy(to + px0, out + px0, (size_t) sw * 4);
+ 			}
+ 			continue;
+@@ -172,23 +214,33 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				}
+ 			}
+ 		}
+-		if (filter && !is_l10r) {
+-			scaleRow(from, out + cx0, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
+-		} else if (is_l10r) {
+-			for (int32_t x = cx0; x < cx1; x++) {
+-				out[x] = l10r_to_bgra(from[fColumn[x]]);
++		if (out == to && overlay_row) {
++			int32_t mx0 = cx0 > mirror->x0 ? cx0 : mirror->x0;
++			int32_t mx1 = cx1 < mirror->x0 + (int32_t) mirror->width ?
++			    cx1 : mirror->x0 + (int32_t) mirror->width;
++
++			if (mx0 < mx1) {
++				uint32_t * mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width +
++				    (uint32_t) (mx0 - mirror->x0);
++
++				fb_draw_span(from, to + cx0, fColumn, fColumnWeight, cx0, mx0, (uint32_t) sw, filter, is_l10r);
++				fb_draw_span(from, mrow, fColumn, fColumnWeight, mx0, mx1, (uint32_t) sw, filter, is_l10r);
++				memcpy(to + mx0, mrow, (size_t) (mx1 - mx0) * 4);
++				fb_draw_span(from, to + mx1, fColumn, fColumnWeight, mx1, cx1, (uint32_t) sw, filter, is_l10r);
++			} else {
++				fb_draw_span(from, to + cx0, fColumn, fColumnWeight, cx0, cx1, (uint32_t) sw, filter, is_l10r);
+ 			}
+ 		} else {
+-			for (int32_t x = cx0; x < cx1; x++) {
+-				out[x] = from[fColumn[x]];
+-			}
++			fb_draw_span(from, out + cx0, fColumn, fColumnWeight, cx0, cx1, (uint32_t) sw, filter, is_l10r);
+ 		}
+ 		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
+ 		if (fSingleLayer) {
+ 			fb_island_row(&fIsland, y, out, false);
+ 		}
+ 		if (out != to) {
+-			fb_pixel_mirror_row(mirror, y, out + cx0, cx0, (uint32_t) (cx1 - cx0));
++			if (overlay_row) {
++				fb_pixel_mirror_row(mirror, y, out + cx0, cx0, (uint32_t) (cx1 - cx0));
++			}
+ 			memcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);
+ 		}
+ 	}
+@@ -688,10 +740,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	if (px1 <= px0 || py1 <= py0) {
+ 		return;
+ 	}
+-	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
++	if (fSingleLayer && overlayMirror() == NULL && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
+ 		return;
+ 	}
+-	if (!fSingleLayer && flip_dpu_scale_fallback()) {
++	if ((!fSingleLayer || overlayMirror() != NULL) && flip_dpu_scale_fallback()) {
+ 		fRowHashRows = 0;
+ 		fAllChangedSeq = ++fRowSeq;
+ 	}
+@@ -718,8 +770,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 		}
+ 	}
+ 	filter = filter && fBlendRow != NULL;
+-	/* a row each drawer makes the island's rows in (drawRows()); the overlay's mirror uses the same staging */
+-	if (((fSingleLayer && fIsland.h != 0) || overlayMirror() != NULL) && fIslandRow[0] == NULL) {
++	/* a row each drawer makes the island's rows in (drawRows()); a drawer without one masks in place */
++	if (fSingleLayer && fIsland.h != 0 && fIslandRow[0] == NULL) {
+ 		for (unsigned i = 0; i < fThreads && i < 8; i++) {
+ 			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+ 		}
+@@ -817,6 +869,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 			timing->topRows = job.topRows;
+ 		}
+ 	}
++	if (job.allDirty) {
++		if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
++			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
++		} else {
++			overlayMarkMirrorValid(cx0, job.by0, cx1, job.by1);
++		}
++	}
+ 	fBufferSeq[targetBuf] = fRowSeq;
+ 	fLastBufSeqAfter = fRowSeq;
+ }
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferYuv.inc b/xnu/files/iokit/Kernel/MiniFramebufferYuv.inc
+index d8cbf3f..08e900f 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferYuv.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferYuv.inc
+@@ -140,7 +140,15 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
+ 		const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
+ 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
+ 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
+-
++		uint32_t * mrow = NULL;
++		int32_t mx0 = 0, mx1 = 0;
++
++		if (mirror != NULL && mirror->pixels != NULL &&
++		    y >= mirror->y0 && y < mirror->y0 + (int32_t) mirror->height) {
++			mx0 = mirror->x0;
++			mx1 = mirror->x0 + (int32_t) mirror->width;
++			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
++		}
+ 		for (int32_t x = cx0; x < cx1; x++) {
+ 			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
+ 			if (sxCol >= v->yW) {
+@@ -153,8 +161,11 @@ fbDrawYuv420RectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
+ 			uint8_t y8 = yPtr[sxCol];
+ 			uint8_t cb8 = uvPtr[uvCol * 2u];
+ 			uint8_t cr8 = uvPtr[uvCol * 2u + 1u];
+-			to[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
+-			fb_pixel_mirror_store(mirror, x, y, to[x]);
++			uint32_t px = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
++			to[x] = px;
++			if (mrow != NULL && x >= mx0 && x < mx1) {
++				mrow[x - mx0] = px;
++			}
+ 		}
+ 	}
+ 	return true;
+@@ -221,7 +232,15 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
+ 		}
+ 		const uint32_t * from = (const uint32_t *) (srcBase + (size_t) syRow * srcRowBytes);
+ 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
+-
++		uint32_t * mrow = NULL;
++		int32_t mx0 = 0, mx1 = 0;
++
++		if (mirror != NULL && mirror->pixels != NULL &&
++		    y >= mirror->y0 && y < mirror->y0 + (int32_t) mirror->height) {
++			mx0 = mirror->x0;
++			mx1 = mirror->x0 + (int32_t) mirror->width;
++			mrow = mirror->pixels + (uint32_t) (y - mirror->y0) * mirror->width;
++		}
+ 		for (int32_t x = cx0; x < cx1; x++) {
+ 			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
+ 			if (sxCol >= srcW) {
+@@ -239,8 +258,11 @@ fbCompositeOverRectMirror(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint3
+ 				continue;
+ 			}
+ 			uint32_t sa = sp >> 24;
+-			to[x] = (sa == 255u) ? sp : fb_pixel_src_over(to[x], sp);
+-			fb_pixel_mirror_store(mirror, x, y, to[x]);
++			uint32_t out_px = (sa == 255u) ? sp : fb_pixel_src_over(to[x], sp);
++			to[x] = out_px;
++			if (mrow != NULL && x >= mx0 && x < mx1) {
++				mrow[x - mx0] = out_px;
++			}
+ 		}
+ 	}
+ 	return true;
+@@ -346,6 +368,11 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const
+ 	}
+ 	if (fbDrawYuv420RectMirror(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1,
+ 	    overlayMirror())) {
++		if (clearBg && (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
++			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
++		} else {
++			overlayMarkMirrorValid(px0, py0, px1, py1);
++		}
+ 		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
+ 		flip_whole();
+ 		fAllChangedSeq = ++fRowSeq;
+@@ -417,6 +444,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
+ 				bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
+ 			}
+ 			fb_pixel_mirror_clear(overlayMirror(), 0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
++			overlayMarkMirrorValid(0, 0, (int32_t) fPanelWidth, (int32_t) fPanelHeight);
+ 			flip_whole();
+ 			fAllChangedSeq = ++fRowSeq;
+ 			fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
+diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index e1a6bd2..1d71df8 100644
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -375,6 +375,7 @@ public:
+ 	void overlayStart(void);
+ 	void overlayPrepareMirror(void);
+ 	struct fb_pixel_mirror * overlayMirror(void);
++	void overlayMarkMirrorValid(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+ 	void overlayNoteFrame(uint32_t microseconds, uint64_t frame_at);
+ 	void overlaySample(uint64_t now);
+ 	void overlayAfterLayers(void);

@@ -1,0 +1,771 @@
+From 45fb408319941327824eb57c1b1d48a5d6467a43 Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Mon, 21 Dec 2026 16:47:56 +0800
+Subject: [PATCH 16/23] loader: carry long boot arguments in a 4 KiB field
+
+The loader can add 174 bytes before the terminator. Keep the old
+layout for payloads up to 849 bytes and append a command line for
+revision 3. Mark extended kernels in XNUP so older loaders cannot
+launch them with truncated arguments. Advertise the capacity to the
+host and use the selected line for early boot and kern.bootargs.
+
+Sync the loader test fixtures with the current 128 MiB container and
+five-finger recovery state.
+
+Tested: clean XNU, phone EFI and host tests including the legacy and
+extended limits, argument tail, loader protocol and payload parser.
+Not tested: booting the extended layout on hardware.
+
+(cherry picked from commit aec1d45db8bb36ff07366f15b761e749cb42b3b0)
+---
+ tools/tests/test-loader-boot-line.py          | 76 +++++++++++++++++++
+ tools/tests/test-loader-ramdisk.py            |  1 +
+ tools/tests/test-loader-recovery.py           |  2 +-
+ tools/tests/test-payload-cap-wiring.py        | 18 ++---
+ tools/tests/test-payload-contract.py          | 24 ++++--
+ xnu26/patches/35-osfmk%arm%arm_init.c.patch   | 11 ++-
+ .../95-pexpert%pexpert%arm64%boot.h.patch     | 29 +++++++
+ .../96-pexpert%arm%pe_bootargs.c.patch        | 18 +++++
+ .../97-osfmk%arm64%sptm%arm_init_sptm.c.patch | 13 ++++
+ xnu26/patches/98-bsd%kern%kern_sysctl.c.patch | 19 +++++
+ xnu26/patches/series                          |  4 +
+ xnuloader/loader_01_base_log_dt.inc           |  4 +
+ xnuloader/loader_04_fault_payload_nvram.inc   | 12 ++-
+ xnuloader/loader_05_layout_run_kernel.inc     | 75 +++++++++---------
+ xnuloader/loader_ramdisk.inc                  |  4 +-
+ xnuloader/mkpayload.py                        | 29 ++++---
+ xnuloader/test_boot_safety.py                 | 25 ++++--
+ 17 files changed, 289 insertions(+), 75 deletions(-)
+ create mode 100644 tools/tests/test-loader-boot-line.py
+ create mode 100644 xnu26/patches/95-pexpert%pexpert%arm64%boot.h.patch
+ create mode 100644 xnu26/patches/96-pexpert%arm%pe_bootargs.c.patch
+ create mode 100644 xnu26/patches/97-osfmk%arm64%sptm%arm_init_sptm.c.patch
+ create mode 100644 xnu26/patches/98-bsd%kern%kern_sysctl.c.patch
+
+diff --git a/tools/tests/test-loader-boot-line.py b/tools/tests/test-loader-boot-line.py
+new file mode 100644
+index 0000000..bc3efe4
+--- /dev/null
++++ b/tools/tests/test-loader-boot-line.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python3
++"""Run the loader's longest command line through the ARM64 XNU boot_args reader."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[2]
++loader = root / 'xnuloader'
++xnu = Path(os.environ.get('XNU26_SRC', root / 'xnu-src/xnu-12377.121.6'))
++if not (xnu / 'pexpert/pexpert/arm64/boot.h').is_file():
++    print('SKIP: apply xnu26/patches first')
++    raise SystemExit(77)
++
++
++def block(path, begin, end=None):
++    text = path.read_text()
++    start = text.index(begin)
++    return text[start:text.index(end, start) if end else None]
++
++
++base = loader / 'loader_01_base_log_dt.inc'
++run = loader / 'loader_05_layout_run_kernel.inc'
++code = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <assert.h>
++#include <stddef.h>
++#define PAGE_SIZE_MAX 0x4000
++#define print(...) abort()
++#include <stdlib.h>
++#define boot_args loader_args
++''' + block(base, 'struct boot_video {', '#define MH_MAGIC_64') + r'''
++#undef boot_args
++static struct { int uart; } platform = {1}, *PLAT = &platform;
++static int starts_with(const char *p, const char *s) { return strncmp(p,s,strlen(s)) == 0; }
++static char *compose(struct loader_args *ba, const char *cmdline, int extended) {
++    struct { const char *cmdline; int extended_cmdline; } pi = {cmdline, extended};
++    int more_cores = 0, rd_size = 1, wdt_armed = 1, block_enabled = 1, battery_requested = 1;
++    int usb_run_requested = 1, low_dma_requested = 1, block_shared, charger_shared;
++    uint64_t low_dma = 1;
++    #define LOW_DMA_SIZE (128ull << 20)
++''' + block(run, 'ba->revision =', 'ba->version =') + block(run, 'int own_serial =', '/* --- device tree') + r'''
++    return line;
++}
++#undef BOOT_LINE_LENGTH
++''' + block(xnu / 'pexpert/pexpert/arm64/boot.h', '#define BOOT_LINE_LENGTH',
++            '#define SOC_DEVICE_TYPE_BUFFER_SIZE') + r'''
++static struct {void *bootArgs;} PE_state;
++''' + block(xnu / 'pexpert/arm/pe_bootargs.c', 'char *\nPE_boot_args(') + r'''
++_Static_assert(offsetof(boot_args, bootFlags) == offsetof(struct loader_args, bootFlags), "flags");
++_Static_assert(offsetof(boot_args, memSizeActual) == offsetof(struct loader_args, memSizeActual), "RAM");
++_Static_assert(sizeof(boot_args) == sizeof(struct loader_args), "ABI");
++int main(void) {
++    for (int ext = 0; ext <= 1; ext++) {
++        struct loader_args ba = {.memSizeActual = 0x340000000ULL};
++        char payload[4096];
++        int capacity = ext ? 4096 : 1024;
++        int n = capacity - BOOT_LINE_RESERVED - 1;
++        memset(payload, 'x', n);
++        strcpy(payload+n-7, " last=7");
++        char *line = compose(&ba, payload, ext);
++        PE_state.bootArgs = &ba;
++        assert(PE_boot_args() == line);
++        assert(strlen(line) == (size_t)capacity - 1);
++        assert(strstr(line, " last=7 autounlock=1"));
++        assert(ba.memSizeActual == 0x340000000ULL && !ba.bootFlags);
++    }
++}
++'''
++with tempfile.TemporaryDirectory() as tmp:
++    binary = Path(tmp) / 'boot-line'
++    subprocess.run(['clang', '-std=c11', '-Wall', '-Werror', '-fsanitize=address,undefined',
++                    '-x', 'c', '-', '-o', binary], input=code, text=True, check=True)
++    subprocess.run([binary], check=True)
+diff --git a/tools/tests/test-loader-ramdisk.py b/tools/tests/test-loader-ramdisk.py
+index 8446a9f..d8a9c03 100644
+--- a/tools/tests/test-loader-ramdisk.py
++++ b/tools/tests/test-loader-ramdisk.py
+@@ -153,6 +153,7 @@ int main(void)
+     clean();
+     free_size = 0x240000000ULL;
+     CK(choose_window(&request) && win_size == free_size && allocations == 1);
++    clean(); fb_command("getvar:boot-line-length"); CK(!strcmp(answer, "OKAY4096") && allocations == 0);
+     clean(); fb_command("getvar:ramdisk-protocol"); CK(!strcmp(answer, "OKAY1") && allocations == 0);
+     fb_command("oem ramdisk begin 4000000 2c0000000");
+     CK(!strcmp(answer, "OKAY") && win_size == 0x2c0000000ULL && allocations == 1);
+diff --git a/tools/tests/test-loader-recovery.py b/tools/tests/test-loader-recovery.py
+index 9c12ec3..fc43269 100644
+--- a/tools/tests/test-loader-recovery.py
++++ b/tools/tests/test-loader-recovery.py
+@@ -17,7 +17,7 @@ struct kernel_live { unsigned stop; };
+ static struct kernel_live live = { 17 };
+ static const struct kernel_live *running_live;
+ static int kernel_resources_held, firmware_fault, held_irq_masked;
+-static int usb_menu_interrupted, boot_fallback_active, boot_menu_active;
++static int usb_menu_interrupted, boot_fallback_active, boot_fallback_stay, boot_menu_active;
+ static uint64_t host_last_cmd;
+ static char last_result[64];
+ static char displayed[64];
+diff --git a/tools/tests/test-payload-cap-wiring.py b/tools/tests/test-payload-cap-wiring.py
+index ba7a000..2f99ebd 100644
+--- a/tools/tests/test-payload-cap-wiring.py
++++ b/tools/tests/test-payload-cap-wiring.py
+@@ -140,13 +140,13 @@ def run_device(name):
+ 
+ def test_annibale():
+     vars_, rec, blob = run_device('annibale')
+-    assert vars_['PAYLOAD_CAP'] == '0x03700000', vars_
++    assert vars_['PAYLOAD_CAP'] == '0x08000000', vars_
+     argv = ' '.join(rec['argv'])
+     for want in ('REQUIRES_KERNEL_HEADER=1', 'FD_BASE=0xa7100000', 'FD_SIZE=0x300000',
+-                 '-DPAYLOAD_BASE=0xf0000000', '-DPAYLOAD_CAP=0x3700000'):
++                 '-DPAYLOAD_BASE=0xeb700000', '-DPAYLOAD_CAP=0x8000000'):
+         if want not in argv:
+             die(f'annibale make macros missing {want}: {argv}')
+-    if rec['env']['PAYLOAD_CAP'] != '0x03700000':
++    if rec['env']['PAYLOAD_CAP'] != '0x08000000':
+         die(f"annibale env PAYLOAD_CAP: {rec['env']}")
+     cont = container()
+     L = (len(cont) + 15) & ~15
+@@ -193,7 +193,7 @@ def test_no_mu_refused():
+ def test_conf_audit():
+     annibale = (DEVICES / 'annibale.conf').read_text().splitlines()
+     hits = [l for l in annibale if l.split('#')[0].startswith('PAYLOAD_CAP=')]
+-    if len(hits) != 1 or hits[0].split('#')[0].strip() != 'PAYLOAD_CAP=0x03700000':
++    if len(hits) != 1 or hits[0].split('#')[0].strip() != 'PAYLOAD_CAP=0x08000000':
+         die(f'annibale.conf CAP line: {hits}')
+     for conf in sorted(DEVICES.glob('*.conf')):
+         if conf.name == 'annibale.conf':
+@@ -230,23 +230,23 @@ def load_device_env(pre_export, seq):
+ 
+ def test_load_device_inherit():
+     # inherited annibale CAP, then pick a legacy device: stays legacy
+-    s = load_device_env('0x03700000', ['_template'])
++    s = load_device_env('0x08000000', ['_template'])
+     if s[0] != '<unset>':
+         die(f'inherited CAP not cleared for _template: {s[0]!r}')
+     ok('load_device: a CAP inherited in the environment clears when _template is selected')
+     # same shell: annibale then _template -> the annibale CAP does not leak
+     s = load_device_env('', ['annibale', '_template'])
+-    if s[0] != '0x03700000' or s[1] != '<unset>':
++    if s[0] != '0x08000000' or s[1] != '<unset>':
+         die(f'annibale->_template same shell: {s}')
+     ok('load_device: annibale then _template in one shell clears the CAP')
+     # _template then annibale -> annibale's own CAP applies
+     s = load_device_env('', ['_template', 'annibale'])
+-    if s[1] != '0x03700000':
++    if s[1] != '0x08000000':
+         die(f'_template->annibale lost the CAP: {s[1]!r}')
+-    ok('load_device: _template then annibale selects the 0x03700000 CAP')
++    ok('load_device: _template then annibale selects the 0x08000000 CAP')
+     # a CAP inherited from the parent, then annibale -> the profile CAP applies
+     s = load_device_env('0x09990000', ['annibale'])
+-    if s[0] != '0x03700000':
++    if s[0] != '0x08000000':
+         die(f'inherited CAP overrode the annibale profile: {s[0]!r}')
+     ok('load_device: the device profile CAP overrides an inherited CAP value')
+     # only PAYLOAD_CAP is cleared: an unrelated parent variable survives
+diff --git a/tools/tests/test-payload-contract.py b/tools/tests/test-payload-contract.py
+index dcc3ece..0230f80 100644
+--- a/tools/tests/test-payload-contract.py
++++ b/tools/tests/test-payload-contract.py
+@@ -3,7 +3,7 @@
+ 
+ The contract constants, the two structs, parse_number/str_eq/starts_with, the whole
+ parse_payload block and the `download:` branch are extracted verbatim from
+-xnuloader/loader.c and compiled against a 56 MiB RAM array standing in for the
++xnuloader/loader.c and compiled against a 129 MiB RAM array standing in for the
+ payload region: declared-size bound C, per-entry bounds, NUL rules, the
+ actual-received-bytes gate that keeps a short or cancelled download from leaving a
+ consumable-looking header, the pre-clear of the header when a new normal download
+@@ -20,9 +20,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
+ LOADER = os.path.join(ROOT, "xnuloader", "loader.c")
+ BUILD = os.environ.get("TMPDIR", "/tmp")
+ 
+-B = 0xF0000000
+-R = 0x03800000
+-C = 0x03700000
++B = 0xEB700000
++R = 0x08100000
++C = 0x08000000
+ PANIC_BASE = 0xF3700000
+ PANIC_SIZE = 0x80000
+ 
+@@ -93,7 +93,7 @@ def main():
+ #include <stdlib.h>
+ #include <string.h>
+ #define print(...) printf(__VA_ARGS__)
+-static uint8_t ram[0x03800000];   /* the reserved region, addressed like the loader does */
++static uint8_t ram[0x08100000];   /* the reserved region, addressed like the loader does */
+ #define PAYLOAD_BASE ((uint64_t)(uintptr_t)ram)
+ """ + macros + """
+ static char last_reply[96];
+@@ -170,7 +170,7 @@ static int scen(void)
+     img_no = [0]
+ 
+     def image_decl(tag, image):
+-        """Small images: an initializer list. Large ones (the 55 MiB container probes): a BSS
++        """Small images: an initializer list. Large ones (the 128 MiB container probes): a BSS
+         array built at run time from runs -- the same exact bytes and boundary touches,
+         minutes of compiler work on decimal initializer lists dropped."""
+         if len(image) <= 4096:
+@@ -214,6 +214,14 @@ static int scen(void)
+     image = b"XNUP" + (len(body)).to_bytes(4, "little") + body
+     scenario_c("parse_valid", image, 0, 1, """		ck(pi.kernel == ram + 8 + 24 && pi.cmdline && pi.cmdline[0] == 'x', "parse_valid_fields");
+ """)
++    ext = entry(b"kernel4k", b"K") + entry(b"cmdline", b"x" * 3921 + b"\0")
++    for label, content, valid in (("parse_extended", ext, 1),
++                                  ("mixed_kernel_names", ext + entry(b"kernel", b"K"), 0),
++                                  ("duplicate_cmdline", ext + entry(b"cmdline", b"b\0"), 0),
++                                  ("interior_nul", entry(b"cmdline", b"x\0y\0"), 0)):
++        raw = content + TERM
++        scenario_c(label, b"XNUP" + len(raw).to_bytes(4, "little") + raw, 0, valid,
++                   '        ck(pi.extended_cmdline && pi.cmdline_bytes == 3922, "extended_fields");\n' if valid else '')
+     # exact container bound: two padded entries plus the terminator land the last byte on C
+     y, x = 0x1000, C - 80 - 0x1000
+     assert x % 16 == 0 and x > 0
+@@ -309,7 +317,7 @@ static int scen(void)
+ 		/* bad size refuses without touching the resident container */
+ 		memcpy(ram, imdl, sizeof(imdl));
+ 		payload_bytes = total;
+-		snprintf(cmd, sizeof(cmd), "download:%x", 0x03700001);
++		snprintf(cmd, sizeof(cmd), "download:%x", 0x08000001);
+ 		set_download(imdl, 0, 0);
+ 		h_download(cmd);
+ 		ck(str_eq(last_reply, "FAIL bad size") && payload_bytes == total && parse_payload(&pi, 0) == 1,
+@@ -382,7 +390,7 @@ main(void)
+             ("pad_unaligned", "uint64_t pad = ((uint64_t)e->size + 15) & ~15ull;",
+              "uint64_t pad = (uint64_t)e->size;"),
+             ("name_nul_dropped", "|| !nul_within(e->name, sizeof(e->name))", ""),
+-            ("text_nul_dropped", "\t\t\tif (!nul_within(text, e->size)) {\n\t\t\t\tbad = 1;\n\t\t\t\tbreak;\n\t\t\t}\n", ""),
++            ("text_nul_dropped", " || text[e->size - 1]", ""),
+             ("postclear_dropped", "\t\t\t\t\tph->magic = 0;\n\t\t\t\t\tph->size = 0;\n", ""),
+             ("term_end_dropped", "ended = p + sizeof(*e) == pend;", "ended = 1;"),
+             ("term_zero_dropped", "\t\t\t\tif (raw[z] != 0) {\n\t\t\t\t\tended = 0;\n\t\t\t\t}\n", ""),
+diff --git a/xnu26/patches/35-osfmk%arm%arm_init.c.patch b/xnu26/patches/35-osfmk%arm%arm_init.c.patch
+index 16c0a53..2e1efd9 100644
+--- a/xnu26/patches/35-osfmk%arm%arm_init.c.patch
++++ b/xnu26/patches/35-osfmk%arm%arm_init.c.patch
+@@ -1,5 +1,5 @@
+ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+-index 6690846b06c4..c451e55de7c8 100644
++index 6690846b06c4..378374211601 100644
+ --- a/osfmk/arm/arm_init.c
+ +++ b/osfmk/arm/arm_init.c
+ @@ -75,6 +75,9 @@
+@@ -12,6 +12,15 @@ index 6690846b06c4..c451e55de7c8 100644
+  
+  #include <console/serial_protos.h>
+  
++@@ -308,7 +311,7 @@ void arm_static_if_init(boot_args *args);
++ MARK_AS_FIXUP_TEXT void
++ arm_static_if_init(boot_args *args)
++ {
++-	static_if_init(args->CommandLine);
+++	static_if_init(arm_boot_command_line(args));
++ }
++
++ void
+ @@ -345,7 +348,11 @@ arm_auxkc_init(void *mh, void *base)
+   */
+  
+diff --git a/xnu26/patches/95-pexpert%pexpert%arm64%boot.h.patch b/xnu26/patches/95-pexpert%pexpert%arm64%boot.h.patch
+new file mode 100644
+index 0000000..aa7d063
+--- /dev/null
++++ b/xnu26/patches/95-pexpert%pexpert%arm64%boot.h.patch
+@@ -0,0 +1,29 @@
++diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
++index 61cd9e7936c6..e7ecf5302fa1 100644
++--- a/pexpert/pexpert/arm64/boot.h
+++++ b/pexpert/pexpert/arm64/boot.h
++@@ -44,6 +44,7 @@ typedef struct Boot_Video       Boot_Video;
++  */
++ #define kBootArgsRevision               1
++ #define kBootArgsRevision2              2       /* added boot_args.bootFlags */
+++#define kBootArgsRevision3              3       /* appended ExtendedCommandLine */
++ #define kBootArgsVersion1               1
++ #define kBootArgsVersion2               2
++
++@@ -61,8 +62,16 @@ typedef struct boot_args {
++ 	char                    CommandLine[BOOT_LINE_LENGTH];  /* Passed in command line */
++ 	uint64_t                bootFlags;              /* Additional flags specified by the bootloader */
++ 	uint64_t                memSizeActual;          /* Actual size of memory */
+++	char                    ExtendedCommandLine[4096];
++ } boot_args;
++
+++/* Keep the revision 2 offsets of bootFlags and memSizeActual for resident loaders. */
+++static inline char *
+++arm_boot_command_line(boot_args *args)
+++{
+++	return args->Revision == kBootArgsRevision3 ? args->ExtendedCommandLine : args->CommandLine;
+++}
+++
++ #define SOC_DEVICE_TYPE_BUFFER_SIZE     32
++
++ #define PC_TRACE_BUF_SIZE               1024
+diff --git a/xnu26/patches/96-pexpert%arm%pe_bootargs.c.patch b/xnu26/patches/96-pexpert%arm%pe_bootargs.c.patch
+new file mode 100644
+index 0000000..cc160fa
+--- /dev/null
++++ b/xnu26/patches/96-pexpert%arm%pe_bootargs.c.patch
+@@ -0,0 +1,18 @@
++diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
++index c6b87b081d2f..03b9882af6c0 100644
++--- a/pexpert/arm/pe_bootargs.c
+++++ b/pexpert/arm/pe_bootargs.c
++@@ -4,9 +4,12 @@
++ #include <pexpert/pexpert.h>
++ #include <pexpert/boot.h>
++
+++/* mkpayload checks the capability before emitting a kernel4k entry. */
+++__attribute__((used)) static const char annibale_boot_line_abi[] = "annibale.bootargs.v3:4096";
+++
++ char *
++ PE_boot_args(
++ 	void)
++ {
++-	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+++	return arm_boot_command_line((boot_args *)PE_state.bootArgs);
++ }
+diff --git a/xnu26/patches/97-osfmk%arm64%sptm%arm_init_sptm.c.patch b/xnu26/patches/97-osfmk%arm64%sptm%arm_init_sptm.c.patch
+new file mode 100644
+index 0000000..9a9f2c8
+--- /dev/null
++++ b/xnu26/patches/97-osfmk%arm64%sptm%arm_init_sptm.c.patch
+@@ -0,0 +1,13 @@
++diff --git a/osfmk/arm64/sptm/arm_init_sptm.c b/osfmk/arm64/sptm/arm_init_sptm.c
++index 2c8dc4cea33b..9c45e9ca6656 100644
++--- a/osfmk/arm64/sptm/arm_init_sptm.c
+++++ b/osfmk/arm64/sptm/arm_init_sptm.c
++@@ -384,7 +384,7 @@ void arm_static_if_init(boot_args *args);
++ MARK_AS_FIXUP_TEXT void
++ arm_static_if_init(boot_args *args)
++ {
++-	static_if_init(args->CommandLine);
+++	static_if_init(arm_boot_command_line(args));
++ }
++
++ void
+diff --git a/xnu26/patches/98-bsd%kern%kern_sysctl.c.patch b/xnu26/patches/98-bsd%kern%kern_sysctl.c.patch
+new file mode 100644
+index 0000000..df73701
+--- /dev/null
++++ b/xnu26/patches/98-bsd%kern%kern_sysctl.c.patch
+@@ -0,0 +1,19 @@
++diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
++index 94a949b572cc..040ce150a4c6 100644
++--- a/bsd/kern/kern_sysctl.c
+++++ b/bsd/kern/kern_sysctl.c
++@@ -2357,12 +2357,9 @@ STATIC int
++ sysctl_sysctl_bootargs
++ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++ {
++-	int error;
++-	char buf[BOOT_LINE_LENGTH];
+++	const char *args = PE_boot_args();
++
++-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
++-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++-	return error;
+++	return SYSCTL_OUT(req, args, strlen(args) + 1);
++ }
++
++ SYSCTL_PROC(_kern, OID_AUTO, bootargs,
+diff --git a/xnu26/patches/series b/xnu26/patches/series
+index d151240..f9fd463 100644
+--- a/xnu26/patches/series
++++ b/xnu26/patches/series
+@@ -94,3 +94,7 @@
+ 92-pexpert%gen%bootargs.c.patch
+ 93-iokit%IOKit%IORegistryEntry.h.patch
+ 94-iokit%Kernel%IORegistryEntry.cpp.patch
++95-pexpert%pexpert%arm64%boot.h.patch
++96-pexpert%arm%pe_bootargs.c.patch
++97-osfmk%arm64%sptm%arm_init_sptm.c.patch
++98-bsd%kern%kern_sysctl.c.patch
+diff --git a/xnuloader/loader_01_base_log_dt.inc b/xnuloader/loader_01_base_log_dt.inc
+index 1fb849e..0772f0d 100644
+--- a/xnuloader/loader_01_base_log_dt.inc
++++ b/xnuloader/loader_01_base_log_dt.inc
+@@ -54,6 +54,8 @@ struct boot_video {
+  * picks up whatever the previous boot left at the kernel's offsets.
+  */
+ #define BOOT_LINE_LENGTH 1024
++#define BOOT_LINE_EXTENDED 4096
++#define BOOT_LINE_RESERVED 174 /* longest loader prefix and suffix, see mkpayload.py */
+ 
+ struct boot_args {
+ 	uint16_t revision;
+@@ -69,7 +71,9 @@ struct boot_args {
+ 	char commandLine[BOOT_LINE_LENGTH];
+ 	uint64_t bootFlags;
+ 	uint64_t memSizeActual;
++	char extendedCommandLine[BOOT_LINE_EXTENDED];
+ };
++_Static_assert(sizeof(struct boot_args) <= PAGE_SIZE_MAX, "boot arguments must fit their page");
+ 
+ #define MH_MAGIC_64      0xFEEDFACFu
+ #define LC_SEGMENT_64    0x19
+diff --git a/xnuloader/loader_04_fault_payload_nvram.inc b/xnuloader/loader_04_fault_payload_nvram.inc
+index 5aedb05..a3dc40e 100644
+--- a/xnuloader/loader_04_fault_payload_nvram.inc
++++ b/xnuloader/loader_04_fault_payload_nvram.inc
+@@ -188,6 +188,8 @@ struct payload_info {
+ 	const uint8_t *resident_image;
+ 	uint64_t resident_image_size;
+ 	const char *cmdline;
++	uint32_t cmdline_bytes;
++	int extended_cmdline;
+ 	uint64_t checkpoint;
+ 	uint64_t forced_base;
+ 	uint64_t max_mem;               /* "memsize": the window's largest size, if not MAX_MEM_SIZE */
+@@ -294,14 +296,20 @@ parse_payload(struct payload_info *pi, int verbose)
+ 		if (str_eq(e->name, "ramdisk")) {
+ 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
+ 			pi->ramdisk_size = e->size;
+-		} else if (str_eq(e->name, "kernel")) {
++		} else if (str_eq(e->name, "kernel") || str_eq(e->name, "kernel4k")) {
++			if (pi->kernel != NULL) {
++				bad = 1;
++				break;
++			}
++			pi->extended_cmdline = str_eq(e->name, "kernel4k");
+ 			pi->kernel = p + sizeof(*e);
+ 			pi->kernel_size = e->size;
+ 		} else if (str_eq(e->name, "cmdline")) {
+-			if (!nul_within(text, e->size)) {
++			if (pi->cmdline_bytes || !e->size || text[e->size - 1] || nul_within(text, e->size - 1)) {
+ 				bad = 1;
+ 				break;
+ 			}
++			pi->cmdline_bytes = e->size;
+ 			pi->cmdline = text;
+ 		} else if (str_eq(e->name, "physbase")) {
+ 			if (!nul_within(text, e->size)) {
+diff --git a/xnuloader/loader_05_layout_run_kernel.inc b/xnuloader/loader_05_layout_run_kernel.inc
+index 9a56167..daa9bdd 100644
+--- a/xnuloader/loader_05_layout_run_kernel.inc
++++ b/xnuloader/loader_05_layout_run_kernel.inc
+@@ -366,8 +366,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	uint32_t desc_ver;
+ 	struct payload_info pi;
+ 
+-	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
+-		print("no kernel in payload: entering Fastboot debug mode\n");
++	if (!parse_payload(&pi, 1) || pi.kernel == NULL ||
++	    pi.cmdline_bytes > (pi.extended_cmdline ? BOOT_LINE_EXTENDED : BOOT_LINE_LENGTH) - BOOT_LINE_RESERVED) {
++		print("missing kernel or invalid payload command line: entering Fastboot debug mode\n");
+ 		ui_stage("NO KERNEL - FASTBOOT MODE");
+ 		if (usb_start()) {
+ 			usb_command_loop();
+@@ -591,7 +592,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	/* --- boot_args ------------------------------------------------------ */
+ 	struct boot_args *ba = (struct boot_args *)ba_pa;
+ 	memset(ba, 0, sizeof(*ba));
+-	ba->revision = 2;
++	ba->revision = pi.extended_cmdline ? 3 : 2;
+ 	ba->version = 2;
+ 	ba->virtBase = KERNEL_VIRT_BASE;
+ 	ba->physBase = phys_base;
+@@ -630,15 +631,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	for (const char *c = pi.cmdline; *c; c++) {
+ 		own_serial |= starts_with(c, "serial=");
+ 	}
++	char *line = pi.extended_cmdline ? ba->extendedCommandLine : ba->commandLine;
++	const uint32_t line_capacity = pi.extended_cmdline ? sizeof(ba->extendedCommandLine) : sizeof(ba->commandLine);
+ 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
+ 	uint32_t n = 0;
+-	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-		ba->commandLine[n++] = *c;
++	for (const char *c = base_cmdline; *c && n < line_capacity - 1; c++) {
++		line[n++] = *c;
+ 	}
+ 	/* one processor unless the payload asks for more (of two "cpus=" the kernel takes the first) */
+ 	if (!more_cores) {
+-		for (const char *c = "cpus=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = "cpus=1 "; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+ 	}
+ 	/* the root is the first RAM disk unless the payload says otherwise */
+@@ -647,13 +650,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		own_root |= (starts_with(c, "rd=") || starts_with(c, "rootdev=")) && (c == pi.cmdline || c[-1] == ' ');
+ 	}
+ 	if (rd_size != 0 && !own_root) {
+-		for (const char *c = "rootdev=md0 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = "rootdev=md0 "; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+ 	}
+ 	if (wdt_armed) {
+-		for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = "hv_wdt_pet=1 "; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+ 	}
+ 	if (block_enabled) {
+@@ -661,26 +664,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		static const char hex[] = "0123456789abcdef";
+ 		uint64_t address = (uint64_t)(uintptr_t)&block_shared;
+ 
+-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
++		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
++			line[n++] = hex[(address >> shift) & 0xf];
+ 		}
+-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
++		if (n < line_capacity - 1) line[n++] = ' ';
+ 	}
+ 	if (battery_requested) {
+ 		static const char prefix[] = "battery_shared_pa=0x";
+ 		static const char hex[] = "0123456789abcdef";
+ 		uint64_t address = (uint64_t)(uintptr_t)&charger_shared;
+ 
+-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
++		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
++			line[n++] = hex[(address >> shift) & 0xf];
+ 		}
+-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
++		if (n < line_capacity - 1) line[n++] = ' ';
+ 	}
+ 	if (low_dma_requested && low_dma != 0) {
+ 		static const char prefix[] = "lowdma=0x";
+@@ -688,31 +691,31 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		char size[16];
+ 		unsigned digits = 0;
+ 
+-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = prefix; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+-			ba->commandLine[n++] = hex[(low_dma >> shift) & 0xf];
++		for (int shift = 60; shift >= 0 && n < line_capacity - 1; shift -= 4) {
++			line[n++] = hex[(low_dma >> shift) & 0xf];
+ 		}
+ 		for (uint64_t mb = LOW_DMA_SIZE >> 20; mb != 0; mb /= 10) {
+ 			size[digits++] = (char)('0' + mb % 10);
+ 		}
+-		for (const char *c = " lowdma_mb="; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-			ba->commandLine[n++] = *c;
++		for (const char *c = " lowdma_mb="; *c && n < line_capacity - 1; c++) {
++			line[n++] = *c;
+ 		}
+-		while (digits != 0 && n < BOOT_LINE_LENGTH - 1) {
+-			ba->commandLine[n++] = size[--digits];
++		while (digits != 0 && n < line_capacity - 1) {
++			line[n++] = size[--digits];
+ 		}
+-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
++		if (n < line_capacity - 1) line[n++] = ' ';
+ 	}
+ 	const char *dropped = pi.cmdline;
+-	for (; *dropped && n < BOOT_LINE_LENGTH - 1; dropped++) {
+-		ba->commandLine[n++] = *dropped;
++	for (; *dropped && n < line_capacity - 1; dropped++) {
++		line[n++] = *dropped;
+ 	}
+ 	if (*dropped) {
+ 		/* mkpayload.py refuses a command line this long; one made some other way says so here */
+ 		print("cmdline: the kernel takes %d bytes; dropped the rest of the payload's: %s\n",
+-		    (uint64_t)(BOOT_LINE_LENGTH - 1), dropped);
++		    (uint64_t)(line_capacity - 1), dropped);
+ 	}
+ 	if (usb_run_requested) {
+ 		int own_autounlock = 0;
+@@ -720,8 +723,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 			own_autounlock |= starts_with(c, "autounlock=") && (c == pi.cmdline || c[-1] == ' ');
+ 		}
+ 		if (!own_autounlock) {
+-			for (const char *c = " autounlock=1"; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+-				ba->commandLine[n++] = *c;
++			for (const char *c = " autounlock=1"; *c && n < line_capacity - 1; c++) {
++				line[n++] = *c;
+ 			}
+ 		}
+ 	}
+@@ -1007,7 +1010,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	ba->deviceTreeP = dt_pa - slide;
+ 	ba->deviceTreeLength = dt_len;
+ 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
+-	print("cmdline: %s\n", ba->commandLine);
++	print("cmdline: %s\n", line);
+ 	if (kernel_mpidr != this_mpidr) {
+ 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+ 	}
+diff --git a/xnuloader/loader_ramdisk.inc b/xnuloader/loader_ramdisk.inc
+index e181d58..37969b7 100644
+--- a/xnuloader/loader_ramdisk.inc
++++ b/xnuloader/loader_ramdisk.inc
+@@ -152,7 +152,9 @@ ramdisk_status(void)
+ static int
+ ramdisk_command(const char *cmd)
+ {
+-	if (str_eq(cmd, "getvar:ramdisk-protocol")) {
++	if (str_eq(cmd, "getvar:boot-line-length")) {
++		fb_reply("OKAY", "4096");
++	} else if (str_eq(cmd, "getvar:ramdisk-protocol")) {
+ 		fb_reply("OKAY", "1");
+ 	} else if (str_eq(cmd, "getvar:ramdisk-state")) {
+ 		ramdisk_status();
+diff --git a/xnuloader/mkpayload.py b/xnuloader/mkpayload.py
+index c768596..13281f8 100755
+--- a/xnuloader/mkpayload.py
++++ b/xnuloader/mkpayload.py
+@@ -40,12 +40,14 @@ kernel=/ramdisk= items plus flags build unchanged.
+ import argparse, hashlib, os, struct, sys
+ from pathlib import Path
+ 
+-# The kernel's boot_args command line is BOOT_LINE_LENGTH (1024) bytes with its NUL. The loader
++# Revision 3 appends a 4096-byte line after the legacy boot_args fields. The loader
+ # (loader_05_layout_run_kernel.inc) writes at most these words of its own around the payload's and
+ # drops whatever does not fit.
+ LOADER_WORDS = ("debug=0x8 serial=3 cpus=1 rootdev=md0 hv_wdt_pet=1 ufs_shared_pa=0x0000000000000000 "
+                 "battery_shared_pa=0x0000000000000000 lowdma=0x0000000000000000 lowdma_mb=128  autounlock=1")
+-CMDLINE_MAX = 1024 - 1 - len(LOADER_WORDS)
++LEGACY_MAX = 1024 - 1 - len(LOADER_WORDS)
++CMDLINE_MAX = 4096 - 1 - len(LOADER_WORDS)
++EXTENDED_ABI = b'annibale.bootargs.v3:4096'
+ 
+ FLAG_OWNED = ('cmdline', 'physbase', 'rdres', 'rdfile', 'usb', 'checkpoint', 'memsize', 'identity')
+ 
+@@ -85,6 +87,8 @@ for item in args.items:
+         sys.exit(f'item: name {name!r} must be 1..15 ASCII bytes without NUL '
+                  f'(struct.pack truncates char name[16] at 16 bytes silently; the loader '
+                  f'matches names with strcmp and stops at a NUL)')
++    if name == 'kernel4k':
++        sys.exit('kernel4k is selected automatically from kernel= and the command line')
+     if name in FLAG_OWNED:
+         sys.exit(f'item: {name} comes from the --{name} flag; refuse an unvalidated second entry point')
+     if name in inputs:
+@@ -146,7 +150,18 @@ if args.exact_cmd:
+ 
+ # Entry names as they will serialize; --forbid-entry checks items and flags
+ # uniformly, so approval-scope rules never depend on which option supplied one.
++cmdline = args.cmdline
++if factory_mac is not None:
++    cmdline = cmdline.removesuffix('wifi_mac=@factory') + 'wifi_mac=' + factory_mac
++line_bytes = len(cmdline.encode())
++extended = line_bytes > LEGACY_MAX
++limit = CMDLINE_MAX if EXTENDED_ABI in blobs.get('kernel', b'') else LEGACY_MAX
++if line_bytes > limit:
++    sys.exit(f'cmdline is {line_bytes} bytes; with the loader\'s own arguments the kernel takes {limit}')
++# Old loaders skip unknown entries and stay in Fastboot when the kernel is absent.
+ entries = list(inputs)
++if extended:
++    entries.append('kernel4k')
+ for name, present in (('cmdline', args.cmdline), ('physbase', args.physbase),
+                       ('rdres', args.rdres), ('rdfile', args.rdfile),
+                       ('usb', args.usb), ('checkpoint', args.checkpoint), ('memsize', args.memsize),
+@@ -165,14 +180,8 @@ def add(name, data):
+     body += struct.pack('<16sII', name.encode(), len(data), 0) + data + b'\0' * (-len(data) % 16)
+ 
+ for name in inputs:
+-    add(name, blobs[name])
+-if args.cmdline:
+-    cmdline = args.cmdline
+-    if factory_mac is not None:
+-        cmdline = cmdline.removesuffix('wifi_mac=@factory') + 'wifi_mac=' + factory_mac
+-    if len(cmdline.encode()) > CMDLINE_MAX:
+-        sys.exit(f'cmdline is {len(cmdline.encode())} bytes; with the loader\'s own arguments the kernel '
+-                 f'takes {CMDLINE_MAX}')
++    add('kernel4k' if extended and name == 'kernel' else name, blobs[name])
++if cmdline:
+     add('cmdline', cmdline.encode() + b'\0')
+ if args.physbase:
+     add('physbase', args.physbase.lower().replace('0x', '').encode() + b'\0')
+diff --git a/xnuloader/test_boot_safety.py b/xnuloader/test_boot_safety.py
+index 0ef17b1..64e30d7 100644
+--- a/xnuloader/test_boot_safety.py
++++ b/xnuloader/test_boot_safety.py
+@@ -516,13 +516,24 @@ class TestStandalonePackager(unittest.TestCase):
+         with tempfile.TemporaryDirectory() as directory:
+             root = Path(directory)
+             (root / 'kernel').write_bytes(b'kernel fixture')
+-            for length, refused in ((849, False), (850, True)):
+-                result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(root / 'p.bin'),
+-                                         'kernel=' + str(root / 'kernel'), '--cmdline', 'x=' + 'y' * (length - 2)],
+-                                        capture_output=True, text=True)
+-                self.assertEqual(result.returncode != 0, refused, result.stdout + result.stderr)
+-                if refused:
+-                    self.assertIn('the kernel takes 849', result.stderr)
++            for limit in (849, 3921):
++                if limit == 3921:
++                    (root / 'kernel').write_bytes(b'annibale.bootargs.v3:4096')
++                for length in sorted({849, 850, limit, limit + 1}):
++                    output = root / f'line-{limit}-{length}'
++                    line = 'x=' + 'y' * (length - 9) + ' last=7'
++                    result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(output),
++                                             'kernel=' + str(root / 'kernel'), '--cmdline', line],
++                                            capture_output=True, text=True)
++                    if length > limit:
++                        self.assertNotEqual(result.returncode, 0)
++                        self.assertIn(f'the kernel takes {limit}', result.stderr)
++                        self.assertFalse(output.exists())
++                    else:
++                        self.assertEqual(result.returncode, 0, result.stderr)
++                        image = output.read_bytes()
++                        self.assertEqual(image[8:24].rstrip(b'\0'), b'kernel4k' if length > 849 else b'kernel')
++                        self.assertIn(line.encode() + b'\0', image)
+ 
+     def test_mkstandalone_script(self):
+         script = HERE / "mkstandalone.py"

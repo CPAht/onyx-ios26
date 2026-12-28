@@ -1,0 +1,4147 @@
+From dc03bc7e978399f281539868092c869dfd723055 Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sun, 20 Dec 2026 10:34:10 +0800
+Subject: [PATCH 09/23] iokit: support software passcodes and keybag events
+
+Settings needs ACM contexts to open the passcode sheet and encode
+credentials. SpringBoard also needs general-interest events to see
+keybag state changes after the first unlock.
+
+Add per-context encoding seeds, software passcode verification,
+keybag serialization, backoff and first-unlock and lock notifications.
+Publish the device-tree property used by keybagd on this platform.
+Reference-key operations remain unsupported.
+
+Tested: test-mini-acm.py, test-mini-aks.py, XNU 26 macOS build;
+K90 reuse-aks13-quiet loaded the saved bag and reported state=1
+on two lock requests. User confirmed the passcode flow.
+Refs: iola1999/hackios-redmi-k90-annibale#30
+
+(cherry picked from commit 57db353dd2712aab028109b296426273917fba6b)
+---
+ tools/tests/test-mini-acm.py                  |  430 ++++++
+ tools/tests/test-mini-aks.py                  |  218 +++
+ xnu/files/iokit/Kernel/GenericARMPE.cpp       |   28 +
+ .../Kernel/MiniAppleCredentialManager.cpp     |  337 +++++
+ .../Kernel/MiniAppleCredentialManagerCore.h   | 1170 +++++++++++++++++
+ xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp  |  633 +++++++--
+ .../iokit/Kernel/MiniAppleKeyStoreCore.h      | 1057 +++++++++++++++
+ xnu/files/iokit/Kernel/MiniDrivers.h          |   10 +-
+ xnu26/patches/30-iokit%conf%files.patch       |    3 +-
+ 9 files changed, 3797 insertions(+), 89 deletions(-)
+ create mode 100644 tools/tests/test-mini-acm.py
+ create mode 100644 tools/tests/test-mini-aks.py
+ create mode 100644 xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp
+ create mode 100644 xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
+ create mode 100644 xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
+
+diff --git a/tools/tests/test-mini-acm.py b/tools/tests/test-mini-acm.py
+new file mode 100644
+index 0000000..44fd281
+--- /dev/null
++++ b/tools/tests/test-mini-acm.py
+@@ -0,0 +1,430 @@
++#!/usr/bin/env python3
++"""Host unit tests for MiniAppleCredentialManagerCore.h ('DRCS' v2 protocol)."""
++
++import os
++import subprocess
++import tempfile
++
++REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
++INC_DIR = os.path.join(REPO, "xnu", "files", "iokit", "Kernel")
++
++HARNESS = r'''
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "MiniAppleCredentialManagerCore.h"
++
++struct TestEnv {
++	bool has_passcode;
++	const char * passcode;
++	uint32_t rng_seq;
++	int unknown_count;
++};
++
++static bool cb_has_passcode(void * ctx) {
++	return ((TestEnv *)ctx)->has_passcode;
++}
++
++static bool cb_verify_passcode(void * ctx, const uint8_t * s, size_t n) {
++	TestEnv * e = (TestEnv *)ctx;
++	if (!e->has_passcode) {
++		return n == 0;
++	}
++	size_t plen = strlen(e->passcode);
++	return n == plen && memcmp(s, e->passcode, plen) == 0;
++}
++
++static void cb_fill_random(void * ctx, uint8_t * buf, size_t len) {
++	TestEnv * e = (TestEnv *)ctx;
++	uint32_t sequence = ++e->rng_seq;
++	for (size_t i = 0; i < len; i++) {
++		buf[i] = (uint8_t)(sequence + i);
++	}
++}
++
++static void cb_log_unknown(void * ctx, uint8_t cmd_id, uint32_t sub, size_t len) {
++	(void)cmd_id; (void)sub; (void)len;
++	((TestEnv *)ctx)->unknown_count++;
++}
++
++static const MiniACMCallbacks kCB = {
++	cb_has_passcode, cb_verify_passcode, cb_fill_random, cb_log_unknown
++};
++
++static size_t build_cmd(uint8_t * dst, uint8_t cmd_id, const void * payload, size_t plen) {
++	mini_acm_wr32(dst, kACMMagicDRCS);
++	dst[4] = cmd_id;
++	dst[5] = 0;
++	dst[6] = 0;
++	dst[7] = kACMProtocolVersion;
++	if (plen > 0) {
++		memcpy(dst + 8, payload, plen);
++	}
++	return 8 + plen;
++}
++
++static size_t build_add_passphrase(uint8_t * dst, const uint8_t handle[16],
++    uint32_t purpose, const char * pw, uint32_t scope) {
++	size_t pwlen = strlen(pw);
++	uint32_t data_size = (uint32_t)(8 + pwlen);
++	size_t cred_total = 32 + data_size;
++	memset(dst, 0, 16 + cred_total + 4);
++	memcpy(dst, handle, 16);
++	uint8_t * cred = dst + 16;
++	mini_acm_wr32(cred + 0, kACMCredTypePassphrase);
++	mini_acm_wr32(cred + 28, data_size);
++	mini_acm_wr32(cred + 32, purpose);
++	mini_acm_wr32(cred + 36, (uint32_t)pwlen);
++	if (pwlen > 0) {
++		memcpy(cred + 40, pw, pwlen);
++	}
++	mini_acm_wr32(dst + 16 + cred_total, scope);
++	return 16 + cred_total + 4;
++}
++
++static size_t build_verify_policy(uint8_t * dst, const uint8_t handle[16],
++    const char * policy, uint8_t preflight, uint32_t purpose) {
++	size_t off = 0;
++	memcpy(dst + off, handle, 16); off += 16;
++	size_t plen = strlen(policy) + 1;
++	memcpy(dst + off, policy, plen); off += plen;
++	dst[off++] = preflight;
++	mini_acm_wr32(dst + off, purpose); off += 4;
++	mini_acm_wr32(dst + off, 0); off += 4; /* 0 params */
++	return off;
++}
++
++int main(void) {
++	MiniACMState st;
++	mini_acm_init(&st);
++	TestEnv env = { false, "", 0x10, 0 };
++
++	uint8_t req[4096], resp[4096];
++	size_t rlen, olen;
++	int32_t rc;
++
++	/* 1. Ping */
++	rlen = build_cmd(req, kACMCmdPing29, NULL, 0);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 0);
++
++	/* 2. Bad magic / version rejected */
++	req[0] = 0;
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == kACMStatusInvalidParam);
++
++	/* 3. Context create v2 (cmd 36 & 52) must return exact 21 bytes (0x15) */
++	rlen = build_cmd(req, kACMCmdContextCreateV2, NULL, 0);
++	olen = 21;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 21);
++	uint8_t h1[16];
++	memcpy(h1, resp, 16);
++	assert(resp[16] == 0);
++	assert(mini_acm_rd32(resp + 17) == 1);
++
++	/* Legacy cmd 1 must return exact 17 bytes (0x11) */
++	rlen = build_cmd(req, kACMCmdContextCreate, NULL, 0);
++	olen = 17;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 17);
++
++	/* 4. ExternalForm round-trip (cmd 19, cmd 37 -> 9B, cmd 18 -> 5B) */
++	rlen = build_cmd(req, kACMCmdGetExtForm, h1, 16);
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++
++	rlen = build_cmd(req, kACMCmdCreateWithExtFormV2, h1, 16);
++	olen = 9;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 9);
++	assert(mini_acm_rd32(resp) == 1);
++	assert(mini_acm_rd32(resp + 5) == 1);
++
++	uint8_t bogus[16] = { 0xFF };
++	rlen = build_cmd(req, kACMCmdCreateWithExtFormV2, bogus, 16);
++	olen = 9;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 9 && mini_acm_rd32(resp) == 0);
++
++	uint8_t seedRequest[25] = {};
++	memcpy(seedRequest, h1, sizeof(h1));
++	mini_acm_wr32(seedRequest + 16, 13);
++	seedRequest[20] = 1;
++	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
++	olen = 4;
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
++	assert(olen == 4 && mini_acm_rd32(resp) == 32);
++	seedRequest[20] = 0;
++	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
++	uint8_t firstSeed[32];
++	olen = sizeof(firstSeed) - 1;
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusBufferTooSmall);
++	olen = sizeof(firstSeed);
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, firstSeed, &olen) == 0);
++	assert(olen == sizeof(firstSeed));
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
++	assert(memcmp(firstSeed, resp, sizeof(firstSeed)) == 0);
++	memcpy(seedRequest, st.contexts[1].handle, 16);
++	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
++	assert(memcmp(firstSeed, resp, sizeof(firstSeed)) != 0);
++	uint8_t writeSeed[29] = {};
++	memcpy(writeSeed, h1, sizeof(h1));
++	mini_acm_wr32(writeSeed + 16, 13);
++	mini_acm_wr32(writeSeed + 20, 1);
++	rlen = build_cmd(req, kACMCmdSetData, writeSeed, sizeof(writeSeed));
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen) == kACMStatusAccessDenied);
++	uint8_t copySeed[44] = {1};
++	memcpy(copySeed + 4, h1, sizeof(h1));
++	memcpy(copySeed + 20, st.contexts[1].handle, sizeof(h1));
++	for (unsigned direction = 0; direction < 2; direction++) {
++		mini_acm_wr32(copySeed + 36, direction ? 13 : 42);
++		mini_acm_wr32(copySeed + 40, direction ? 42 : 13);
++		rlen = build_cmd(req, kACMCmdCopyData, copySeed, sizeof(copySeed));
++		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen) == kACMStatusAccessDenied);
++	}
++	assert(!mini_acm_stash_passphrase(&st, bogus, 0, firstSeed, sizeof(firstSeed)));
++	uint8_t nullHandle[16] = {};
++	assert(!mini_acm_stash_passphrase(&st, nullHandle, 0, firstSeed, sizeof(firstSeed)));
++
++	/* 5. Env var DTO key 0x2b: unset -> -7, set -> read back -> delete */
++	uint8_t ev_get[4];
++	mini_acm_wr32(ev_get, 0x2b);
++	rlen = build_cmd(req, kACMCmdGetEnvVar, ev_get, 4);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == kACMStatusNotFound);
++
++	uint8_t ev_set[44 + 4];
++	memset(ev_set, 0, sizeof(ev_set));
++	mini_acm_wr32(ev_set + 0, 0x2b);
++	mini_acm_wr32(ev_set + 4, 2);
++	mini_acm_wr32(ev_set + 8, 4);
++	mini_acm_wr32(ev_set + 44, 0x01020304u);
++	rlen = build_cmd(req, kACMCmdSetEnvVar, ev_set, sizeof(ev_set));
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++
++	rlen = build_cmd(req, kACMCmdGetEnvVar, ev_get, 4);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 4 && mini_acm_rd32(resp) == 0x01020304u);
++
++	/* 6. SEPControl ratchetStatusWithConfig {1, 2, 0} -> 4 + 0x14B bytes */
++	uint8_t sep_in[16 + 4 + 4 + 12];
++	memset(sep_in, 0, sizeof(sep_in));
++	memcpy(sep_in, h1, 16);
++	mini_acm_wr32(sep_in + 16, 0);  /* 0 params */
++	mini_acm_wr32(sep_in + 20, 12); /* data_len */
++	mini_acm_wr32(sep_in + 24, 1);  /* op */
++	mini_acm_wr32(sep_in + 28, 2);  /* sub */
++	mini_acm_wr32(sep_in + 32, 0);  /* flags */
++	rlen = build_cmd(req, kACMCmdSEPControl, sep_in, sizeof(sep_in));
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 4 + kACMRatchetResponseSize);
++	assert(mini_acm_rd32(resp) == kACMRatchetResponseSize);
++	assert(mini_acm_rd32(resp + 4 + 0x100) == 0);
++	assert(resp[4 + 0x100 + 0x4A] == 3);
++
++	/* 7. No-passcode policy verification: empty passphrase + BiometricRatchetAuthentication */
++	uint8_t add_buf[256];
++	size_t add_len = build_add_passphrase(add_buf, h1, 0, "", kACMScopeContext);
++	rlen = build_cmd(req, kACMCmdAddCredential, add_buf, add_len);
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++
++	uint8_t ver_buf[256];
++	size_t ver_len = build_verify_policy(ver_buf, h1, "BiometricRatchetAuthentication", 0, 0);
++	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 24);
++	assert(mini_acm_rd32(resp + 0) == 1); /* satisfied */
++	assert(mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
++	assert(mini_acm_rd32(resp + 8) == kACMReqStateSatisfied);
++	assert(mini_acm_rd32(resp + 16) == 4);
++
++	/* Biometry-only must remain unsatisfied on K90 */
++	ver_len = build_verify_policy(ver_buf, h1, "DeviceOwnerAuthenticationWithBiometrics", 1, 0);
++	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 4 + 16 + 221);
++	assert(mini_acm_rd32(resp + 0) == 0);
++	assert(mini_acm_rd32(resp + 4) == kACMReqBiometryMatched);
++
++	/* 8. Passcode configured: wrong fails, right succeeds, lookup works */
++	env.has_passcode = true;
++	env.passcode = "123456";
++
++	ver_len = build_verify_policy(ver_buf, h1, "DeviceOwnerAuthentication", 0, 0);
++	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && mini_acm_rd32(resp + 0) == 0);
++
++	add_len = build_add_passphrase(add_buf, h1, 0, "123456", kACMScopeContext);
++	rlen = build_cmd(req, kACMCmdReplacePassphrase, add_buf, add_len);
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++
++	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
++	olen = sizeof(resp);
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && mini_acm_rd32(resp + 0) == 1);
++
++	uint8_t looked[32];
++	size_t lsz = sizeof(looked);
++	assert(mini_acm_lookup_passphrase(&st, h1, 0, looked, &lsz));
++	assert(lsz == 6 && memcmp(looked, "123456", 6) == 0);
++
++	/* 8b. VerifyAclConstraint (cmd 11) and VerifyAclConstraintForOp (cmd 32) */
++	{
++		uint8_t acl11[16 + 4 + 2 + 1 + 4 + 4];
++		memset(acl11, 0, sizeof(acl11));
++		memcpy(acl11, h1, 16);
++		mini_acm_wr32(acl11 + 16, 2);
++		acl11[20] = 0x31; acl11[21] = 0x00;
++		acl11[22] = 0; /* preflight */
++		mini_acm_wr32(acl11 + 23, 0); /* purpose */
++		mini_acm_wr32(acl11 + 27, 0); /* params count */
++		rlen = build_cmd(req, kACMCmdVerifyAclConstraint, acl11, sizeof(acl11));
++		olen = sizeof(resp);
++		rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++		assert(rc == 0 && olen == 24 && mini_acm_rd32(resp) == 1);
++
++		uint8_t acl32[16 + 4 + 1 + 4 + 4 + 1 + 4 + 4]; /* 38 bytes payload, matching live coreauthd log */
++		memset(acl32, 0, sizeof(acl32));
++		memcpy(acl32, h1, 16);
++		mini_acm_wr32(acl32 + 16, 1);
++		acl32[20] = 0x01;
++		mini_acm_wr32(acl32 + 21, 4);
++		memcpy(acl32 + 25, "dacl", 4);
++		acl32[29] = 0; /* preflight */
++		mini_acm_wr32(acl32 + 30, 0);
++		mini_acm_wr32(acl32 + 34, 0);
++		rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, sizeof(acl32));
++		olen = sizeof(resp);
++		rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++		assert(rc == 0 && olen == 24 && mini_acm_rd32(resp) == 1);
++
++		/* Null handle on passcode-configured device must return unsatisfied (0) */
++		memset(acl32, 0, 16);
++		rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, sizeof(acl32));
++		olen = sizeof(resp);
++		rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++		assert(rc == 0 && olen == 24 && mini_acm_rd32(resp) == 0);
++	}
++
++	/* 9. Context SetData / GetData (flags=1 size probe + flags=0 read) / CopyData */
++	uint8_t sd[24 + 5 + 4];
++	memset(sd, 0, sizeof(sd));
++	memcpy(sd, h1, 16);
++	mini_acm_wr32(sd + 16, 42);
++	mini_acm_wr32(sd + 20, 5);
++	memcpy(sd + 24, "hello", 5);
++	mini_acm_wr32(sd + 29, 0);
++	rlen = build_cmd(req, kACMCmdSetData, sd, sizeof(sd));
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++
++	uint8_t gd[21 + 4];
++	memset(gd, 0, sizeof(gd));
++	memcpy(gd, h1, 16);
++	mini_acm_wr32(gd + 16, 42);
++	gd[20] = 1; /* query length */
++	rlen = build_cmd(req, kACMCmdGetData, gd, sizeof(gd));
++	olen = 4;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 4 && mini_acm_rd32(resp) == 5);
++
++	gd[20] = 0; /* fetch data */
++	rlen = build_cmd(req, kACMCmdGetData, gd, sizeof(gd));
++	olen = 5;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
++	assert(rc == 0 && olen == 5 && memcmp(resp, "hello", 5) == 0);
++
++	/* 9b. SetData(type=7) fallback lookup for profiled / MC new passcode flow */
++	{
++		uint8_t h2[16];
++		rlen = build_cmd(req, kACMCmdContextCreateV2, NULL, 0);
++		olen = sizeof(resp);
++		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0 && olen == 21);
++		memcpy(h2, resp, 16);
++
++		uint8_t sd7[24 + 4 + 4];
++		memset(sd7, 0, sizeof(sd7));
++		memcpy(sd7, h2, 16);
++		mini_acm_wr32(sd7 + 16, kACMDataTypePassphrase);
++		mini_acm_wr32(sd7 + 20, 4);
++		memcpy(sd7 + 24, "test", 4);
++		mini_acm_wr32(sd7 + 28, 0);
++		rlen = build_cmd(req, kACMCmdSetData, sd7, sizeof(sd7));
++		olen = 0;
++		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen) == 0);
++
++		uint8_t outp[32];
++		size_t outlen = sizeof(outp);
++		assert(mini_acm_lookup_passphrase(&st, h2, 0xFFFFFFFFu, outp, &outlen));
++		assert(outlen == 4 && memcmp(outp, "test", 4) == 0);
++	}
++
++	rlen = build_cmd(req, kACMCmdContextCreateV2, NULL, 0);
++	for (size_t index = 3; index < kACMMaxContexts; index++) {
++		olen = sizeof(resp);
++		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
++	}
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNoMem);
++	memcpy(seedRequest, h1, sizeof(h1));
++	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
++	olen = sizeof(resp);
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
++	assert(olen == sizeof(firstSeed) && memcmp(firstSeed, resp, olen) == 0);
++
++	/* 10. Refcount delete: first delete keeps context alive, second removes it */
++	rlen = build_cmd(req, kACMCmdContextDelete, h1, 16);
++	olen = 0;
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++	assert(mini_acm_find_ctx(&st, h1) != NULL);
++
++	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
++	assert(rc == 0);
++	assert(mini_acm_find_ctx(&st, h1) == NULL);
++
++	memcpy(seedRequest, h1, sizeof(h1));
++	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
++	olen = sizeof(resp);
++	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNotFound);
++
++	printf("test-mini-acm: all assertions passed\n");
++	return 0;
++}
++'''
++
++
++def main():
++    with tempfile.TemporaryDirectory(prefix="mini-acm-test-") as td:
++        src = os.path.join(td, "test.cpp")
++        exe = os.path.join(td, "test")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write(HARNESS)
++        subprocess.check_call(
++            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
++        )
++        subprocess.check_call([exe])
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/tests/test-mini-aks.py b/tools/tests/test-mini-aks.py
+new file mode 100644
+index 0000000..7d81e3d
+--- /dev/null
++++ b/tools/tests/test-mini-aks.py
+@@ -0,0 +1,218 @@
++#!/usr/bin/env python3
++"""Host unit tests for MiniAppleKeyStoreCore.h."""
++
++import os
++import hashlib
++import subprocess
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++INC_DIR = os.path.join(ROOT, "xnu", "files", "iokit", "Kernel")
++
++HARNESS = r'''
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "MiniAppleKeyStoreCore.h"
++
++static uint8_t gRngSeed = 1;
++static void test_rng(void * ctx, uint8_t * buf, size_t len) {
++	(void)ctx;
++	for (size_t i = 0; i < len; i++) {
++		buf[i] = gRngSeed++;
++	}
++}
++
++static const MiniAKSCallbacks kCB = { .fill_random = test_rng };
++
++static bool hex_eq(const uint8_t * buf, const char * hex) {
++	size_t n = strlen(hex) / 2;
++	for (size_t i = 0; i < n; i++) {
++		unsigned int v = 0;
++		sscanf(hex + i * 2, "%2x", &v);
++		if (buf[i] != (uint8_t)v) return false;
++	}
++	return true;
++}
++
++static uint64_t find_der_val(const uint8_t * der, size_t len, const char * target) {
++	assert(len >= 2 && der[0] == 0x31);
++	size_t off = 1, set_len = 0;
++	assert(mini_aks_der_read_len(der, len, &off, &set_len));
++	size_t end = off + set_len;
++	size_t tlen = strlen(target);
++	while (off < end) {
++		assert(der[off++] == 0x30);
++		size_t slen = 0;
++		assert(mini_aks_der_read_len(der, end, &off, &slen));
++		size_t send = off + slen;
++		assert(der[off++] == 0x0c);
++		size_t klen = 0;
++		assert(mini_aks_der_read_len(der, send, &off, &klen));
++		const char * key = (const char *)(der + off);
++		off += klen;
++		assert(der[off++] == 0x02);
++		size_t vlen = 0;
++		assert(mini_aks_der_read_len(der, send, &off, &vlen));
++		uint64_t val = 0;
++		for (size_t i = 0; i < vlen; i++) val = (val << 8) | der[off + i];
++		if (klen == tlen && memcmp(key, target, tlen) == 0) return val;
++		off = send;
++	}
++	assert(!"key not found");
++	return 0;
++}
++
++int main(void) {
++	/* 1. SHA-256 ("abc") RFC 6234 vector */
++	uint8_t h[32];
++	mini_aks_sha256((const uint8_t *)"abc", 3, h);
++	assert(hex_eq(h, "@SHA256_ABC@"));
++
++	/* 2. PBKDF2-HMAC-SHA256 RFC 6070 / OpenSSL test vector: password="password", salt="salt", c=2 */
++	mini_aks_pbkdf2_sha256((const uint8_t *)"password", 8, (const uint8_t *)"salt", 4, 2, h);
++	assert(hex_eq(h, "@PBKDF2_VEC@"));
++
++	/* 3. keybagd --init first-boot handshake (no systembag.kb on disk) */
++	MiniAKSState st;
++	mini_aks_init(&st);
++	int32_t handle = -1;
++	/* 1st call from keybagd -> NotFound so keybagd tries filesystem */
++	assert(mini_aks_get_system(&st, true, &handle) == kMiniAKSReturnNotFound);
++	/* 2nd call from keybagd (after file missing) -> lazy default bag, NO reboot! */
++	assert(mini_aks_get_system(&st, true, &handle) == kMiniAKSReturnSuccess && handle == 0);
++	assert(st.sys_loaded && !st.bags[0].has_passcode);
++	assert(mini_aks_compute_state_flags(&st.bags[0], 100) == 0x6);
++	assert(mini_aks_compute_lock_state(&st.bags[0], 100) == kMiniAKSLockDisabled);
++
++	/* 4. Two-phase set passcode: "" -> "123456" */
++	int32_t temp = -1;
++	assert(mini_aks_change_secret(&st, 0, NULL, 0, (const uint8_t *)"123456", 6, 100, &kCB, NULL, &temp) == 0);
++	assert(temp >= 1);
++	uint8_t saved[512];
++	size_t saved_len = sizeof(saved);
++	assert(mini_aks_save_bag(&st, temp, saved, &saved_len) == 0 && saved_len == kMiniAKSBagBlobSize);
++	bool changed = false;
++	assert(mini_aks_set_system(&st, temp, 0, (const uint8_t *)"123456", 6, &changed) == 0 && changed);
++	assert(mini_aks_unload_bag(&st, temp) == 0);
++	assert(st.bags[0].has_passcode && !st.bags[0].locked && st.bags[0].unlocked_since_boot);
++	assert(mini_aks_compute_state_flags(&st.bags[0], 100) == kMiniAKSStateBeenUnlocked);
++	assert(mini_aks_compute_lock_state(&st.bags[0], 100) == kMiniAKSLockUnlocked);
++
++	/* 5. Lock, wrong passcode counter + backoff, then correct unlock */
++	assert(mini_aks_lock_device(&st, 0, true, 105, &changed) == 0 && changed);
++	assert(mini_aks_compute_state_flags(&st.bags[0], 105) == (kMiniAKSStateLocked | kMiniAKSStateBeenUnlocked));
++	assert(mini_aks_compute_lock_state(&st.bags[0], 105) == kMiniAKSLockLocked);
++
++	for (int i = 1; i <= 4; i++) {
++		assert(mini_aks_unlock_device(&st, 0, (const uint8_t *)"000000", 6, 110, &changed) == kMiniAKSReturnBadPassword);
++		assert(st.bags[0].failed_attempts == (uint32_t)i);
++		assert(mini_aks_backoff_remaining(&st.bags[0], 110) == 0);
++	}
++	/* 5th failure triggers 60s backoff */
++	assert(mini_aks_unlock_device(&st, 0, (const uint8_t *)"000000", 6, 110, &changed) == kMiniAKSReturnBadPassword);
++	assert(st.bags[0].failed_attempts == 5);
++	assert(mini_aks_backoff_remaining(&st.bags[0], 110) == 60);
++	/* During backoff, even correct passcode returns Busy */
++	assert(mini_aks_unlock_device(&st, 0, (const uint8_t *)"123456", 6, 130, &changed) == kMiniAKSReturnBusy);
++	/* Check multi-byte DER device state encoding (backoff=40, sfa=5, sls=1) */
++	uint8_t der[256];
++	size_t der_len = mini_aks_encode_device_state(&st.bags[0], 130, der, sizeof(der));
++	assert(der_len > 0);
++	assert(find_der_val(der, der_len, "sb") == 40);
++	assert(find_der_val(der, der_len, "sfa") == 5);
++	assert(find_der_val(der, der_len, "sls") == kMiniAKSLockLocked);
++	/* After backoff expires (170), correct passcode unlocks and clears attempts */
++	assert(mini_aks_unlock_device(&st, 0, (const uint8_t *)"123456", 6, 170, &changed) == 0 && changed);
++	assert(!st.bags[0].locked && st.bags[0].failed_attempts == 0);
++
++	/* 6. Reboot persistence: fresh kernel state loads saved blob via keybagd --init */
++	MiniAKSState boot2;
++	mini_aks_init(&boot2);
++	assert(mini_aks_get_system(&boot2, true, &handle) == kMiniAKSReturnNotFound);
++	int32_t loaded = -1;
++	assert(mini_aks_load_bag(&boot2, saved, saved_len, &loaded) == 0 && loaded >= 1);
++	assert(mini_aks_set_system(&boot2, loaded, 0, NULL, 0, &changed) == 0);
++	assert(mini_aks_unload_bag(&boot2, loaded) == 0);
++	/* Second aks_get_system(0) returns 0, bag is locked BFU (ss = 0x01, sls = 1) */
++	assert(mini_aks_get_system(&boot2, true, &handle) == 0 && handle == 0);
++	assert(mini_aks_compute_state_flags(&boot2.bags[0], 10) == kMiniAKSStateLocked);
++	assert(mini_aks_compute_lock_state(&boot2.bags[0], 10) == kMiniAKSLockLocked);
++	assert(mini_aks_verify_password(&boot2, 0, (const uint8_t *)"123456", 6, 11) == 0);
++	assert(mini_aks_compute_state_flags(&boot2.bags[0], 11) == kMiniAKSStateLocked);
++	assert(mini_aks_compute_lock_state(&boot2.bags[0], 11) == kMiniAKSLockLocked);
++	/* Corrupt blob rejected */
++	saved[20] ^= 0xff;
++	assert(mini_aks_load_bag(&boot2, saved, saved_len, &loaded) == kMiniAKSReturnBadArgument);
++	/* Unlock BFU with saved passcode -> transitions to unlocked_since_boot = true */
++	assert(mini_aks_unlock_device(&boot2, 0, (const uint8_t *)"123456", 6, 15, &changed) == 0 && changed);
++	assert(mini_aks_compute_state_flags(&boot2.bags[0], 15) == kMiniAKSStateBeenUnlocked);
++	assert(mini_aks_lock_device(&boot2, 0, false, 16, &changed) == 0 && changed);
++	assert(mini_aks_compute_lock_state(&boot2.bags[0], 16) == kMiniAKSLockLocked);
++	assert(mini_aks_lock_device(&boot2, 0, false, 17, &changed) == 0 && !changed);
++	assert(mini_aks_unlock_device(&boot2, 0, NULL, 0, 18, &changed) == kMiniAKSReturnBadPassword && !changed);
++	assert(mini_aks_compute_lock_state(&boot2.bags[0], 18) == kMiniAKSLockLocked);
++	assert(mini_aks_unlock_device(&boot2, 0, (const uint8_t *)"123456", 6, 19, &changed) == 0 && changed);
++
++	/* 7. Change passcode ("123456" -> "654321") and then remove ("654321" -> "") */
++	assert(mini_aks_change_secret(&boot2, 0, (const uint8_t *)"wrong", 5, (const uint8_t *)"654321", 6, 20, &kCB, NULL, &temp) == kMiniAKSReturnBadPassword);
++	assert(mini_aks_change_secret(&boot2, 0, (const uint8_t *)"123456", 6, (const uint8_t *)"654321", 6, 20, &kCB, NULL, &temp) == 0);
++	assert(mini_aks_set_system(&boot2, temp, 0, (const uint8_t *)"654321", 6, &changed) == 0);
++	assert(mini_aks_unload_bag(&boot2, temp) == 0);
++	assert(mini_aks_verify_password(&boot2, 0, (const uint8_t *)"654321", 6, 25) == 0);
++	assert(mini_aks_change_secret(&boot2, 0, (const uint8_t *)"654321", 6, NULL, 0, 30, &kCB, NULL, &temp) == 0);
++	assert(mini_aks_set_system(&boot2, temp, 0, NULL, 0, &changed) == 0);
++	assert(mini_aks_unload_bag(&boot2, temp) == 0);
++	assert(!boot2.bags[0].has_passcode && mini_aks_compute_lock_state(&boot2.bags[0], 30) == kMiniAKSLockDisabled);
++
++	/* 8. Configuration DER roundtrip with >127 values (gp=300, bd=600, mua=6) */
++	MiniAKSBag cfg = boot2.bags[0];
++	cfg.backoff_delay = 600;
++	cfg.grace_period = 300;
++	cfg.max_unlock_attempts = 6;
++	size_t clen = mini_aks_encode_configuration(&cfg, der, sizeof(der));
++	assert(clen > 0);
++	assert(mini_aks_apply_config_der(&boot2.bags[0], der, clen));
++	assert(boot2.bags[0].backoff_delay == 600 && boot2.bags[0].grace_period == 300 && boot2.bags[0].max_unlock_attempts == 6);
++
++	/* 9. Packed buffer unpack for aks_verify_password_with_opts */
++	uint8_t packed[4 + 4 + 8 + 4];
++	memset(packed, 0, sizeof(packed));
++	mini_aks_wr32le(packed + 0, 2);
++	mini_aks_wr32le(packed + 4, 6);
++	memcpy(packed + 8, "654321", 6);
++	const uint8_t * sec = NULL;
++	size_t slen = 0;
++	assert(mini_aks_unpack_verify_buf(packed, sizeof(packed), &sec, &slen));
++	assert(slen == 6 && memcmp(sec, "654321", 6) == 0);
++	const uint8_t *handleBytes = NULL;
++	size_t handleLen = 0;
++	assert(!mini_aks_unpack_verify_buf(packed, sizeof(packed) - 1, &sec, &slen, &handleBytes, &handleLen));
++	mini_aks_wr32le(packed + 16, 16);
++	assert(!mini_aks_unpack_verify_buf(packed, sizeof(packed), &sec, &slen, &handleBytes, &handleLen));
++
++	printf("test-mini-aks: all assertions passed\n");
++	return 0;
++}
++'''
++
++
++def main():
++    sha_abc = hashlib.sha256(b"abc").hexdigest()
++    pbkdf2_vec = hashlib.pbkdf2_hmac("sha256", b"password", b"salt", 2, dklen=32).hex()
++    code = HARNESS.replace("@SHA256_ABC@", sha_abc).replace("@PBKDF2_VEC@", pbkdf2_vec)
++    with tempfile.TemporaryDirectory(prefix="mini-aks-test-") as td:
++        src = os.path.join(td, "test.cpp")
++        exe = os.path.join(td, "test")
++        with open(src, "w", encoding="utf-8") as f:
++            f.write(code)
++        subprocess.check_call(
++            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
++        )
++        subprocess.check_call([exe])
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/xnu/files/iokit/Kernel/GenericARMPE.cpp b/xnu/files/iokit/Kernel/GenericARMPE.cpp
+index 48f362b..514fac0 100644
+--- a/xnu/files/iokit/Kernel/GenericARMPE.cpp
++++ b/xnu/files/iokit/Kernel/GenericARMPE.cpp
+@@ -253,6 +253,32 @@ publishHapticsNode(IORegistryEntry * dtRoot)
+ 	OSSafeReleaseNULL(existing);
+ }
+ 
++static void
++publishDefaultsNode(IORegistryEntry * dtRoot)
++{
++	IORegistryEntry * defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
++
++	if (defaults == NULL && dtRoot != NULL) {
++		defaults = new IORegistryEntry;
++		if (defaults != NULL && defaults->init()) {
++			defaults->setName("defaults", gIODTPlane);
++			defaults->setName("defaults");
++			defaults->attachToParent(dtRoot, gIODTPlane);
++		} else {
++			OSSafeReleaseNULL(defaults);
++		}
++	}
++	if (defaults != NULL && defaults->getProperty("no-effaceable-storage") == NULL) {
++		static const uint32_t kOne = 1;
++		OSData * flag = OSData::withBytes(&kOne, sizeof(kOne));
++		if (flag != NULL) {
++			defaults->setProperty("no-effaceable-storage", flag);
++			flag->release();
++		}
++	}
++	OSSafeReleaseNULL(defaults);
++}
++
+ bool
+ GenericARMPE::start(IOService * provider)
+ {
+@@ -340,6 +366,7 @@ GenericARMPE::start(IOService * provider)
+ 
+ 	publishWifiAddress();
+ 	publishHapticsNode(provider);
++	publishDefaultsNode(provider);
+ 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
+ 	registerService();
+ 
+@@ -349,6 +376,7 @@ GenericARMPE::start(IOService * provider)
+ 	MiniIOMobileFramebufferStart(this);
+ 	MiniAppleARMBacklightStart(this);
+ 	MiniAppleKeyStoreStart();
++	MiniAppleCredentialManagerStart();
+ 	MiniIONetworkStackStart();
+ 	return true;
+ }
+diff --git a/xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp b/xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp
+new file mode 100644
+index 0000000..60d3510
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp
+@@ -0,0 +1,337 @@
++/*
++ * MiniAppleCredentialManager: IOKit AppleCredentialManager service and
++ * user client implementing ACMLib's selector-0 'DRCS' v2 serialized command
++ * channel for LocalAuthenticationCore and coreauthd.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++
++#include "MiniDrivers.h"
++#include "MiniAppleCredentialManagerCore.h"
++
++extern "C" void read_random(void * buffer, unsigned int numBytes);
++
++#define kACMMaxWireBytes 16384u
++
++static IOLock *        gACMLock;
++static MiniACMState *  gACMState;
++static uint64_t        gACMUnknownLogged[4];
++
++static bool
++acmHasPasscode(void * ctx __unused)
++{
++	return MiniAppleKeyStoreHasPasscode();
++}
++
++static bool
++acmVerifyPasscode(void * ctx __unused, const uint8_t * secret, size_t len)
++{
++	return MiniAppleKeyStoreVerifyPasscode(secret, len);
++}
++
++static void
++acmFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
++{
++	read_random(buf, (unsigned int)len);
++}
++
++static void
++acmLogUnknown(void * ctx __unused, uint8_t cmd_id, uint32_t sub_code, size_t in_len)
++{
++	if (!(gACMUnknownLogged[cmd_id / 64] & (1ULL << (cmd_id % 64)))) {
++		char procname[32] = "?";
++
++		gACMUnknownLogged[cmd_id / 64] |= 1ULL << (cmd_id % 64);
++		proc_selfname(procname, sizeof(procname));
++		IOLog("MiniAppleCredentialManager: %s[%d] unhandled cmd=%u sub=0x%x in_len=%zu\n",
++		    procname, proc_selfpid(), cmd_id, sub_code, in_len);
++	}
++}
++
++static const MiniACMCallbacks gACMCallbacks = {
++	.has_passcode = acmHasPasscode,
++	.verify_passcode = acmVerifyPasscode,
++	.fill_random = acmFillRandom,
++	.log_unknown = acmLogUnknown,
++};
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++class AppleCredentialManager : public IOService
++{
++	OSDeclareDefaultStructors(AppleCredentialManager);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleCredentialManager, IOService);
++
++bool
++AppleCredentialManager::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleCredentialManagerUserClient");
++	setName("AppleCredentialManager");
++	registerService();
++	return true;
++}
++
++class AppleCredentialManagerUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(AppleCredentialManagerUserClient);
++
++	static IOReturn readInput(IOExternalMethodArguments * args,
++	    uint8_t * stackBuf, size_t stackCap,
++	    const uint8_t ** outPtr, uint8_t ** outHeap, size_t * outLen);
++	static IOReturn writeOutput(IOExternalMethodArguments * args,
++	    const uint8_t * bytes, size_t length);
++
++public:
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleCredentialManagerUserClient, IOUserClient);
++
++IOReturn
++AppleCredentialManagerUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleCredentialManagerUserClient::readInput(IOExternalMethodArguments * args,
++    uint8_t * stackBuf, size_t stackCap,
++    const uint8_t ** outPtr, uint8_t ** outHeap, size_t * outLen)
++{
++	*outPtr = NULL;
++	*outHeap = NULL;
++	*outLen = 0;
++
++	if (args->structureInputDescriptor != NULL) {
++		IOMemoryDescriptor * desc = args->structureInputDescriptor;
++		size_t len = (size_t)desc->getLength();
++		if (len == 0 || len > kACMMaxWireBytes) {
++			return (IOReturn)kACMStatusInvalidParam;
++		}
++		uint8_t * dst = stackBuf;
++		if (len > stackCap) {
++			dst = (uint8_t *)IOMallocData(len);
++			if (dst == NULL) {
++				return (IOReturn)kACMStatusNoMem;
++			}
++			*outHeap = dst;
++			*outLen = len;
++		}
++		IOReturn ret = desc->prepare();
++		if (ret != kIOReturnSuccess) {
++			return (IOReturn)kACMStatusCommError;
++		}
++		desc->readBytes(0, dst, len);
++		desc->complete();
++		*outPtr = dst;
++		*outLen = len;
++		return kIOReturnSuccess;
++	}
++
++	if (args->structureInput == NULL || args->structureInputSize == 0 ||
++	    args->structureInputSize > kACMMaxWireBytes) {
++		return (IOReturn)kACMStatusInvalidParam;
++	}
++	*outPtr = (const uint8_t *)args->structureInput;
++	*outLen = args->structureInputSize;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleCredentialManagerUserClient::writeOutput(IOExternalMethodArguments * args,
++    const uint8_t * bytes, size_t length)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		IOMemoryDescriptor * desc = args->structureOutputDescriptor;
++		if (desc->getLength() < length) {
++			return (IOReturn)kACMStatusBufferTooSmall;
++		}
++		if (length > 0) {
++			IOReturn ret = desc->prepare();
++			if (ret != kIOReturnSuccess) {
++				return (IOReturn)kACMStatusCommError;
++			}
++			desc->writeBytes(0, bytes, length);
++			desc->complete();
++		}
++		args->structureOutputDescriptorSize = (uint32_t)length;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL) {
++		if (length == 0) {
++			args->structureOutputSize = 0;
++			return kIOReturnSuccess;
++		}
++		return (IOReturn)kACMStatusBufferTooSmall;
++	}
++	if (args->structureOutputSize < length) {
++		return (IOReturn)kACMStatusBufferTooSmall;
++	}
++	if (length > 0) {
++		memcpy(args->structureOutput, bytes, length);
++	}
++	args->structureOutputSize = (uint32_t)length;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++    IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
++{
++	if (selector != 0 || args == NULL) {
++		return kIOReturnUnsupported;
++	}
++	if (gACMLock == NULL || gACMState == NULL) {
++		return (IOReturn)kACMStatusCommError;
++	}
++
++	uint8_t inStack[512];
++	const uint8_t * inPtr = NULL;
++	uint8_t * inHeap = NULL;
++	size_t inLen = 0;
++
++	IOReturn ioRet = readInput(args, inStack, sizeof(inStack), &inPtr, &inHeap, &inLen);
++	if (ioRet != kIOReturnSuccess) {
++		if (inHeap != NULL) {
++			mini_acm_zero(inHeap, inLen);
++			IOFreeData(inHeap, inLen);
++		}
++		return ioRet;
++	}
++
++	size_t outCap = 0;
++	if (args->structureOutputDescriptor != NULL) {
++		outCap = (size_t)args->structureOutputDescriptor->getLength();
++	} else if (args->structureOutput != NULL) {
++		outCap = args->structureOutputSize;
++	}
++	if (outCap > kACMMaxWireBytes) {
++		outCap = kACMMaxWireBytes;
++	}
++
++	uint8_t outStack[512];
++	uint8_t * outBuf = NULL;
++	uint8_t * outHeap = NULL;
++	size_t outAllocLen = 0;
++	if (outCap > 0) {
++		if (outCap <= sizeof(outStack)) {
++			outBuf = outStack;
++		} else {
++			outHeap = (uint8_t *)IOMallocData(outCap);
++			if (outHeap == NULL) {
++				if (inHeap != NULL) {
++					mini_acm_zero(inHeap, inLen);
++					IOFreeData(inHeap, inLen);
++				}
++				return (IOReturn)kACMStatusNoMem;
++			}
++			outBuf = outHeap;
++			outAllocLen = outCap;
++		}
++	}
++
++	size_t outLen = outCap;
++	IOLockLock(gACMLock);
++	int32_t status = mini_acm_dispatch(gACMState, &gACMCallbacks, NULL,
++	    inPtr, inLen, outBuf, &outLen);
++	IOLockUnlock(gACMLock);
++
++	IOReturn finalRet = (IOReturn)status;
++	if (status == kACMStatusSuccess) {
++		IOReturn wr = writeOutput(args, outBuf, outLen);
++		if (wr != kIOReturnSuccess) {
++			finalRet = wr;
++		}
++	}
++
++	if (inHeap != NULL) {
++		mini_acm_zero(inHeap, inLen);
++		IOFreeData(inHeap, inLen);
++	}
++	if (outHeap != NULL) {
++		mini_acm_zero(outHeap, outAllocLen);
++		IOFreeData(outHeap, outAllocLen);
++	}
++	mini_acm_zero(inStack, sizeof(inStack));
++	mini_acm_zero(outStack, sizeof(outStack));
++	return finalRet;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++bool
++MiniAppleCredentialManagerLookupPassphrase(const uint8_t handle[16],
++    uint32_t purpose, uint8_t * outBuf, size_t * ioLen)
++{
++	if (gACMLock == NULL || gACMState == NULL) {
++		return false;
++	}
++	IOLockLock(gACMLock);
++	bool ok = mini_acm_lookup_passphrase(gACMState, handle, purpose, outBuf, ioLen);
++	IOLockUnlock(gACMLock);
++	return ok;
++}
++
++bool
++MiniAppleCredentialManagerStashPassphrase(const uint8_t handle[16],
++    uint32_t purpose, const uint8_t * secret, size_t len)
++{
++	if (gACMLock == NULL || gACMState == NULL) {
++		return false;
++	}
++	IOLockLock(gACMLock);
++	bool ok = mini_acm_stash_passphrase(gACMState, handle, purpose, secret, len);
++	IOLockUnlock(gACMLock);
++	return ok;
++}
++
++void
++MiniAppleCredentialManagerStart(void)
++{
++	if (gACMLock == NULL) {
++		gACMLock = IOLockAlloc();
++	}
++	if (gACMState == NULL) {
++		gACMState = (MiniACMState *)IOMallocData(sizeof(MiniACMState));
++		if (gACMState != NULL) {
++			mini_acm_init(gACMState);
++		}
++	}
++	if (gACMLock == NULL || gACMState == NULL) {
++		IOLog("MiniAppleCredentialManager: failed to allocate state\n");
++		return;
++	}
++
++	IOService * resources = IOService::getResourceService();
++	AppleCredentialManager * acm = OSTypeAlloc(AppleCredentialManager);
++
++	if (resources == NULL || acm == NULL || !acm->init() || !acm->attach(resources)) {
++		OSSafeReleaseNULL(acm);
++		IOLog("MiniAppleCredentialManager: cannot create the service\n");
++		return;
++	}
++	if (!acm->start(resources)) {
++		acm->detach(resources);
++	}
++	acm->release();
++}
+diff --git a/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h b/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
+new file mode 100644
+index 0000000..3b49300
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/MiniAppleCredentialManagerCore.h
+@@ -0,0 +1,1170 @@
++/*
++ * MiniAppleCredentialManagerCore.h: pure C++ implementation of the ACMLib
++ * serialized command protocol ('DRCS' v2) used by LocalAuthenticationCore
++ * and coreauthd over IOConnectCallStructMethod(selector = 0).
++ *
++ * Kept free of IOKit headers so host unit tests compile and verify every
++ * wire command directly against the iOS 26.6.2 (23G90) ACMLib contract.
++ */
++#ifndef _IOKIT_MINIAPPLECREDENTIALMANAGERCORE_H
++#define _IOKIT_MINIAPPLECREDENTIALMANAGERCORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum {
++	kACMStatusSuccess         = 0,
++	kACMStatusInvalidParam    = -3,
++	kACMStatusNoMem           = -4,
++	kACMStatusCommError       = -5,
++	kACMStatusNotFound        = -7,
++	kACMStatusAccessDenied    = -14,
++	kACMStatusInvalidState    = -15,
++	kACMStatusBufferTooSmall  = -20,
++};
++
++enum {
++	kACMMagicDRCS             = 0x53435244u, /* 'DRCS' */
++	kACMProtocolVersion       = 2u,
++};
++
++enum {
++	kACMCmdContextCreate            = 1,
++	kACMCmdContextDelete            = 2,
++	kACMCmdVerifyPolicy             = 3,
++	kACMCmdContainsCredType         = 4,
++	kACMCmdAddCredential            = 5,
++	kACMCmdRemoveCredsByType        = 9,
++	kACMCmdVerifyAclConstraint      = 11,
++	kACMCmdContainsPassphrase       = 13,
++	kACMCmdReplacePassphrase        = 15,
++	kACMCmdRemovePassphrasePurpose  = 16,
++	kACMCmdCreateWithExtFormLegacy  = 18,
++	kACMCmdGetExtForm               = 19,
++	kACMCmdGetEnvVar                = 25,
++	kACMCmdKernelControl            = 26,
++	kACMCmdPing29                   = 29,
++	kACMCmdVerifyAclConstraintForOp = 32,
++	kACMCmdContextCreateV2          = 36,
++	kACMCmdCreateWithExtFormV2      = 37,
++	kACMCmdSetData                  = 40,
++	kACMCmdGetData                  = 41,
++	kACMCmdSetEnvVar                = 44,
++	kACMCmdGetInfo                  = 46,
++	kACMCmdPing47                   = 47,
++	kACMCmdSEPControl               = 51,
++	kACMCmdContextCreateV2Flags     = 52,
++	kACMCmdCopyData                 = 53,
++};
++
++enum {
++	kACMCredTypePassphrase          = 2,
++	kACMScopeContext                = 1,
++	kACMScopeGlobal                 = 2,
++};
++
++enum {
++	kACMReqPasscodeValidated        = 1,
++	kACMReqPassphraseEntered        = 2,
++	kACMReqBiometryMatched          = 3,
++	kACMReqStateUnsatisfied         = 1,
++	kACMReqStateSatisfied           = 2,
++};
++
++enum {
++	kACMHandleSize                  = 16,
++	kACMMaxContexts                 = 64,
++	kACMMaxCredsPerCtx              = 8,
++	kACMMaxGlobalCreds              = 16,
++	kACMMaxPassphraseLen            = 128,
++	kACMMaxDataSlots                = 32,
++	kACMMaxDataBytes                = 0x0E00, /* LibCall_ACMContextSetData limit */
++	kACMMaxEnvVars                  = 32,
++	kACMMaxEnvVarBytes              = 2048,   /* var 36 allocates 2048B in ACMLib */
++	kACMDataTypeEncodingSeed        = 13u,
++	kACMDataTypePassphrase          = 7u,     /* profiled/MC ACMContextSetData new/old passcode */
++	kACMRatchetResponseSize         = 0x014B, /* 331 bytes: 56B config + [0x100..0x14B) 75B status */
++};
++
++struct MiniACMCredential {
++	bool     in_use;
++	uint32_t type;
++	uint32_t purpose;
++	uint32_t scope;
++	uint32_t data_len;
++	uint8_t  data[kACMMaxPassphraseLen];
++};
++
++struct MiniACMContext {
++	bool              in_use;
++	uint8_t           handle[kACMHandleSize];
++	uint32_t          cs_id;
++	uint32_t          refcount;
++	uint8_t           encoding_seed[32];
++	MiniACMCredential creds[kACMMaxCredsPerCtx];
++};
++
++struct MiniACMDataSlot {
++	bool     in_use;
++	uint32_t ctx_cs_id;
++	uint32_t data_type;
++	uint32_t data_len;
++	uint8_t  data[kACMMaxDataBytes];
++};
++
++struct MiniACMEnvVar {
++	bool     in_use;
++	uint32_t var_id;
++	uint32_t data_len;
++	uint8_t  data[kACMMaxEnvVarBytes];
++};
++
++struct MiniACMState {
++	uint32_t          next_cs_id;
++	MiniACMContext    contexts[kACMMaxContexts];
++	MiniACMCredential global_creds[kACMMaxGlobalCreds];
++	MiniACMDataSlot   data_slots[kACMMaxDataSlots];
++	MiniACMEnvVar     env_vars[kACMMaxEnvVars];
++	bool              has_stash_secret;
++	uint8_t           stash_secret[32];
++};
++
++struct MiniACMCallbacks {
++	bool (*has_passcode)(void * ctx);
++	bool (*verify_passcode)(void * ctx, const uint8_t * secret, size_t len);
++	void (*fill_random)(void * ctx, uint8_t * buf, size_t len);
++	void (*log_unknown)(void * ctx, uint8_t cmd_id, uint32_t sub_code, size_t in_len);
++};
++
++static inline uint32_t
++mini_acm_rd32(const uint8_t * p)
++{
++	uint32_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline void
++mini_acm_wr32(uint8_t * p, uint32_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void
++mini_acm_wr64(uint8_t * p, uint64_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void
++mini_acm_zero(void * p, size_t n)
++{
++	volatile uint8_t * vp = (volatile uint8_t *)p;
++	while (n--) {
++		*vp++ = 0;
++	}
++}
++
++static inline bool
++mini_acm_is_zero_handle(const uint8_t h[kACMHandleSize])
++{
++	uint8_t acc = 0;
++	for (size_t i = 0; i < kACMHandleSize; i++) {
++		acc |= h[i];
++	}
++	return acc == 0;
++}
++
++static inline void
++mini_acm_init(MiniACMState * st)
++{
++	memset(st, 0, sizeof(*st));
++	st->next_cs_id = 1;
++}
++
++static inline MiniACMContext *
++mini_acm_find_ctx(MiniACMState * st, const uint8_t handle[kACMHandleSize])
++{
++	if (mini_acm_is_zero_handle(handle)) {
++		return NULL;
++	}
++	for (size_t i = 0; i < kACMMaxContexts; i++) {
++		if (st->contexts[i].in_use &&
++		    memcmp(st->contexts[i].handle, handle, kACMHandleSize) == 0) {
++			return &st->contexts[i];
++		}
++	}
++	return NULL;
++}
++
++static inline void
++mini_acm_release_ctx_data(MiniACMState * st, uint32_t cs_id)
++{
++	for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++		if (st->data_slots[i].in_use && st->data_slots[i].ctx_cs_id == cs_id) {
++			mini_acm_zero(&st->data_slots[i], sizeof(st->data_slots[i]));
++		}
++	}
++}
++
++static inline void
++mini_acm_destroy_ctx(MiniACMState * st, MiniACMContext * ctx)
++{
++	mini_acm_release_ctx_data(st, ctx->cs_id);
++	mini_acm_zero(ctx, sizeof(*ctx));
++}
++
++static inline MiniACMContext *
++mini_acm_alloc_ctx(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx)
++{
++	MiniACMContext * slot = NULL;
++	for (size_t i = 0; i < kACMMaxContexts; i++) {
++		if (!st->contexts[i].in_use) {
++			slot = &st->contexts[i];
++			break;
++		}
++	}
++	if (slot == NULL || cb == NULL || cb->fill_random == NULL) {
++		return NULL;
++	}
++	cb->fill_random(cb_ctx, slot->handle, sizeof(slot->handle));
++	if (mini_acm_is_zero_handle(slot->handle) || mini_acm_find_ctx(st, slot->handle) != NULL) {
++		mini_acm_zero(slot, sizeof(*slot));
++		return NULL;
++	}
++	cb->fill_random(cb_ctx, slot->encoding_seed, sizeof(slot->encoding_seed));
++	slot->cs_id = st->next_cs_id++;
++	if (slot->cs_id == 0) {
++		slot->cs_id = st->next_cs_id++;
++	}
++	slot->refcount = 1;
++	slot->in_use = true;
++	return slot;
++}
++
++static inline bool
++mini_acm_skip_params(const uint8_t * buf, size_t len, size_t * io_off)
++{
++	size_t off = *io_off;
++	if (off + 4 > len) {
++		return false;
++	}
++	uint32_t count = mini_acm_rd32(buf + off);
++	off += 4;
++	if (count > 64) {
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if (off + 8 > len) {
++			return false;
++		}
++		uint32_t item_size = mini_acm_rd32(buf + off + 4);
++		off += 8;
++		if (item_size > len - off) {
++			return false;
++		}
++		off += item_size;
++	}
++	*io_off = off;
++	return true;
++}
++
++static inline void
++mini_acm_remove_creds(MiniACMCredential * table, size_t cap,
++    bool filter_type, uint32_t type, bool filter_purpose, uint32_t purpose)
++{
++	for (size_t i = 0; i < cap; i++) {
++		if (!table[i].in_use) {
++			continue;
++		}
++		if (filter_type && table[i].type != type) {
++			continue;
++		}
++		if (filter_purpose && table[i].purpose != purpose) {
++			continue;
++		}
++		mini_acm_zero(&table[i], sizeof(table[i]));
++	}
++}
++
++static inline int32_t
++mini_acm_store_cred(MiniACMCredential * table, size_t cap, uint32_t type,
++    uint32_t purpose, uint32_t scope, const uint8_t * data, size_t data_len)
++{
++	if (data_len > kACMMaxPassphraseLen) {
++		return kACMStatusInvalidParam;
++	}
++	/* Replace existing credential of the same (type, purpose) in this table if present. */
++	MiniACMCredential * slot = NULL;
++	for (size_t i = 0; i < cap; i++) {
++		if (table[i].in_use && table[i].type == type && table[i].purpose == purpose) {
++			slot = &table[i];
++			break;
++		}
++	}
++	if (slot == NULL) {
++		for (size_t i = 0; i < cap; i++) {
++			if (!table[i].in_use) {
++				slot = &table[i];
++				break;
++			}
++		}
++	}
++	if (slot == NULL) {
++		slot = &table[0];
++	}
++	mini_acm_zero(slot, sizeof(*slot));
++	slot->in_use = true;
++	slot->type = type;
++	slot->purpose = purpose;
++	slot->scope = scope;
++	slot->data_len = (uint32_t)data_len;
++	if (data_len > 0 && data != NULL) {
++		memcpy(slot->data, data, data_len);
++	}
++	return kACMStatusSuccess;
++}
++
++static inline bool
++mini_acm_table_has_cred(const MiniACMCredential * table, size_t cap,
++    uint32_t type, bool filter_purpose, uint32_t purpose)
++{
++	for (size_t i = 0; i < cap; i++) {
++		if (!table[i].in_use || table[i].type != type) {
++			continue;
++		}
++		if (filter_purpose && table[i].purpose != purpose) {
++			continue;
++		}
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++mini_acm_table_verifies_passcode(const MiniACMCredential * table, size_t cap,
++    const MiniACMCallbacks * cb, void * cb_ctx, bool * out_has_passphrase)
++{
++	for (size_t i = 0; i < cap; i++) {
++		if (!table[i].in_use || table[i].type != kACMCredTypePassphrase) {
++			continue;
++		}
++		if (out_has_passphrase != NULL) {
++			*out_has_passphrase = true;
++		}
++		if (cb != NULL && cb->verify_passcode != NULL &&
++		    cb->verify_passcode(cb_ctx, table[i].data, table[i].data_len)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Kernel-internal helper for MiniAppleKeyStore (isACM = 1 unlock / verify / change_secret). */
++static inline bool
++mini_acm_lookup_passphrase(MiniACMState * st, const uint8_t handle[kACMHandleSize],
++    uint32_t purpose, uint8_t * out_buf, size_t * io_len)
++{
++	if (st == NULL || handle == NULL || io_len == NULL) {
++		return false;
++	}
++	const MiniACMContext * ctx = mini_acm_find_ctx(st, handle);
++	if (ctx == NULL) {
++		return false;
++	}
++	const uint8_t * bytes = NULL;
++	size_t length = 0;
++	for (size_t index = 0; index < kACMMaxDataSlots; index++) {
++		const MiniACMDataSlot * slot = &st->data_slots[index];
++		if (slot->in_use && slot->ctx_cs_id == ctx->cs_id && slot->data_type == kACMDataTypePassphrase) {
++			bytes = slot->data;
++			length = slot->data_len;
++			break;
++		}
++	}
++	if (bytes == NULL) {
++		for (size_t index = 0; index < kACMMaxCredsPerCtx; index++) {
++			const MiniACMCredential * credential = &ctx->creds[index];
++			if (credential->in_use && credential->type == kACMCredTypePassphrase &&
++			    (purpose == UINT32_MAX || credential->purpose == purpose)) {
++				bytes = credential->data;
++				length = credential->data_len;
++				break;
++			}
++		}
++	}
++	if (bytes == NULL || (out_buf != NULL && *io_len < length)) {
++		return false;
++	}
++	if (out_buf != NULL) {
++		memcpy(out_buf, bytes, length);
++	}
++	*io_len = length;
++	return true;
++}
++
++/* Kernel-internal helper for MiniAppleKeyStore (selector 0x2a verify + stash into ACM). */
++static inline bool
++mini_acm_stash_passphrase(MiniACMState * st, const uint8_t handle[kACMHandleSize],
++    uint32_t purpose, const uint8_t * secret, size_t len)
++{
++	if (st == NULL || len > kACMMaxPassphraseLen) {
++		return false;
++	}
++
++	MiniACMContext * ctx = mini_acm_find_ctx(st, handle);
++	if (ctx == NULL) {
++		return false;
++	}
++	return mini_acm_store_cred(ctx->creds, kACMMaxCredsPerCtx,
++	    kACMCredTypePassphrase, purpose, kACMScopeContext, secret, len) == kACMStatusSuccess;
++}
++static inline int32_t
++mini_acm_handle_add_credential(MiniACMState * st, const uint8_t * payload, size_t len, bool replace_passphrase)
++{
++	/* SerializeAddCredential: handle[16] + raw ACMCredential (32 + data_size) + u32 scope. */
++	if (len < kACMHandleSize + 32 + 4) {
++		return kACMStatusInvalidParam;
++	}
++	const uint8_t * handle = payload;
++	const uint8_t * cred = payload + kACMHandleSize;
++	uint32_t cred_type = mini_acm_rd32(cred + 0);
++	uint32_t cred_data_size = mini_acm_rd32(cred + 28);
++	size_t cred_total = 32u + (size_t)cred_data_size;
++	if (kACMHandleSize + cred_total + 4 > len) {
++		return kACMStatusInvalidParam;
++	}
++	uint32_t scope = mini_acm_rd32(payload + kACMHandleSize + cred_total);
++
++	MiniACMCredential * table = NULL;
++	size_t cap = 0;
++	if (scope == kACMScopeGlobal) {
++		table = st->global_creds;
++		cap = kACMMaxGlobalCreds;
++	} else {
++		MiniACMContext * ctx = mini_acm_find_ctx(st, handle);
++		if (ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++		table = ctx->creds;
++		cap = kACMMaxCredsPerCtx;
++	}
++
++	uint32_t purpose = 0;
++	const uint8_t * secret = NULL;
++	size_t secret_len = 0;
++
++	if (cred_type == kACMCredTypePassphrase) {
++		/* Passphrase layout: +0x20 u32 purpose, +0x24 u32 len, +0x28 bytes[len]. */
++		if (cred_data_size < 8) {
++			return kACMStatusInvalidParam;
++		}
++		purpose = mini_acm_rd32(cred + 32);
++		uint32_t p_len = mini_acm_rd32(cred + 36);
++		if (8u + (size_t)p_len > cred_data_size || p_len > kACMMaxPassphraseLen) {
++			return kACMStatusInvalidParam;
++		}
++		secret = cred + 40;
++		secret_len = p_len;
++		if (replace_passphrase) {
++			mini_acm_remove_creds(table, cap, true, kACMCredTypePassphrase, true, purpose);
++		}
++	} else {
++		if (cred_data_size > 0) {
++			secret = cred + 32;
++			secret_len = cred_data_size < kACMMaxPassphraseLen ? cred_data_size : kACMMaxPassphraseLen;
++		}
++	}
++	return mini_acm_store_cred(table, cap, cred_type, purpose, scope, secret, secret_len);
++}
++
++static inline int32_t
++mini_acm_handle_verify_policy(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
++    const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
++{
++	/* SerializeVerifyPolicy: handle[16] + policy\0 (<=129B) + u8 preflight + u32 purpose + params. */
++	if (len < kACMHandleSize + 1 + 1 + 4 + 4) {
++		return kACMStatusInvalidParam;
++	}
++	MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++	if (ctx == NULL) {
++		return kACMStatusNotFound;
++	}
++
++	const char * policy = (const char *)(payload + kACMHandleSize);
++	size_t max_pol = len - kACMHandleSize;
++	if (max_pol > 129) {
++		max_pol = 129;
++	}
++	size_t pol_len = 0;
++	while (pol_len < max_pol && policy[pol_len] != '\0') {
++		pol_len++;
++	}
++	if (pol_len == max_pol) {
++		return kACMStatusInvalidParam;
++	}
++	size_t off = kACMHandleSize + pol_len + 1;
++	if (off + 1 + 4 > len) {
++		return kACMStatusInvalidParam;
++	}
++	/* uint8_t preflight = payload[off]; uint32_t purpose = mini_acm_rd32(payload + off + 1); */
++	off += 5;
++	if (!mini_acm_skip_params(payload, len, &off)) {
++		return kACMStatusInvalidParam;
++	}
++
++	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
++	bool biometry_only = (strcmp(policy, "DeviceOwnerAuthenticationWithBiometrics") == 0);
++	bool is_ratchet_policy = (strcmp(policy, "BiometricRatchetAuthentication") == 0);
++
++	uint32_t satisfied = 0;
++	uint32_t req_type = kACMReqPasscodeValidated;
++	uint32_t req_payload_len = 4;
++
++	if (biometry_only) {
++		satisfied = 0;
++		req_type = kACMReqBiometryMatched;
++		req_payload_len = 221;
++	} else {
++		bool has_cred = false;
++		bool ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
++		if (!ok) {
++			ok = mini_acm_table_verifies_passcode(st->global_creds, kACMMaxGlobalCreds, cb, cb_ctx, &has_cred);
++		}
++		if (ok) {
++			satisfied = 1;
++		} else if (!has_passcode && (is_ratchet_policy || !has_cred)) {
++			/* On a no-passcode device, BiometricRatchetAuthentication (1026) and uncredentialed
++			 * owner checks succeed when no passcode is configured, unless a wrong non-empty
++			 * passphrase was explicitly supplied. */
++			satisfied = is_ratchet_policy ? 1u : 0u;
++		}
++	}
++
++	size_t need = 4u + 16u + (size_t)req_payload_len;
++	if (out_buf == NULL || *io_out_len < need) {
++		return kACMStatusBufferTooSmall;
++	}
++	memset(out_buf, 0, need);
++	mini_acm_wr32(out_buf + 0, satisfied);
++	mini_acm_wr32(out_buf + 4, req_type);
++	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
++	mini_acm_wr32(out_buf + 12, 1u); /* priority */
++	mini_acm_wr32(out_buf + 16, req_payload_len);
++	*io_out_len = need;
++	return kACMStatusSuccess;
++}
++
++static inline int32_t
++mini_acm_handle_verify_acl(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
++    bool has_op, const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
++{
++	/* SerializeVerifyAclConstraint: handle[16] + u32 clen + constraint[clen]
++	 * (+ u32 olen + op[olen] when cmd==32) + u8 preflight + u32 purpose + params. */
++	if (len < kACMHandleSize + 4) {
++		return kACMStatusInvalidParam;
++	}
++	MiniACMContext * ctx = NULL;
++	if (!mini_acm_is_zero_handle(payload)) {
++		ctx = mini_acm_find_ctx(st, payload);
++		if (ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++	}
++
++	size_t off = kACMHandleSize;
++	uint32_t clen = mini_acm_rd32(payload + off);
++	off += 4;
++	if (clen > len - off) {
++		return kACMStatusInvalidParam;
++	}
++	off += clen;
++	if (has_op) {
++		if (off + 4 > len) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t olen = mini_acm_rd32(payload + off);
++		off += 4;
++		if (olen > len - off) {
++			return kACMStatusInvalidParam;
++		}
++		off += olen;
++	}
++	if (off + 5 > len) {
++		return kACMStatusInvalidParam;
++	}
++	off += 5; /* u8 preflight + u32 purpose */
++	if (!mini_acm_skip_params(payload, len, &off)) {
++		return kACMStatusInvalidParam;
++	}
++
++	bool has_passcode = (cb != NULL && cb->has_passcode != NULL) ? cb->has_passcode(cb_ctx) : false;
++	bool has_cred = false;
++	bool ok = false;
++	if (ctx != NULL) {
++		ok = mini_acm_table_verifies_passcode(ctx->creds, kACMMaxCredsPerCtx, cb, cb_ctx, &has_cred);
++	}
++	if (!ok) {
++		ok = mini_acm_table_verifies_passcode(st->global_creds, kACMMaxGlobalCreds, cb, cb_ctx, &has_cred);
++	}
++	uint32_t satisfied = (ok || (!has_passcode && !has_cred)) ? 1u : 0u;
++	uint32_t req_payload_len = 4u;
++	size_t need = 4u + 16u + (size_t)req_payload_len;
++	if (out_buf == NULL || *io_out_len < need) {
++		return kACMStatusBufferTooSmall;
++	}
++	memset(out_buf, 0, need);
++	mini_acm_wr32(out_buf + 0, satisfied);
++	mini_acm_wr32(out_buf + 4, kACMReqPasscodeValidated);
++	mini_acm_wr32(out_buf + 8, satisfied ? kACMReqStateSatisfied : kACMReqStateUnsatisfied);
++	mini_acm_wr32(out_buf + 12, 1u);
++	mini_acm_wr32(out_buf + 16, req_payload_len);
++	*io_out_len = need;
++	return kACMStatusSuccess;
++}
++
++static inline int32_t
++mini_acm_handle_sep_control(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
++    const uint8_t * payload, size_t len, uint8_t * out_buf, size_t * io_out_len)
++{
++	/* LibSer_SEPControl_Serialize: handle[16] + params + u32 data_len + data[data_len]. */
++	if (len < kACMHandleSize + 4 + 4) {
++		return kACMStatusInvalidParam;
++	}
++	size_t off = kACMHandleSize;
++	if (!mini_acm_skip_params(payload, len, &off)) {
++		return kACMStatusInvalidParam;
++	}
++	if (off + 4 > len) {
++		return kACMStatusInvalidParam;
++	}
++	uint32_t data_len = mini_acm_rd32(payload + off);
++	off += 4;
++	if (data_len > len - off) {
++		return kACMStatusInvalidParam;
++	}
++	const uint8_t * data = payload + off;
++
++	/* Output is always LibSer_SEPControlResponse: u32 resp_len + resp[resp_len]. */
++	uint32_t resp_len = 0;
++	if (data_len >= 12) {
++		uint32_t op = mini_acm_rd32(data + 0);
++		uint32_t sub = mini_acm_rd32(data + 4);
++		if (op == 1 && sub == 2) {
++			/* ratchetStatusWithConfig: 0x14B (331B) config + status. */
++			resp_len = kACMRatchetResponseSize;
++			if (out_buf == NULL || *io_out_len < 4u + resp_len) {
++				return kACMStatusBufferTooSmall;
++			}
++			memset(out_buf, 0, 4u + resp_len);
++			mini_acm_wr32(out_buf, resp_len);
++			/* status starts at +0x100 inside resp: state=0 (NotStarted), grace_state at +0x4A = 3 (null). */
++			out_buf[4u + 0x100u + 0x4Au] = 3u;
++			*io_out_len = 4u + resp_len;
++			return kACMStatusSuccess;
++		} else if (op == 1 && (sub == 1 || sub == 4)) {
++			/* resetRatchet / notifyBiometricMatchOperationStartAttempted */
++			resp_len = 0;
++		} else if (op == 4 && sub == 0) {
++			/* setSecretForPasscodeStash: { 4, 0, 1, secret[32] } */
++			if (data_len >= 44) {
++				memcpy(st->stash_secret, data + 12, 32);
++				st->has_stash_secret = true;
++			}
++			resp_len = 0;
++		} else if (cb != NULL && cb->log_unknown != NULL) {
++			cb->log_unknown(cb_ctx, kACMCmdSEPControl, (op << 16) | (sub & 0xFFFFu), data_len);
++		}
++	}
++
++	if (out_buf != NULL && *io_out_len >= 4) {
++		mini_acm_wr32(out_buf, resp_len);
++		*io_out_len = 4;
++	} else {
++		*io_out_len = 0;
++	}
++	return kACMStatusSuccess;
++}
++
++static inline int32_t
++mini_acm_dispatch(MiniACMState * st, const MiniACMCallbacks * cb, void * cb_ctx,
++    const uint8_t * in_buf, size_t in_len, uint8_t * out_buf, size_t * io_out_len)
++{
++	if (st == NULL || in_buf == NULL || in_len < 8 || io_out_len == NULL) {
++		return kACMStatusInvalidParam;
++	}
++	uint32_t magic = mini_acm_rd32(in_buf + 0);
++	uint8_t cmd_id = in_buf[4];
++	uint8_t version = in_buf[7];
++	if (magic != kACMMagicDRCS || version != kACMProtocolVersion) {
++		return kACMStatusInvalidParam;
++	}
++
++	const uint8_t * payload = in_buf + 8;
++	size_t plen = in_len - 8;
++	size_t out_cap = *io_out_len;
++
++	switch (cmd_id) {
++	case kACMCmdPing29:
++	case kACMCmdPing47:
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++
++	case kACMCmdContextCreate: {
++		if (out_buf == NULL || out_cap < 17) {
++			return kACMStatusBufferTooSmall;
++		}
++		MiniACMContext * ctx = mini_acm_alloc_ctx(st, cb, cb_ctx);
++		if (ctx == NULL) {
++			return kACMStatusNoMem;
++		}
++		memcpy(out_buf, ctx->handle, kACMHandleSize);
++		out_buf[16] = 0;
++		*io_out_len = 17;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdContextCreateV2:
++	case kACMCmdContextCreateV2Flags: {
++		/* LibCall_ACMContextCreate requires exact 0x15 (21B): handle[16] + u8 flags + u32 cs_id. */
++		if (out_buf == NULL || out_cap < 21) {
++			return kACMStatusBufferTooSmall;
++		}
++		MiniACMContext * ctx = mini_acm_alloc_ctx(st, cb, cb_ctx);
++		if (ctx == NULL) {
++			return kACMStatusNoMem;
++		}
++		memcpy(out_buf, ctx->handle, kACMHandleSize);
++		out_buf[16] = 0;
++		mini_acm_wr32(out_buf + 17, ctx->cs_id);
++		*io_out_len = 21;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdContextDelete: {
++		if (plen < kACMHandleSize) {
++			return kACMStatusInvalidParam;
++		}
++		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++		if (ctx != NULL) {
++			if (ctx->refcount > 1) {
++				ctx->refcount--;
++			} else {
++				mini_acm_destroy_ctx(st, ctx);
++			}
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdCreateWithExtFormLegacy:
++	case kACMCmdCreateWithExtFormV2: {
++		/* cmd 37 requires exact 9B: u32 exists + u8 flags + u32 cs_id; cmd 18 requires exact 5B. */
++		size_t need = (cmd_id == kACMCmdCreateWithExtFormV2) ? 9u : 5u;
++		if (plen < kACMHandleSize) {
++			return kACMStatusInvalidParam;
++		}
++		if (out_buf == NULL || out_cap < need) {
++			return kACMStatusBufferTooSmall;
++		}
++		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++		memset(out_buf, 0, need);
++		if (ctx != NULL) {
++			ctx->refcount++;
++			mini_acm_wr32(out_buf + 0, 1u);
++			out_buf[4] = 0;
++			if (need == 9u) {
++				mini_acm_wr32(out_buf + 5, ctx->cs_id);
++			}
++		}
++		*io_out_len = need;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdGetExtForm: {
++		if (plen < kACMHandleSize) {
++			return kACMStatusInvalidParam;
++		}
++		if (mini_acm_find_ctx(st, payload) == NULL) {
++			return kACMStatusNotFound;
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdVerifyPolicy:
++		return mini_acm_handle_verify_policy(st, cb, cb_ctx, payload, plen, out_buf, io_out_len);
++
++	case kACMCmdVerifyAclConstraint:
++		return mini_acm_handle_verify_acl(st, cb, cb_ctx, false, payload, plen, out_buf, io_out_len);
++
++	case kACMCmdVerifyAclConstraintForOp:
++		return mini_acm_handle_verify_acl(st, cb, cb_ctx, true, payload, plen, out_buf, io_out_len);
++
++	case kACMCmdContainsCredType: {
++		if (plen < 24 || out_buf == NULL || out_cap < 4) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t cred_type = mini_acm_rd32(payload + 16);
++		uint32_t scope = mini_acm_rd32(payload + 20);
++		bool found = false;
++		if (scope == kACMScopeGlobal) {
++			found = mini_acm_table_has_cred(st->global_creds, kACMMaxGlobalCreds, cred_type, false, 0);
++		} else {
++			MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++			if (ctx == NULL) {
++				return kACMStatusNotFound;
++			}
++			found = mini_acm_table_has_cred(ctx->creds, kACMMaxCredsPerCtx, cred_type, false, 0);
++		}
++		mini_acm_wr32(out_buf, found ? 1u : 0u);
++		*io_out_len = 4;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdAddCredential:
++		*io_out_len = 0;
++		return mini_acm_handle_add_credential(st, payload, plen, false);
++
++	case kACMCmdReplacePassphrase:
++		*io_out_len = 0;
++		return mini_acm_handle_add_credential(st, payload, plen, true);
++
++	case kACMCmdRemoveCredsByType: {
++		if (plen < 24) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t cred_type = mini_acm_rd32(payload + 16);
++		uint32_t scope = mini_acm_rd32(payload + 20);
++		if (scope == kACMScopeGlobal) {
++			mini_acm_remove_creds(st->global_creds, kACMMaxGlobalCreds, true, cred_type, false, 0);
++		} else {
++			MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++			if (ctx == NULL) {
++				return kACMStatusNotFound;
++			}
++			mini_acm_remove_creds(ctx->creds, kACMMaxCredsPerCtx, true, cred_type, false, 0);
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdContainsPassphrase: {
++		if (plen < 24 || out_buf == NULL || out_cap < 4) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t purpose = mini_acm_rd32(payload + 16);
++		uint32_t scope = mini_acm_rd32(payload + 20);
++		bool found = false;
++		if (scope == kACMScopeGlobal) {
++			found = mini_acm_table_has_cred(st->global_creds, kACMMaxGlobalCreds,
++			    kACMCredTypePassphrase, true, purpose);
++		} else {
++			MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++			if (ctx == NULL) {
++				return kACMStatusNotFound;
++			}
++			found = mini_acm_table_has_cred(ctx->creds, kACMMaxCredsPerCtx,
++			    kACMCredTypePassphrase, true, purpose);
++		}
++		mini_acm_wr32(out_buf, found ? 1u : 0u);
++		*io_out_len = 4;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdRemovePassphrasePurpose: {
++		if (plen < 24) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t purpose = mini_acm_rd32(payload + 16);
++		uint32_t scope = mini_acm_rd32(payload + 20);
++		if (scope == kACMScopeGlobal) {
++			mini_acm_remove_creds(st->global_creds, kACMMaxGlobalCreds,
++			    true, kACMCredTypePassphrase, true, purpose);
++		} else {
++			MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++			if (ctx == NULL) {
++				return kACMStatusNotFound;
++			}
++			mini_acm_remove_creds(ctx->creds, kACMMaxCredsPerCtx,
++			    true, kACMCredTypePassphrase, true, purpose);
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdGetEnvVar: {
++		if (plen < 4) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t var_id = mini_acm_rd32(payload);
++		for (size_t i = 0; i < kACMMaxEnvVars; i++) {
++			if (st->env_vars[i].in_use && st->env_vars[i].var_id == var_id) {
++				if (out_buf == NULL || out_cap < st->env_vars[i].data_len) {
++					return kACMStatusBufferTooSmall;
++				}
++				if (st->env_vars[i].data_len > 0) {
++					memcpy(out_buf, st->env_vars[i].data, st->env_vars[i].data_len);
++				}
++				*io_out_len = st->env_vars[i].data_len;
++				return kACMStatusSuccess;
++			}
++		}
++		*io_out_len = 0;
++		return kACMStatusNotFound;
++	}
++
++	case kACMCmdSetEnvVar: {
++		/* u32 var + u32 ver(2) + u32 data_len + handle1[16] + handle2[16] + data[data_len] */
++		if (plen < 44) {
++			return kACMStatusInvalidParam;
++		}
++		uint32_t var_id = mini_acm_rd32(payload + 0);
++		uint32_t data_len = mini_acm_rd32(payload + 8);
++		if (data_len > plen - 44 || data_len > kACMMaxEnvVarBytes) {
++			return kACMStatusInvalidParam;
++		}
++		if (data_len == 0) {
++			for (size_t i = 0; i < kACMMaxEnvVars; i++) {
++				if (st->env_vars[i].in_use && st->env_vars[i].var_id == var_id) {
++					mini_acm_zero(&st->env_vars[i], sizeof(st->env_vars[i]));
++				}
++			}
++			*io_out_len = 0;
++			return kACMStatusSuccess;
++		}
++		MiniACMEnvVar * slot = NULL;
++		for (size_t i = 0; i < kACMMaxEnvVars; i++) {
++			if (st->env_vars[i].in_use && st->env_vars[i].var_id == var_id) {
++				slot = &st->env_vars[i];
++				break;
++			}
++		}
++		if (slot == NULL) {
++			for (size_t i = 0; i < kACMMaxEnvVars; i++) {
++				if (!st->env_vars[i].in_use) {
++					slot = &st->env_vars[i];
++					break;
++				}
++			}
++		}
++		if (slot == NULL) {
++			return kACMStatusNoMem;
++		}
++		slot->in_use = true;
++		slot->var_id = var_id;
++		slot->data_len = data_len;
++		memcpy(slot->data, payload + 44, data_len);
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdSetData: {
++		/* handle[16] + u32 type + u32 data_len + data[data_len] + params */
++		if (plen < 24) {
++			return kACMStatusInvalidParam;
++		}
++		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++		if (ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++		uint32_t data_type = mini_acm_rd32(payload + 16);
++		uint32_t data_len = mini_acm_rd32(payload + 20);
++		if (data_type == kACMDataTypeEncodingSeed) {
++			return kACMStatusAccessDenied;
++		}
++		if (data_type == 0 || data_len > plen - 24 || data_len > kACMMaxDataBytes) {
++			return kACMStatusInvalidParam;
++		}
++		size_t off = 24u + (size_t)data_len;
++		if (!mini_acm_skip_params(payload, plen, &off)) {
++			return kACMStatusInvalidParam;
++		}
++		if (data_len == 0) {
++			for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++				if (st->data_slots[i].in_use &&
++				    st->data_slots[i].ctx_cs_id == ctx->cs_id &&
++				    st->data_slots[i].data_type == data_type) {
++					mini_acm_zero(&st->data_slots[i], sizeof(st->data_slots[i]));
++				}
++			}
++			*io_out_len = 0;
++			return kACMStatusSuccess;
++		}
++		MiniACMDataSlot * slot = NULL;
++		for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++			if (st->data_slots[i].in_use &&
++			    st->data_slots[i].ctx_cs_id == ctx->cs_id &&
++			    st->data_slots[i].data_type == data_type) {
++				slot = &st->data_slots[i];
++				break;
++			}
++		}
++		if (slot == NULL) {
++			for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++				if (!st->data_slots[i].in_use) {
++					slot = &st->data_slots[i];
++					break;
++				}
++			}
++		}
++		if (slot == NULL) {
++			return kACMStatusNoMem;
++		}
++		slot->in_use = true;
++		slot->ctx_cs_id = ctx->cs_id;
++		slot->data_type = data_type;
++		slot->data_len = data_len;
++		memcpy(slot->data, payload + 24, data_len);
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdGetData: {
++		/* handle[16] + u32 type + u8 flags + params */
++		if (plen < 21) {
++			return kACMStatusInvalidParam;
++		}
++		MiniACMContext * ctx = mini_acm_find_ctx(st, payload);
++		if (ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++		uint32_t data_type = mini_acm_rd32(payload + 16);
++		uint8_t flags = payload[20];
++		size_t off = 21;
++		if (!mini_acm_skip_params(payload, plen, &off)) {
++			return kACMStatusInvalidParam;
++		}
++		const uint8_t * bytes = NULL;
++		size_t length = 0;
++		if (data_type == kACMDataTypeEncodingSeed) {
++			bytes = ctx->encoding_seed;
++			length = sizeof(ctx->encoding_seed);
++		} else {
++			for (size_t index = 0; index < kACMMaxDataSlots; index++) {
++				const MiniACMDataSlot * slot = &st->data_slots[index];
++				if (slot->in_use && slot->ctx_cs_id == ctx->cs_id && slot->data_type == data_type) {
++					bytes = slot->data;
++					length = slot->data_len;
++					break;
++				}
++			}
++		}
++		if (bytes == NULL) {
++			*io_out_len = 0;
++			return kACMStatusNotFound;
++		}
++		size_t required = (flags & 1u) ? sizeof(uint32_t) : length;
++		if (out_buf == NULL || out_cap < required) {
++			return kACMStatusBufferTooSmall;
++		}
++		if (flags & 1u) {
++			mini_acm_wr32(out_buf, (uint32_t)length);
++		} else {
++			memcpy(out_buf, bytes, length);
++		}
++		*io_out_len = required;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdCopyData: {
++		/* u32 ver(1) + srcHandle[16] + dstHandle[16] + u32 srcType + u32 dstType (44B) */
++		if (plen < 44) {
++			return kACMStatusInvalidParam;
++		}
++		MiniACMContext * src_ctx = mini_acm_find_ctx(st, payload + 4);
++		MiniACMContext * dst_ctx = mini_acm_find_ctx(st, payload + 20);
++		if (src_ctx == NULL || dst_ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++		uint32_t src_type = mini_acm_rd32(payload + 36);
++		uint32_t dst_type = mini_acm_rd32(payload + 40);
++		if (src_type == kACMDataTypeEncodingSeed || dst_type == kACMDataTypeEncodingSeed) {
++			return kACMStatusAccessDenied;
++		}
++		MiniACMDataSlot * src_slot = NULL;
++		for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++			if (st->data_slots[i].in_use &&
++			    st->data_slots[i].ctx_cs_id == src_ctx->cs_id &&
++			    st->data_slots[i].data_type == src_type) {
++				src_slot = &st->data_slots[i];
++				break;
++			}
++		}
++		if (src_slot == NULL) {
++			return kACMStatusNotFound;
++		}
++		MiniACMDataSlot * dst_slot = NULL;
++		for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++			if (st->data_slots[i].in_use &&
++			    st->data_slots[i].ctx_cs_id == dst_ctx->cs_id &&
++			    st->data_slots[i].data_type == dst_type) {
++				dst_slot = &st->data_slots[i];
++				break;
++			}
++		}
++		if (dst_slot == NULL) {
++			for (size_t i = 0; i < kACMMaxDataSlots; i++) {
++				if (!st->data_slots[i].in_use) {
++					dst_slot = &st->data_slots[i];
++					break;
++				}
++			}
++		}
++		if (dst_slot == NULL) {
++			return kACMStatusNoMem;
++		}
++		dst_slot->in_use = true;
++		dst_slot->ctx_cs_id = dst_ctx->cs_id;
++		dst_slot->data_type = dst_type;
++		dst_slot->data_len = src_slot->data_len;
++		if (src_slot->data_len > 0) {
++			memcpy(dst_slot->data, src_slot->data, src_slot->data_len);
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdGetInfo: {
++		/* u32 ver(1) + handle[16] + u32 info_type (24B); out: u32 present + u64 value (>=12B) */
++		if (plen < 24 || out_buf == NULL || out_cap < 12) {
++			return kACMStatusInvalidParam;
++		}
++		MiniACMContext * ctx = mini_acm_find_ctx(st, payload + 4);
++		if (ctx == NULL) {
++			return kACMStatusNotFound;
++		}
++		uint32_t info_type = mini_acm_rd32(payload + 20);
++		memset(out_buf, 0, 12);
++		/* Present = 0 causes ACMLib to return -15 (info not available) without comm error. */
++		if (info_type == 1) {
++			mini_acm_wr32(out_buf + 0, 1u);
++			mini_acm_wr64(out_buf + 4, (uint64_t)ctx->cs_id);
++		}
++		*io_out_len = 12;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdKernelControl: {
++		uint32_t ctrl = plen >= 4 ? mini_acm_rd32(payload) : 0;
++		if (cb != NULL && cb->log_unknown != NULL) {
++			cb->log_unknown(cb_ctx, cmd_id, ctrl, plen);
++		}
++		*io_out_len = 0;
++		return kACMStatusSuccess;
++	}
++
++	case kACMCmdSEPControl:
++		return mini_acm_handle_sep_control(st, cb, cb_ctx, payload, plen, out_buf, io_out_len);
++
++	default:
++		if (cb != NULL && cb->log_unknown != NULL) {
++			cb->log_unknown(cb_ctx, cmd_id, 0, plen);
++		}
++		*io_out_len = 0;
++		return kACMStatusInvalidParam;
++	}
++}
++
++#endif /* _IOKIT_MINIAPPLECREDENTIALMANAGERCORE_H */
+diff --git a/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp b/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
+index b82f2b5..c82736c 100644
+--- a/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
++++ b/xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp
+@@ -1,115 +1,148 @@
+ /*
+  * MiniAppleKeyStore: a stand-in for Apple's AppleKeyStore (the kernel side of the keybag,
+  * which on real hardware talks to the Secure Enclave), as seen by MobileKeyBag.framework
+- * and libaks.
+- *
+- * It describes one fixed situation: a device that has no passcode -- never locked, unlocked
+- * since boot. No keys exist here. The keychain (securityd) gives every item a key of its own and
+- * has it wrapped by the key of the item's protection class (kAKSWrapKey) before it stores it, and
+- * unwrapped (kAKSUnwrapKey) to read the item: that is answered, so that the keychain works -- but
+- * with nothing secret to wrap with, the "wrapping" is a reversible transformation and protects
+- * nothing (and the keychain lives in /private/var, in memory, and is gone at the next start).
+- * Requests that would need real keys or bags otherwise (creating or loading bags, keys kept in the
+- * key store) are refused, logged once.
+- *
+- * The protocol was worked out from the user-space side of iOS 16.5: selectors, and the
+- * DER-encoded answers ("SET of SEQUENCE { UTF8String key, INTEGER value }").
++ * and libaks. Implements a software keybag with PBKDF2-HMAC-SHA256 passcode verification,
++ * serialized 'HKSB' v1 keybag persistence (via keybagd -> /private/var/keybags/systembag.kb),
++ * lock/unlock state machine, failed-attempt counting and backoff, ACM credential lookup.
+  */
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <kern/clock.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ 
+ #include "MiniDrivers.h"
++#include "MiniAppleKeyStoreCore.h"
++
++extern "C" void read_random(void * buffer, unsigned int numBytes);
+ 
+ enum {
+ 	kAKSOpenCheck           = 0x00,
++	kAKSCreateBag           = 0x02,         /* in: 7 scalars; out: handle */
++	kAKSSaveBag             = 0x03,         /* in: handle; out: serialized blob (<= 32 KiB) */
++	kAKSUnloadBag           = 0x04,         /* in: handle */
++	kAKSSetSystem           = 0x05,         /* in: handle, uid, secretPtr, secretLen, isACM */
++	kAKSLoadBag             = 0x06,         /* in: serialized blob; out: handle */
+ 	kAKSGetLockState        = 0x07,         /* in: handle; out: state flags */
+ 	kAKSLockDevice          = 0x08,
+-	kAKSUnlockDevice        = 0x09,
++	kAKSUnlockDevice        = 0x09,         /* in: handle, secretPtr, secretLen, isACM */
+ 	kAKSWrapKey             = 0x0a,         /* in: handle, class; a key; out: the class, the key wrapped */
+ 	kAKSUnwrapKey           = 0x0b,         /* in: handle, class; a wrapped key; out: the key */
+ 	kAKSUnlockBag           = 0x0c,
+ 	kAKSGetSystem           = 0x0e,         /* out: the handle of the system keybag */
++	kAKSChangeSecretOpts    = 0x0f,         /* in: 12 scalars; out: tempHandle */
+ 	kAKSGetDeviceState      = 0x11,         /* in: handle; out: DER */
+ 	kAKSGetBagUUID          = 0x17,         /* out: 16 bytes */
+ 	kAKSAssertHold          = 0x1a,
+ 	kAKSAssertDrop          = 0x1b,
++	kAKSSetConfiguration    = 0x1e,         /* in: handle, derPtr, derLen */
+ 	kAKSGetConfiguration    = 0x1f,         /* in: handle; out: DER (a big buffer, so out of line) */
+ 	kAKSLockDeviceNow       = 0x20,
+ 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
+ 	kAKSGeneration          = 0x28,
++	kAKSVerifyPasswordOpts  = 0x2a,         /* in: handle, isMemento, packedPtr, packedLen, isACM */
+ 	kAKSAssertPromote       = 0x64,
+ 	kAKSAssertConsume       = 0x65,
+ 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
+ 	kAKSNotifyStateIsSet    = 0x67,
++	kAKSChangeSecretEpilogue = 0x69,        /* in: handle, newPtr, newLen, isACM */
+ 	kAKSPrewarm             = 0x73,
+ };
+ 
+-/* state flags: bit 1 no passcode, bit 2 unlocked since boot */
+-#define kAKSStateFlags          0x6
+-/* lock state: 0 unlocked, 1 locked, 2 locking, 3 disabled (no passcode) */
+-#define kAKSLockStateDisabled   3
++static IOLock *gAKSLock;
++static MiniAKSState *gAKSState;
++static uint64_t gAKSLogged[4];   /* selectors already reported */
+ 
+-static uint64_t gAKSLogged[4];          /* selectors already reported */
+-static bool     gAKSNotifyState;
++static void
++aksFillRandom(void * ctx __unused, uint8_t * buf, size_t len)
++{
++	read_random(buf, (unsigned int)len);
++}
+ 
+-/* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
+-static size_t
+-derPut(uint8_t * buf, size_t length, const char * key, uint8_t value)
++static const MiniAKSCallbacks gAKSCallbacks = {
++	.fill_random = aksFillRandom,
++};
++
++static uint64_t
++aksNowSec(void)
+ {
+-	size_t keyLength = strlen(key);
+-
+-	buf[length++] = 0x30;
+-	buf[length++] = (uint8_t) (keyLength + 5);
+-	buf[length++] = 0x0c;
+-	buf[length++] = (uint8_t) keyLength;
+-	memcpy(buf + length, key, keyLength);
+-	length += keyLength;
+-	buf[length++] = 0x02;
+-	buf[length++] = 0x01;
+-	buf[length++] = value;
+-	return length;
++	clock_sec_t secs = 0;
++	clock_usec_t usecs = 0;
++	clock_get_system_microtime(&secs, &usecs);
++	return (uint64_t)secs;
+ }
+ 
+-/* The answer to "device state": every field zero, except the two that say "no passcode, unlocked". */
+-static size_t
+-deviceState(uint8_t * buf)
++static bool
++aksCallerIsKeybagd(void)
+ {
+-	size_t length = 2;
+-
+-	length = derPut(buf, length, "sb", 0);          /* backoff */
+-	length = derPut(buf, length, "sr", 0);
+-	length = derPut(buf, length, "ss", kAKSStateFlags);
+-	length = derPut(buf, length, "sas", 0);         /* assertion set */
+-	length = derPut(buf, length, "sfa", 0);         /* failed attempts */
+-	length = derPut(buf, length, "sgs", 0);         /* generation state */
+-	length = derPut(buf, length, "sls", kAKSLockStateDisabled);
+-	length = derPut(buf, length, "sgpe", 0);        /* grace period enabled */
+-	length = derPut(buf, length, "srcd", 0);        /* recovery countdown */
+-	buf[0] = 0x31;
+-	buf[1] = (uint8_t) (length - 2);
+-	return length;
++	char procname[32] = "";
++	proc_selfname(procname, sizeof(procname));
++	return strcmp(procname, "keybagd") == 0;
+ }
+ 
+-static size_t
+-configuration(uint8_t * buf)
++/*
++ * Resolve a secret from user space (or from ACM when isACM != 0).
++ * MUST be called WITHOUT holding gAKSLock so lock ordering stays strictly
++ * gACMLock -> gAKSLock and never inverts.
++ */
++static IOReturn
++aksResolveSecret(uint64_t userPtr, uint64_t userLen, bool isACM, uint32_t purpose,
++    bool allowEmptyOnACMMiss, uint8_t * outBuf, size_t outCap, size_t * outLen)
+ {
+-	size_t length = 2;
+-
+-	length = derPut(buf, length, "bd", 0);          /* backoff delay */
+-	length = derPut(buf, length, "gp", 0);          /* grace period */
+-	length = derPut(buf, length, "mua", 10);        /* maximum unlock attempts */
+-	buf[0] = 0x31;
+-	buf[1] = (uint8_t) (length - 2);
+-	return length;
++	*outLen = 0;
++	if (userLen == 0) {
++		return kIOReturnSuccess;
++	}
++	if (userPtr == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (isACM) {
++		if (userLen != 16) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		uint8_t handle[16];
++		if (copyin((user_addr_t)userPtr, handle, sizeof(handle)) != 0) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		size_t sz = outCap;
++		bool found = MiniAppleCredentialManagerLookupPassphrase(handle, purpose, outBuf, &sz);
++		mini_aks_zero(handle, sizeof(handle));
++		if (!found) {
++			if (allowEmptyOnACMMiss) {
++				*outLen = 0;
++				return kIOReturnSuccess;
++			}
++			return (IOReturn)kMiniAKSReturnBadPassword;
++		}
++		*outLen = sz;
++		return kIOReturnSuccess;
++	}
++	if (userLen > outCap) {
++		return (IOReturn)kMiniAKSReturnBadArgument;
++	}
++	if (copyin((user_addr_t)userPtr, outBuf, (size_t)userLen) != 0) {
++		return (IOReturn)kMiniAKSReturnBadArgument;
++	}
++	*outLen = (size_t)userLen;
++	return kIOReturnSuccess;
+ }
+ 
+-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++static void
++aksPublishState(IOService * provider, bool firstUnlock = false)
++{
++	if (provider == NULL) {
++		return;
++	}
++	if (firstUnlock) {
++		provider->messageClients(kMiniAKSFirstUnlockEvent);
++	}
++	provider->messageClients(kMiniAKSLockStateEvent);
++}
+ 
+ class AppleKeyStore : public IOService
+ {
+@@ -138,6 +171,7 @@ class AppleKeyStoreUserClient : public IOUserClient
+ 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
+ 
+ 	static IOReturn answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length);
++	static IOReturn readStructInput(IOExternalMethodArguments * args, uint8_t * dst, size_t cap, size_t * outLen);
+ 
+ public:
+ 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -157,11 +191,12 @@ AppleKeyStoreUserClient::clientClose(void)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* keybagd asks to be told about keys to back up and bags to save; there never are any. */
+ IOReturn
+-AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
++AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type __unused, io_user_reference_t refCon __unused)
+ {
+-	releaseNotificationPort(port);
++	if (port != MACH_PORT_NULL) {
++		releaseNotificationPort(port);
++	}
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -207,20 +242,48 @@ AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++AppleKeyStoreUserClient::readStructInput(IOExternalMethodArguments * args,
++    uint8_t * dst, size_t cap, size_t * outLen)
++{
++	*outLen = 0;
++	if (args->structureInputDescriptor != NULL) {
++		IOMemoryDescriptor * desc = args->structureInputDescriptor;
++		size_t len = (size_t)desc->getLength();
++		if (len == 0 || len > cap) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		IOReturn ret = desc->prepare();
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		desc->readBytes(0, dst, len);
++		desc->complete();
++		*outLen = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureInput == NULL || args->structureInputSize == 0 || args->structureInputSize > cap) {
++		return (IOReturn)kMiniAKSReturnBadArgument;
++	}
++	memcpy(dst, args->structureInput, args->structureInputSize);
++	*outLen = args->structureInputSize;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+-    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
++    IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
+ {
+-	static const uint8_t bagUUID[16] = { 0x61, 0x6e, 0x6e, 0x69, 0x62, 0x61, 0x6c, 0x65, 0x00, 0x6b, 0x65, 0x79, 0x62, 0x61, 0x67, 0x01 };
+-	uint8_t der[128];
++	if (gAKSLock == NULL || gAKSState == NULL || args == NULL) {
++		return (IOReturn)kMiniAKSReturnError;
++	}
++
++	const uint64_t * in = args->scalarInput;
+ 	uint64_t * out = args->scalarOutput;
++	uint8_t der[256];
+ 
+ 	switch (selector) {
+ 	case kAKSOpenCheck:
+-	case kAKSLockDevice:
+-	case kAKSLockDeviceNow:
+-	case kAKSUnlockDevice:
+-	case kAKSUnlockBag:
+ 	case kAKSAssertHold:
+ 	case kAKSAssertDrop:
+ 	case kAKSAssertPromote:
+@@ -228,34 +291,390 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSPrewarm:
+ 		return kIOReturnSuccess;
+ 
+-	case kAKSGetLockState:
++	case kAKSCreateBag: {
+ 		if (args->scalarOutputCount < 1) {
+-			return kIOReturnBadArgument;
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		uint8_t secret[kMiniAKSMaxSecretLen];
++		size_t secretLen = 0;
++		if (args->scalarInputCount >= 4 && in[2] != 0 && in[3] != 0) {
++			IOReturn sret = aksResolveSecret(in[2], in[3], false, 0, false, secret, sizeof(secret), &secretLen);
++			if (sret != kIOReturnSuccess) {
++				mini_aks_zero(secret, sizeof(secret));
++				return sret;
++			}
++		}
++		int32_t handle = -1;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_create_bag(gAKSState, secret, secretLen, &gAKSCallbacks, NULL, &handle);
++		IOLockUnlock(gAKSLock);
++		mini_aks_zero(secret, sizeof(secret));
++		if (rc == kMiniAKSReturnSuccess) {
++			out[0] = (uint64_t)(int64_t)handle;
++			args->scalarOutputCount = 1;
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSSaveBag: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		uint8_t blob[kMiniAKSBagBlobSize];
++		size_t blobLen = sizeof(blob);
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_save_bag(gAKSState, handle, blob, &blobLen);
++		IOLockUnlock(gAKSLock);
++		if (rc != kMiniAKSReturnSuccess) {
++			return (IOReturn)rc;
++		}
++		IOReturn ret = answer(args, blob, blobLen);
++		mini_aks_zero(blob, sizeof(blob));
++		return ret;
++	}
++
++	case kAKSUnloadBag: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_unload_bag(gAKSState, handle);
++		IOLockUnlock(gAKSLock);
++		return (IOReturn)rc;
++	}
++
++	case kAKSSetSystem: {
++		if (args->scalarInputCount < 2) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		int32_t srcHandle = (int32_t)in[0];
++		int32_t targetUid = (int32_t)in[1];
++		uint64_t secPtr = args->scalarInputCount >= 4 ? in[2] : 0;
++		uint64_t secLen = args->scalarInputCount >= 4 ? in[3] : 0;
++		bool isACM = args->scalarInputCount >= 5 && in[4] != 0;
++		uint8_t secret[kMiniAKSMaxSecretLen];
++		size_t secretLen = 0;
++		if (secPtr != 0 && secLen != 0) {
++			IOReturn sret = aksResolveSecret(secPtr, secLen, isACM, UINT32_MAX, false,
++			    secret, sizeof(secret), &secretLen);
++			if (sret != kIOReturnSuccess) {
++				mini_aks_zero(secret, sizeof(secret));
++				return sret;
++			}
++		}
++		bool changed = false;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_set_system(gAKSState, srcHandle, targetUid, secret, secretLen, &changed);
++		IOLockUnlock(gAKSLock);
++		mini_aks_zero(secret, sizeof(secret));
++		if (rc == kMiniAKSReturnSuccess && changed) {
++			aksPublishState(getProvider());
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSLoadBag: {
++		if (args->scalarOutputCount < 1) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		uint8_t blob[512];
++		size_t blobLen = 0;
++		IOReturn rret = readStructInput(args, blob, sizeof(blob), &blobLen);
++		if (rret != kIOReturnSuccess) {
++			return rret;
++		}
++		int32_t handle = -1;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_load_bag(gAKSState, blob, blobLen, &handle);
++		IOLockUnlock(gAKSLock);
++		mini_aks_zero(blob, sizeof(blob));
++		if (rc == kMiniAKSReturnSuccess) {
++			out[0] = (uint64_t)(int64_t)handle;
++			args->scalarOutputCount = 1;
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSGetLockState: {
++		if (args->scalarOutputCount < 1) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		uint64_t now = aksNowSec();
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		uint32_t flags = bag != NULL ? mini_aks_compute_state_flags(bag, now) : 0;
++		IOLockUnlock(gAKSLock);
++		if (bag == NULL) {
++			return (IOReturn)kMiniAKSReturnNotFound;
+ 		}
+-		out[0] = kAKSStateFlags;
++		out[0] = flags;
+ 		args->scalarOutputCount = 1;
+ 		return kIOReturnSuccess;
++	}
++
++	case kAKSLockDevice:
++	case kAKSLockDeviceNow: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		bool changed = false;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_lock_device(gAKSState, handle, selector == kAKSLockDeviceNow, aksNowSec(), &changed);
++		uint32_t state = mini_aks_compute_lock_state(&gAKSState->bags[0], aksNowSec());
++		IOLockUnlock(gAKSLock);
++		IOLog("MiniAppleKeyStore: lock selector=0x%x handle=%d rc=0x%x state=%u changed=%d\n",
++		    selector, handle, (unsigned int)rc, state, changed);
++		if (rc == kMiniAKSReturnSuccess && changed && handle == 0) {
++			aksPublishState(getProvider());
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSUnlockDevice:
++	case kAKSUnlockBag: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		uint64_t secPtr = args->scalarInputCount >= 3 ? in[1] : 0;
++		uint64_t secLen = args->scalarInputCount >= 3 ? in[2] : 0;
++		bool isACM = args->scalarInputCount >= 4 && in[3] != 0;
++		bool allowEmpty = !MiniAppleKeyStoreHasPasscode();
++		uint8_t secret[kMiniAKSMaxSecretLen];
++		size_t secretLen = 0;
++		IOReturn sret = aksResolveSecret(secPtr, secLen, isACM, 0, allowEmpty,
++		    secret, sizeof(secret), &secretLen);
++		if (sret != kIOReturnSuccess) {
++			mini_aks_zero(secret, sizeof(secret));
++			return sret;
++		}
++		bool changed = false;
++		IOLockLock(gAKSLock);
++		bool firstUnlock = !gAKSState->bags[0].unlocked_since_boot;
++		int32_t rc = mini_aks_unlock_device(gAKSState, handle, secret, secretLen, aksNowSec(), &changed);
++		IOLockUnlock(gAKSLock);
++		mini_aks_zero(secret, sizeof(secret));
++		if (rc == kMiniAKSReturnSuccess && changed && handle == 0) {
++			aksPublishState(getProvider(), firstUnlock);
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSGetSystem: {
++		bool isKeybagd = aksCallerIsKeybagd();
++		int32_t handle = 0;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_get_system(gAKSState, isKeybagd, &handle);
++		IOLockUnlock(gAKSLock);
++		if (rc == kMiniAKSReturnSuccess && args->scalarOutputCount >= 1) {
++			out[0] = (uint64_t)(int64_t)handle;
++			args->scalarOutputCount = 1;
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSChangeSecretOpts: {
++		if (args->scalarInputCount < 7 || args->scalarOutputCount < 1) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		int32_t handle = (int32_t)in[0];
++		uint64_t oldPtr = in[3];
++		uint64_t oldLen = in[4];
++		uint64_t newPtr = in[5];
++		uint64_t newLen = in[6];
++		uint32_t opts = args->scalarInputCount >= 12 ? (uint32_t)in[11] : 0;
++		bool oldIsACM = (opts & 0x04u) != 0;
++		bool newIsACM = (opts & 0x04u) != 0;
++
++		uint8_t oldSecret[kMiniAKSMaxSecretLen];
++		uint8_t newSecret[kMiniAKSMaxSecretLen];
++		size_t oldSecretLen = 0;
++		size_t newSecretLen = 0;
++
++		bool allowOldEmpty = !MiniAppleKeyStoreHasPasscode();
++		IOReturn sret = aksResolveSecret(oldPtr, oldLen, oldIsACM, 0, allowOldEmpty,
++		    oldSecret, sizeof(oldSecret), &oldSecretLen);
++		if (sret != kIOReturnSuccess) {
++			mini_aks_zero(oldSecret, sizeof(oldSecret));
++			return sret;
++		}
++		sret = aksResolveSecret(newPtr, newLen, newIsACM,
++		    UINT32_MAX, false,
++		    newSecret, sizeof(newSecret), &newSecretLen);
++		if (sret != kIOReturnSuccess) {
++			mini_aks_zero(oldSecret, sizeof(oldSecret));
++			mini_aks_zero(newSecret, sizeof(newSecret));
++			return sret;
++		}
++
++		int32_t tempHandle = -1;
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_change_secret(gAKSState, handle,
++		    oldSecret, oldSecretLen, newSecret, newSecretLen,
++		    aksNowSec(), &gAKSCallbacks, NULL, &tempHandle);
++		IOLockUnlock(gAKSLock);
++		mini_aks_zero(oldSecret, sizeof(oldSecret));
++		mini_aks_zero(newSecret, sizeof(newSecret));
++		if (rc == kMiniAKSReturnSuccess) {
++			out[0] = (uint64_t)(int64_t)tempHandle;
++			args->scalarOutputCount = 1;
++		}
++		return (IOReturn)rc;
++	}
++
++	case kAKSChangeSecretEpilogue:
++		return kIOReturnSuccess;
++
++	case kAKSVerifyPasswordOpts: {
++		if (args->scalarInputCount < 5) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		int32_t handle = (int32_t)in[0];
++		uint64_t packedPtr = in[2];
++		uint64_t packedLen = in[3];
++		bool isACM = in[4] != 0;
++		if (packedPtr == 0 || packedLen < 8 || packedLen > 1024) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		uint8_t packed[1024];
++		if (copyin((user_addr_t)packedPtr, packed, (size_t)packedLen) != 0) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		const uint8_t * itemPtr = NULL;
++		size_t itemLen = 0;
++		const uint8_t * acmPtr = NULL;
++		size_t acmLen = 0;
++		if (!mini_aks_unpack_verify_buf(packed, (size_t)packedLen, &itemPtr, &itemLen, &acmPtr, &acmLen)) {
++			mini_aks_zero(packed, sizeof(packed));
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		uint8_t stashHandle[16];
++		if (acmLen != 0 && acmLen != sizeof(stashHandle)) {
++			mini_aks_zero(packed, sizeof(packed));
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		bool hasStashHandle = !isACM && acmPtr != NULL && acmLen == sizeof(stashHandle);
++		if (hasStashHandle) {
++			memcpy(stashHandle, acmPtr, sizeof(stashHandle));
++		}
++		uint8_t secret[kMiniAKSMaxSecretLen];
++		size_t secretLen = 0;
++		if (isACM) {
++			if (itemLen != sizeof(stashHandle)) {
++				mini_aks_zero(packed, sizeof(packed));
++				return (IOReturn)kMiniAKSReturnBadArgument;
++			}
++			size_t sz = sizeof(secret);
++			bool found = MiniAppleCredentialManagerLookupPassphrase(itemPtr, 0, secret, &sz);
++			mini_aks_zero(packed, sizeof(packed));
++			if (!found) {
++				if (!MiniAppleKeyStoreHasPasscode()) {
++					secretLen = 0;
++				} else {
++					return (IOReturn)kMiniAKSReturnBadPassword;
++				}
++			} else {
++				secretLen = sz;
++			}
++		} else {
++			if (itemLen > sizeof(secret)) {
++				mini_aks_zero(packed, sizeof(packed));
++				return (IOReturn)kMiniAKSReturnBadArgument;
++			}
++			if (itemLen > 0) {
++				memcpy(secret, itemPtr, itemLen);
++			}
++			secretLen = itemLen;
++			mini_aks_zero(packed, sizeof(packed));
++		}
++		IOLockLock(gAKSLock);
++		int32_t rc = mini_aks_verify_password(gAKSState, handle, secret, secretLen, aksNowSec());
++		IOLockUnlock(gAKSLock);
++		if (rc == kMiniAKSReturnSuccess && hasStashHandle &&
++		    !MiniAppleCredentialManagerStashPassphrase(stashHandle, 0, secret, secretLen)) {
++			rc = kMiniAKSReturnBadArgument;
++		}
++		mini_aks_zero(stashHandle, sizeof(stashHandle));
++		mini_aks_zero(secret, sizeof(secret));
++		return (IOReturn)rc;
++	}
+ 
+-	case kAKSGetSystem:
+-	case kAKSGeneration:
++	case kAKSGeneration: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		uint32_t gen = bag != NULL ? bag->generation : 0;
++		IOLockUnlock(gAKSLock);
+ 		if (args->scalarOutputCount >= 1) {
+-			out[0] = 0;
++			out[0] = gen;
+ 			args->scalarOutputCount = 1;
+ 		}
+ 		return kIOReturnSuccess;
++	}
+ 
+ 	case kAKSGetDeviceState:
+-	case kAKSGetExtendedState:
+-		return answer(args, der, deviceState(der));
++	case kAKSGetExtendedState: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		uint64_t now = aksNowSec();
++		size_t dlen = 0;
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		if (bag != NULL) {
++			dlen = mini_aks_encode_device_state(bag, now, der, sizeof(der));
++		}
++		IOLockUnlock(gAKSLock);
++		if (dlen == 0) {
++			return (IOReturn)kMiniAKSReturnNotFound;
++		}
++		return answer(args, der, dlen);
++	}
+ 
+-	case kAKSGetConfiguration:
+-		return answer(args, der, configuration(der));
++	case kAKSSetConfiguration: {
++		if (args->scalarInputCount < 3) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		int32_t handle = (int32_t)in[0];
++		uint64_t derPtr = in[1];
++		uint64_t derLen = in[2];
++		if (derPtr == 0 || derLen == 0 || derLen > sizeof(der)) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		if (copyin((user_addr_t)derPtr, der, (size_t)derLen) != 0) {
++			return (IOReturn)kMiniAKSReturnBadArgument;
++		}
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		bool ok = bag != NULL && mini_aks_apply_config_der(bag, der, (size_t)derLen);
++		IOLockUnlock(gAKSLock);
++		return ok ? kIOReturnSuccess : (IOReturn)kMiniAKSReturnBadArgument;
++	}
+ 
+-	case kAKSGetBagUUID:
++	case kAKSGetConfiguration: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		size_t dlen = 0;
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		if (bag != NULL) {
++			dlen = mini_aks_encode_configuration(bag, der, sizeof(der));
++		}
++		IOLockUnlock(gAKSLock);
++		if (dlen == 0) {
++			return (IOReturn)kMiniAKSReturnNotFound;
++		}
++		return answer(args, der, dlen);
++	}
++
++	case kAKSGetBagUUID: {
++		int32_t handle = args->scalarInputCount >= 1 ? (int32_t)in[0] : 0;
++		uint8_t bagUUID[16];
++		IOLockLock(gAKSLock);
++		MiniAKSBag * bag = mini_aks_get_bag(gAKSState, handle);
++		if (bag != NULL) {
++			memcpy(bagUUID, bag->uuid, sizeof(bagUUID));
++		}
++		IOLockUnlock(gAKSLock);
++		if (bag == NULL) {
++			return (IOReturn)kMiniAKSReturnNotFound;
++		}
+ 		return answer(args, bagUUID, sizeof(bagUUID));
++	}
+ 
+ 	case kAKSNotifyStateSet:
+-		gAKSNotifyState = true;
++		IOLockLock(gAKSLock);
++		gAKSState->notify_state_set = true;
++		IOLockUnlock(gAKSLock);
+ 		return kIOReturnSuccess;
+ 
+ 	case kAKSWrapKey: {
+@@ -292,9 +711,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 
+ 	case kAKSNotifyStateIsSet:
+ 		if (args->scalarOutputCount < 1) {
+-			return kIOReturnBadArgument;
++			return (IOReturn)kMiniAKSReturnBadArgument;
+ 		}
+-		out[0] = gAKSNotifyState;
++		IOLockLock(gAKSLock);
++		out[0] = gAKSState->notify_state_set ? 1 : 0;
++		IOLockUnlock(gAKSLock);
+ 		args->scalarOutputCount = 1;
+ 		return kIOReturnSuccess;
+ 
+@@ -316,9 +737,47 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++bool
++MiniAppleKeyStoreHasPasscode(void)
++{
++	if (gAKSLock == NULL || gAKSState == NULL) {
++		return false;
++	}
++	IOLockLock(gAKSLock);
++	bool has = gAKSState->bags[0].has_passcode;
++	IOLockUnlock(gAKSLock);
++	return has;
++}
++
++bool
++MiniAppleKeyStoreVerifyPasscode(const uint8_t * secret, size_t len)
++{
++	if (gAKSLock == NULL || gAKSState == NULL) {
++		return len == 0;
++	}
++	IOLockLock(gAKSLock);
++	bool ok = mini_aks_check_bag_secret(&gAKSState->bags[0], secret, len);
++	IOLockUnlock(gAKSLock);
++	return ok;
++}
++
+ void
+ MiniAppleKeyStoreStart(void)
+ {
++	if (gAKSLock == NULL) {
++		gAKSLock = IOLockAlloc();
++	}
++	if (gAKSState == NULL) {
++		gAKSState = (MiniAKSState *)IOMallocData(sizeof(MiniAKSState));
++		if (gAKSState != NULL) {
++			mini_aks_init(gAKSState);
++		}
++	}
++	if (gAKSLock == NULL || gAKSState == NULL) {
++		IOLog("MiniAppleKeyStore: failed to allocate state\n");
++		return;
++	}
++
+ 	/* user space looks for it by class, and by the path IOService:/IOResources/AppleKeyStore */
+ 	IOService * resources = IOService::getResourceService();
+ 	AppleKeyStore * store = OSTypeAlloc(AppleKeyStore);
+diff --git a/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h b/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
+new file mode 100644
+index 0000000..6b5ff7a
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/MiniAppleKeyStoreCore.h
+@@ -0,0 +1,1057 @@
++/*
++ * MiniAppleKeyStoreCore.h: pure C++ software keybag core for MiniAppleKeyStore.
++ *
++ * Implements the kernel-side state machine and wire helpers for AppleKeyStore
++ * selectors used by MobileKeyBag, keybagd, securityd, and LocalAuthentication:
++ *   - PBKDF2-HMAC-SHA256 salted passcode verifier
++ *   - Serialized keybag blob ('HKSB' v1) for aks_save_bag / aks_load_bag
++ *   - Boot-time systembag.kb restore handshake with keybagd --init
++ *   - Two-phase passcode change (aks_change_secret_opts -> save -> set_system -> epilogue)
++ *   - Lock/unlock state machine, grace period, failed-attempt counting and backoff
++ *   - Multi-byte DER device state / configuration encoding and parsing
++ *
++ * Free of IOKit headers so host unit tests compile and verify every path directly.
++ */
++#ifndef _IOKIT_MINIAPPLEKEYSTORECORE_H
++#define _IOKIT_MINIAPPLEKEYSTORECORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum {
++	kMiniAKSReturnSuccess       = 0x00000000,
++	kMiniAKSReturnError         = (int32_t)0xE00002BC, /* kIOReturnError -> MKB -1 */
++	kMiniAKSReturnBadArgument   = (int32_t)0xE00002C2, /* kIOReturnBadArgument -> MKB -17 */
++	kMiniAKSReturnBadPassword   = (int32_t)0xE00002CE, /* kIOReturnNotReady -> MKB -3 */
++	kMiniAKSReturnBusy          = (int32_t)0xE00002D8, /* kIOReturnBusy -> MKB -13 */
++	kMiniAKSReturnNoPermission  = (int32_t)0xE00002E2, /* kIOReturnNotPermitted -> MKB -2 */
++	kMiniAKSReturnNotFound      = (int32_t)0xE00002F0, /* kIOReturnNotFound -> MKB -8 */
++	kMiniAKSReturnNoSpace       = (int32_t)0xE00002BF, /* kIOReturnNoSpace */
++};
++
++enum {
++	kMiniAKSStateLocked         = 0x0001u,
++	kMiniAKSStateNoPin          = 0x0002u,
++	kMiniAKSStateBeenUnlocked   = 0x0004u,
++	kMiniAKSStateThreshold      = 0x0008u,
++};
++
++enum {
++	kMiniAKSLockStateEvent      = 0xe3ffd00du,
++	kMiniAKSFirstUnlockEvent    = 0xe3ffd00fu,
++};
++
++enum {
++	kMiniAKSLockUnlocked        = 0u,
++	kMiniAKSLockLocked          = 1u,
++	kMiniAKSLockLocking         = 2u,
++	kMiniAKSLockDisabled        = 3u,
++};
++
++enum {
++	kMiniAKSMaxBags             = 16,
++	kMiniAKSMaxSecretLen        = 256,
++	kMiniAKSPbkdf2Iters         = 10000u,
++	kMiniAKSBagBlobSize         = 136u,
++	kMiniAKSBagMagic            = 0x42534B48u, /* 'HKSB' */
++	kMiniAKSBagVersion          = 1u,
++};
++
++struct MiniAKSBag {
++	bool     in_use;
++	bool     from_load;
++	bool     has_passcode;
++	bool     locked;
++	bool     unlocked_since_boot;
++	bool     locking_pending;
++	uint32_t generation;
++	uint8_t  uuid[16];
++	uint8_t  salt[16];
++	uint32_t iterations;
++	uint8_t  verifier[32];
++	uint32_t failed_attempts;
++	uint32_t max_unlock_attempts;
++	uint32_t grace_period;
++	uint32_t backoff_delay;
++	uint64_t backoff_until;
++	uint64_t lock_deadline;
++};
++
++struct MiniAKSState {
++	bool       sys_loaded;
++	bool       sys_probed_by_keybagd;
++	bool       notify_state_set;
++	MiniAKSBag bags[kMiniAKSMaxBags]; /* slot 0 = system bag, 1..15 = temp/loaded bags */
++};
++
++struct MiniAKSCallbacks {
++	void (*fill_random)(void * ctx, uint8_t * buf, size_t len);
++};
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
++ * Pure C++ SHA-256 / HMAC-SHA256 / PBKDF2-HMAC-SHA256 (RFC 6234 / RFC 2898)
++ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++static inline void
++mini_aks_zero(void * ptr, size_t len)
++{
++	volatile uint8_t * vp = (volatile uint8_t *)ptr;
++	while (len--) {
++		*vp++ = 0;
++	}
++}
++
++static inline bool
++mini_aks_ct_eq(const uint8_t * a, const uint8_t * b, size_t len)
++{
++	uint8_t diff = 0;
++	for (size_t i = 0; i < len; i++) {
++		diff |= (uint8_t)(a[i] ^ b[i]);
++	}
++	return diff == 0;
++}
++
++static inline uint32_t
++mini_aks_rd32le(const uint8_t * p)
++{
++	uint32_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline void
++mini_aks_wr32le(uint8_t * p, uint32_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline uint32_t
++mini_aks_rotr32(uint32_t x, unsigned n)
++{
++	return (x >> n) | (x << (32u - n));
++}
++
++struct MiniAKSSha256Ctx {
++	uint32_t h[8];
++	uint64_t total_len;
++	uint8_t  buf[64];
++	size_t   buf_len;
++};
++
++static inline void
++mini_aks_sha256_block(uint32_t h[8], const uint8_t block[64])
++{
++	static const uint32_t k[64] = {
++		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
++		0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++		0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
++		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++		0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
++		0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++		0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++		0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
++		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++		0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
++		0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
++		0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++		0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
++		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
++	};
++	uint32_t w[64];
++	for (size_t i = 0; i < 16; i++) {
++		w[i] = ((uint32_t)block[i * 4] << 24) |
++		       ((uint32_t)block[i * 4 + 1] << 16) |
++		       ((uint32_t)block[i * 4 + 2] << 8) |
++		       ((uint32_t)block[i * 4 + 3]);
++	}
++	for (size_t i = 16; i < 64; i++) {
++		uint32_t s0 = mini_aks_rotr32(w[i - 15], 7) ^ mini_aks_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
++		uint32_t s1 = mini_aks_rotr32(w[i - 2], 17) ^ mini_aks_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
++		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++	}
++	uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
++	uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
++	for (size_t i = 0; i < 64; i++) {
++		uint32_t S1 = mini_aks_rotr32(e, 6) ^ mini_aks_rotr32(e, 11) ^ mini_aks_rotr32(e, 25);
++		uint32_t ch = (e & f) ^ ((~e) & g);
++		uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
++		uint32_t S0 = mini_aks_rotr32(a, 2) ^ mini_aks_rotr32(a, 13) ^ mini_aks_rotr32(a, 22);
++		uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++		uint32_t temp2 = S0 + maj;
++		hh = g; g = f; f = e; e = d + temp1;
++		d = c; c = b; b = a; a = temp1 + temp2;
++	}
++	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
++	h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++}
++
++static inline void
++mini_aks_sha256_init(MiniAKSSha256Ctx * ctx)
++{
++	ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u;
++	ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
++	ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu;
++	ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
++	ctx->total_len = 0;
++	ctx->buf_len = 0;
++}
++
++static inline void
++mini_aks_sha256_update(MiniAKSSha256Ctx * ctx, const uint8_t * data, size_t len)
++{
++	ctx->total_len += len;
++	while (len > 0) {
++		size_t take = 64u - ctx->buf_len;
++		if (take > len) {
++			take = len;
++		}
++		memcpy(ctx->buf + ctx->buf_len, data, take);
++		ctx->buf_len += take;
++		data += take;
++		len -= take;
++		if (ctx->buf_len == 64u) {
++			mini_aks_sha256_block(ctx->h, ctx->buf);
++			ctx->buf_len = 0;
++		}
++	}
++}
++
++static inline void
++mini_aks_sha256_final(MiniAKSSha256Ctx * ctx, uint8_t out[32])
++{
++	uint64_t bit_len = ctx->total_len * 8u;
++	ctx->buf[ctx->buf_len++] = 0x80u;
++	if (ctx->buf_len > 56u) {
++		memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
++		mini_aks_sha256_block(ctx->h, ctx->buf);
++		ctx->buf_len = 0;
++	}
++	memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
++	for (size_t i = 0; i < 8; i++) {
++		ctx->buf[56u + i] = (uint8_t)(bit_len >> (56u - 8u * i));
++	}
++	mini_aks_sha256_block(ctx->h, ctx->buf);
++	for (size_t i = 0; i < 8; i++) {
++		out[i * 4]     = (uint8_t)(ctx->h[i] >> 24);
++		out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
++		out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
++		out[i * 4 + 3] = (uint8_t)(ctx->h[i]);
++	}
++}
++
++static inline void
++mini_aks_sha256(const uint8_t * data, size_t len, uint8_t out[32])
++{
++	MiniAKSSha256Ctx ctx;
++	mini_aks_sha256_init(&ctx);
++	if (len > 0 && data != NULL) {
++		mini_aks_sha256_update(&ctx, data, len);
++	}
++	mini_aks_sha256_final(&ctx, out);
++}
++
++static inline void
++mini_aks_hmac_sha256(const uint8_t * key, size_t key_len,
++    const uint8_t * msg1, size_t msg1_len,
++    const uint8_t * msg2, size_t msg2_len,
++    uint8_t out[32])
++{
++	uint8_t kbuf[64];
++	memset(kbuf, 0, sizeof(kbuf));
++	if (key_len > 64u) {
++		mini_aks_sha256(key, key_len, kbuf);
++	} else if (key_len > 0 && key != NULL) {
++		memcpy(kbuf, key, key_len);
++	}
++	uint8_t pad[64];
++	for (size_t i = 0; i < 64u; i++) {
++		pad[i] = (uint8_t)(kbuf[i] ^ 0x36u);
++	}
++	MiniAKSSha256Ctx ictx;
++	mini_aks_sha256_init(&ictx);
++	mini_aks_sha256_update(&ictx, pad, 64u);
++	if (msg1_len > 0 && msg1 != NULL) {
++		mini_aks_sha256_update(&ictx, msg1, msg1_len);
++	}
++	if (msg2_len > 0 && msg2 != NULL) {
++		mini_aks_sha256_update(&ictx, msg2, msg2_len);
++	}
++	uint8_t inner[32];
++	mini_aks_sha256_final(&ictx, inner);
++
++	for (size_t i = 0; i < 64u; i++) {
++		pad[i] = (uint8_t)(kbuf[i] ^ 0x5cu);
++	}
++	MiniAKSSha256Ctx octx;
++	mini_aks_sha256_init(&octx);
++	mini_aks_sha256_update(&octx, pad, 64u);
++	mini_aks_sha256_update(&octx, inner, 32u);
++	mini_aks_sha256_final(&octx, out);
++
++	mini_aks_zero(kbuf, sizeof(kbuf));
++	mini_aks_zero(pad, sizeof(pad));
++	mini_aks_zero(inner, sizeof(inner));
++}
++
++static inline void
++mini_aks_pbkdf2_sha256(const uint8_t * pwd, size_t pwd_len,
++    const uint8_t * salt, size_t salt_len, uint32_t iters, uint8_t out[32])
++{
++	static const uint8_t blk1[4] = { 0, 0, 0, 1 };
++	uint8_t u[32];
++	uint8_t acc[32];
++	if (iters == 0) {
++		iters = 1;
++	}
++	mini_aks_hmac_sha256(pwd, pwd_len, salt, salt_len, blk1, 4u, u);
++	memcpy(acc, u, 32u);
++	for (uint32_t i = 1; i < iters; i++) {
++		mini_aks_hmac_sha256(pwd, pwd_len, u, 32u, NULL, 0, u);
++		for (size_t j = 0; j < 32u; j++) {
++			acc[j] ^= u[j];
++		}
++	}
++	memcpy(out, acc, 32u);
++	mini_aks_zero(u, sizeof(u));
++	mini_aks_zero(acc, sizeof(acc));
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
++ * DER SET { SEQUENCE { UTF8String key, INTEGER value } } encoder and parser
++ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++static inline size_t
++mini_aks_der_put_u64(uint8_t * buf, size_t cap, size_t off, const char * key, uint64_t val)
++{
++	size_t klen = strlen(key);
++	uint8_t vbytes[9];
++	size_t vlen = 0;
++
++	if (val == 0) {
++		vbytes[0] = 0;
++		vlen = 1;
++	} else {
++		uint8_t tmp[8];
++		size_t n = 0;
++		uint64_t x = val;
++		while (x > 0) {
++			tmp[n++] = (uint8_t)(x & 0xffu);
++			x >>= 8;
++		}
++		if (tmp[n - 1] & 0x80u) {
++			vbytes[vlen++] = 0x00u;
++		}
++		for (size_t i = 0; i < n; i++) {
++			vbytes[vlen++] = tmp[n - 1 - i];
++		}
++	}
++
++	size_t seq_inner = 2u + klen + 2u + vlen;
++	if (off + 2u + seq_inner > cap || klen > 127u || seq_inner > 127u) {
++		return off;
++	}
++	buf[off++] = 0x30u;
++	buf[off++] = (uint8_t)seq_inner;
++	buf[off++] = 0x0cu;
++	buf[off++] = (uint8_t)klen;
++	memcpy(buf + off, key, klen);
++	off += klen;
++	buf[off++] = 0x02u;
++	buf[off++] = (uint8_t)vlen;
++	memcpy(buf + off, vbytes, vlen);
++	off += vlen;
++	return off;
++}
++
++static inline size_t
++mini_aks_der_finish_set(uint8_t * buf, size_t cap, size_t body_end)
++{
++	/* Reserve 3 bytes at start (0..3) while building, then shift to exact header size. */
++	size_t body_len = body_end - 3u;
++	if (body_len < 128u) {
++		memmove(buf + 2u, buf + 3u, body_len);
++		buf[0] = 0x31u;
++		buf[1] = (uint8_t)body_len;
++		return 2u + body_len;
++	}
++	if (body_len < 256u && 3u + body_len <= cap) {
++		buf[0] = 0x31u;
++		buf[1] = 0x81u;
++		buf[2] = (uint8_t)body_len;
++		return 3u + body_len;
++	}
++	return 0;
++}
++
++static inline bool
++mini_aks_der_read_len(const uint8_t * buf, size_t len, size_t * io_off, size_t * out_len)
++{
++	if (*io_off >= len) {
++		return false;
++	}
++	uint8_t b = buf[(*io_off)++];
++	if ((b & 0x80u) == 0) {
++		*out_len = b;
++		return *out_len <= len - *io_off;
++	}
++	size_t n = b & 0x7fu;
++	if (n == 0 || n > 4 || n > len - *io_off) {
++		return false;
++	}
++	size_t v = 0;
++	for (size_t i = 0; i < n; i++) {
++		v = (v << 8) | buf[(*io_off)++];
++	}
++	*out_len = v;
++	return *out_len <= len - *io_off;
++}
++
++static inline bool
++mini_aks_apply_config_der(MiniAKSBag * bag, const uint8_t * der, size_t len)
++{
++	if (bag == NULL || der == NULL || len < 2 || der[0] != 0x31u) {
++		return false;
++	}
++	size_t off = 1;
++	size_t set_len = 0;
++	if (!mini_aks_der_read_len(der, len, &off, &set_len)) {
++		return false;
++	}
++	size_t end = off + set_len;
++	while (off < end) {
++		if (der[off++] != 0x30u) {
++			return false;
++		}
++		size_t seq_len = 0;
++		if (!mini_aks_der_read_len(der, end, &off, &seq_len)) {
++			return false;
++		}
++		size_t seq_end = off + seq_len;
++		if (off >= seq_end || der[off++] != 0x0cu) {
++			off = seq_end;
++			continue;
++		}
++		size_t klen = 0;
++		if (!mini_aks_der_read_len(der, seq_end, &off, &klen)) {
++			return false;
++		}
++		const char * key = (const char *)(der + off);
++		off += klen;
++		if (off >= seq_end) {
++			off = seq_end;
++			continue;
++		}
++		uint8_t vtag = der[off++];
++		size_t vlen = 0;
++		if (!mini_aks_der_read_len(der, seq_end, &off, &vlen)) {
++			return false;
++		}
++		if (vtag == 0x02u && vlen > 0 && vlen <= 8) {
++			uint64_t val = 0;
++			for (size_t i = 0; i < vlen; i++) {
++				val = (val << 8) | der[off + i];
++			}
++			if (klen == 2 && memcmp(key, "bd", 2) == 0) {
++				bag->backoff_delay = (uint32_t)val;
++			} else if (klen == 2 && memcmp(key, "gp", 2) == 0) {
++				bag->grace_period = (uint32_t)val;
++			} else if (klen == 3 && memcmp(key, "mua", 3) == 0) {
++				bag->max_unlock_attempts = (uint32_t)val;
++			}
++		}
++		off = seq_end;
++	}
++	return true;
++}
++
++/* Unpack sub_1E4AE8028 buffer used by aks_verify_password_with_opts (selector 0x2a). */
++static inline bool
++mini_aks_unpack_verify_buf(const uint8_t * packed, size_t packed_len,
++    const uint8_t ** out_secret, size_t * out_secret_len,
++    const uint8_t ** out_acm = NULL, size_t * out_acm_len = NULL)
++{
++	if (out_acm != NULL) {
++		*out_acm = NULL;
++	}
++	if (out_acm_len != NULL) {
++		*out_acm_len = 0;
++	}
++	if (packed == NULL || packed_len < 8u || out_secret == NULL || out_secret_len == NULL) {
++		return false;
++	}
++	uint32_t count = mini_aks_rd32le(packed);
++	if (count < 1u || count > 8u) {
++		return false;
++	}
++	uint32_t len0 = mini_aks_rd32le(packed + 4u);
++	if (len0 > packed_len - 8u || len0 > kMiniAKSMaxSecretLen) {
++		return false;
++	}
++	*out_secret = packed + 8u;
++	*out_secret_len = len0;
++	if (count >= 2u) {
++		size_t pad0 = (4u - (len0 & 3u)) & 3u;
++		size_t off1 = 8u + (size_t)len0 + pad0;
++		if (off1 + 4u > packed_len) {
++			return false;
++		}
++		uint32_t len1 = mini_aks_rd32le(packed + off1);
++		if (len1 > packed_len - (off1 + 4u)) {
++			return false;
++		}
++		if (out_acm != NULL && out_acm_len != NULL) {
++			*out_acm = packed + off1 + 4u;
++			*out_acm_len = len1;
++		}
++	}
++	return true;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
++ * Keybag State Machine & Serialization
++ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++static inline void
++mini_aks_default_uuid(uint8_t uuid[16])
++{
++	static const uint8_t kDefaultUUID[16] = {
++		0x61, 0x6e, 0x6e, 0x69, 0x62, 0x61, 0x6c, 0x65,
++		0x00, 0x6b, 0x65, 0x79, 0x62, 0x61, 0x67, 0x01
++	};
++	memcpy(uuid, kDefaultUUID, 16u);
++}
++
++static inline void
++mini_aks_fill_bag_default(MiniAKSBag * bag)
++{
++	memset(bag, 0, sizeof(*bag));
++	bag->in_use = true;
++	bag->from_load = false;
++	bag->has_passcode = false;
++	bag->locked = false;
++	bag->unlocked_since_boot = true;
++	bag->generation = 1u;
++	bag->iterations = kMiniAKSPbkdf2Iters;
++	bag->max_unlock_attempts = 10u;
++	bag->grace_period = 0u;
++	bag->backoff_delay = 0u;
++	mini_aks_default_uuid(bag->uuid);
++}
++
++static inline void
++mini_aks_init(MiniAKSState * st)
++{
++	memset(st, 0, sizeof(*st));
++	mini_aks_fill_bag_default(&st->bags[0]);
++	st->sys_loaded = false;
++	st->sys_probed_by_keybagd = false;
++	st->notify_state_set = false;
++}
++
++static inline void
++mini_aks_refresh_timers(MiniAKSBag * bag, uint64_t now_sec)
++{
++	if (bag->locking_pending && now_sec >= bag->lock_deadline) {
++		bag->locking_pending = false;
++		if (bag->has_passcode) {
++			bag->locked = true;
++		}
++	}
++	if (bag->backoff_until != 0 && now_sec >= bag->backoff_until) {
++		bag->backoff_until = 0;
++	}
++}
++
++static inline uint64_t
++mini_aks_backoff_remaining(const MiniAKSBag * bag, uint64_t now_sec)
++{
++	if (bag->backoff_until > now_sec) {
++		return bag->backoff_until - now_sec;
++	}
++	return 0;
++}
++
++static inline uint32_t
++mini_aks_backoff_for_attempts(const MiniAKSBag * bag, uint32_t attempts)
++{
++	uint32_t sec = 0;
++	if (attempts >= 8u) {
++		sec = 3600u;
++	} else if (attempts == 7u) {
++		sec = 900u;
++	} else if (attempts == 6u) {
++		sec = 300u;
++	} else if (attempts == 5u) {
++		sec = 60u;
++	}
++	if (attempts >= 5u && bag->backoff_delay > sec) {
++		sec = bag->backoff_delay;
++	}
++	return sec;
++}
++
++static inline void
++mini_aks_set_bag_secret(MiniAKSBag * bag, const uint8_t * secret, size_t len,
++    const MiniAKSCallbacks * cb, void * cb_ctx)
++{
++	if (secret == NULL || len == 0) {
++		bag->has_passcode = false;
++		bag->locked = false;
++		bag->locking_pending = false;
++		bag->failed_attempts = 0;
++		bag->backoff_until = 0;
++		mini_aks_zero(bag->salt, sizeof(bag->salt));
++		mini_aks_zero(bag->verifier, sizeof(bag->verifier));
++		return;
++	}
++	if (cb != NULL && cb->fill_random != NULL) {
++		cb->fill_random(cb_ctx, bag->salt, sizeof(bag->salt));
++	} else {
++		for (size_t i = 0; i < sizeof(bag->salt); i++) {
++			bag->salt[i] = (uint8_t)(0xA5u ^ (uint8_t)(bag->generation * 17u + i * 13u));
++		}
++	}
++	bag->iterations = kMiniAKSPbkdf2Iters;
++	mini_aks_pbkdf2_sha256(secret, len, bag->salt, sizeof(bag->salt), bag->iterations, bag->verifier);
++	bag->has_passcode = true;
++}
++
++static inline bool
++mini_aks_check_bag_secret(const MiniAKSBag * bag, const uint8_t * secret, size_t len)
++{
++	if (!bag->has_passcode) {
++		return len == 0;
++	}
++	if (secret == NULL || len == 0 || len > kMiniAKSMaxSecretLen) {
++		return false;
++	}
++	uint8_t derived[32];
++	mini_aks_pbkdf2_sha256(secret, len, bag->salt, sizeof(bag->salt),
++	    bag->iterations ? bag->iterations : kMiniAKSPbkdf2Iters, derived);
++	bool match = mini_aks_ct_eq(derived, bag->verifier, sizeof(derived));
++	mini_aks_zero(derived, sizeof(derived));
++	return match;
++}
++
++static inline MiniAKSBag *
++mini_aks_get_bag(MiniAKSState * st, int32_t handle)
++{
++	if (handle < 0 || handle >= kMiniAKSMaxBags) {
++		return NULL;
++	}
++	if (handle == 0) {
++		return &st->bags[0];
++	}
++	return st->bags[handle].in_use ? &st->bags[handle] : NULL;
++}
++
++static inline int32_t
++mini_aks_alloc_slot(MiniAKSState * st)
++{
++	for (int32_t i = 1; i < kMiniAKSMaxBags; i++) {
++		if (!st->bags[i].in_use) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++/* System bag lookup with keybagd --init boot handshake. */
++static inline int32_t
++mini_aks_get_system(MiniAKSState * st, bool is_keybagd, int32_t * out_handle)
++{
++	if (st == NULL) {
++		return kMiniAKSReturnBadArgument;
++	}
++	if (!st->sys_loaded) {
++		if (is_keybagd && !st->sys_probed_by_keybagd) {
++			st->sys_probed_by_keybagd = true;
++			return kMiniAKSReturnNotFound;
++		}
++		mini_aks_fill_bag_default(&st->bags[0]);
++		st->sys_loaded = true;
++	}
++	if (out_handle != NULL) {
++		*out_handle = 0;
++	}
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_create_bag(MiniAKSState * st, const uint8_t * secret, size_t secret_len,
++    const MiniAKSCallbacks * cb, void * cb_ctx, int32_t * out_handle)
++{
++	if (st == NULL || out_handle == NULL || secret_len > kMiniAKSMaxSecretLen) {
++		return kMiniAKSReturnBadArgument;
++	}
++	int32_t slot = mini_aks_alloc_slot(st);
++	if (slot < 0) {
++		return kMiniAKSReturnNoSpace;
++	}
++	mini_aks_fill_bag_default(&st->bags[slot]);
++	if (cb != NULL && cb->fill_random != NULL) {
++		cb->fill_random(cb_ctx, st->bags[slot].uuid, sizeof(st->bags[slot].uuid));
++	}
++	mini_aks_set_bag_secret(&st->bags[slot], secret, secret_len, cb, cb_ctx);
++	*out_handle = slot;
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_save_bag(MiniAKSState * st, int32_t handle, uint8_t * out_buf, size_t * io_len)
++{
++	MiniAKSBag * bag = mini_aks_get_bag(st, handle);
++	if (bag == NULL || out_buf == NULL || io_len == NULL) {
++		return kMiniAKSReturnBadArgument;
++	}
++	if (*io_len < kMiniAKSBagBlobSize) {
++		return kMiniAKSReturnNoSpace;
++	}
++	uint8_t blob[kMiniAKSBagBlobSize];
++	memset(blob, 0, sizeof(blob));
++	mini_aks_wr32le(blob + 0, kMiniAKSBagMagic);
++	mini_aks_wr32le(blob + 4, kMiniAKSBagVersion);
++	mini_aks_wr32le(blob + 8, bag->has_passcode ? 1u : 0u);
++	mini_aks_wr32le(blob + 12, bag->generation);
++	memcpy(blob + 16, bag->uuid, 16u);
++	memcpy(blob + 32, bag->salt, 16u);
++	mini_aks_wr32le(blob + 48, bag->iterations);
++	memcpy(blob + 52, bag->verifier, 32u);
++	mini_aks_wr32le(blob + 84, bag->failed_attempts);
++	mini_aks_wr32le(blob + 88, bag->max_unlock_attempts);
++	mini_aks_wr32le(blob + 92, bag->grace_period);
++	mini_aks_wr32le(blob + 96, bag->backoff_delay);
++	mini_aks_wr32le(blob + 100, 0u);
++	mini_aks_sha256(blob, 104u, blob + 104u);
++
++	memcpy(out_buf, blob, kMiniAKSBagBlobSize);
++	*io_len = kMiniAKSBagBlobSize;
++	mini_aks_zero(blob, sizeof(blob));
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_load_bag(MiniAKSState * st, const uint8_t * blob, size_t len, int32_t * out_handle)
++{
++	if (st == NULL || blob == NULL || out_handle == NULL || len < kMiniAKSBagBlobSize) {
++		return kMiniAKSReturnBadArgument;
++	}
++	if (mini_aks_rd32le(blob + 0) != kMiniAKSBagMagic ||
++	    mini_aks_rd32le(blob + 4) != kMiniAKSBagVersion) {
++		return kMiniAKSReturnBadArgument;
++	}
++	uint8_t digest[32];
++	mini_aks_sha256(blob, 104u, digest);
++	bool valid = mini_aks_ct_eq(digest, blob + 104u, 32u);
++	mini_aks_zero(digest, sizeof(digest));
++	if (!valid) {
++		return kMiniAKSReturnBadArgument;
++	}
++
++	int32_t slot = mini_aks_alloc_slot(st);
++	if (slot < 0) {
++		return kMiniAKSReturnNoSpace;
++	}
++	MiniAKSBag * bag = &st->bags[slot];
++	mini_aks_fill_bag_default(bag);
++	bag->from_load = true;
++	uint32_t flags = mini_aks_rd32le(blob + 8);
++	bag->has_passcode = (flags & 1u) != 0;
++	bag->generation = mini_aks_rd32le(blob + 12);
++	memcpy(bag->uuid, blob + 16, 16u);
++	memcpy(bag->salt, blob + 32, 16u);
++	bag->iterations = mini_aks_rd32le(blob + 48);
++	if (bag->iterations == 0 || bag->iterations > 200000u) {
++		bag->iterations = kMiniAKSPbkdf2Iters;
++	}
++	memcpy(bag->verifier, blob + 52, 32u);
++	bag->failed_attempts = mini_aks_rd32le(blob + 84);
++	bag->max_unlock_attempts = mini_aks_rd32le(blob + 88);
++	bag->grace_period = mini_aks_rd32le(blob + 92);
++	bag->backoff_delay = mini_aks_rd32le(blob + 96);
++	bag->locked = bag->has_passcode;
++	bag->unlocked_since_boot = !bag->has_passcode;
++	*out_handle = slot;
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_unload_bag(MiniAKSState * st, int32_t handle)
++{
++	if (st == NULL || handle < 0 || handle >= kMiniAKSMaxBags) {
++		return kMiniAKSReturnBadArgument;
++	}
++	if (handle == 0) {
++		return kMiniAKSReturnSuccess;
++	}
++	mini_aks_zero(&st->bags[handle], sizeof(st->bags[handle]));
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_set_system(MiniAKSState * st, int32_t src_handle, int32_t target_uid,
++    const uint8_t * secret, size_t secret_len, bool * out_changed)
++{
++	if (out_changed != NULL) {
++		*out_changed = false;
++	}
++	if (st == NULL || target_uid != 0) {
++		return kMiniAKSReturnBadArgument;
++	}
++	MiniAKSBag * src = mini_aks_get_bag(st, src_handle);
++	if (src == NULL) {
++		return kMiniAKSReturnNotFound;
++	}
++	if (src_handle != 0) {
++		MiniAKSBag next = *src;
++		next.in_use = true;
++		if (src->from_load) {
++			/* Restored from disk at boot: locked before first unlock if passcode is set. */
++			if (next.has_passcode && secret != NULL && secret_len > 0 &&
++			    mini_aks_check_bag_secret(&next, secret, secret_len)) {
++				next.locked = false;
++				next.unlocked_since_boot = true;
++			} else {
++				next.locked = next.has_passcode;
++				next.unlocked_since_boot = !next.has_passcode;
++			}
++		} else {
++			/* Live passcode change: remain unlocked with cleared failure state. */
++			next.locked = false;
++			next.locking_pending = false;
++			next.unlocked_since_boot = true;
++			next.failed_attempts = 0;
++			next.backoff_until = 0;
++		}
++		st->bags[0] = next;
++		mini_aks_zero(&next, sizeof(next));
++	}
++	st->sys_loaded = true;
++	if (out_changed != NULL) {
++		*out_changed = true;
++	}
++	return kMiniAKSReturnSuccess;
++}
++
++static inline uint32_t
++mini_aks_compute_state_flags(MiniAKSBag * bag, uint64_t now_sec)
++{
++	mini_aks_refresh_timers(bag, now_sec);
++	if (!bag->has_passcode) {
++		return kMiniAKSStateNoPin | kMiniAKSStateBeenUnlocked;
++	}
++	uint32_t flags = 0;
++	if (bag->locked) {
++		flags |= kMiniAKSStateLocked;
++	}
++	if (bag->unlocked_since_boot) {
++		flags |= kMiniAKSStateBeenUnlocked;
++	}
++	if (bag->max_unlock_attempts > 0 && bag->failed_attempts >= bag->max_unlock_attempts) {
++		flags |= kMiniAKSStateThreshold;
++	}
++	return flags;
++}
++
++static inline uint32_t
++mini_aks_compute_lock_state(MiniAKSBag * bag, uint64_t now_sec)
++{
++	mini_aks_refresh_timers(bag, now_sec);
++	if (!bag->has_passcode) {
++		return kMiniAKSLockDisabled;
++	}
++	if (bag->locked) {
++		return kMiniAKSLockLocked;
++	}
++	if (bag->locking_pending) {
++		return kMiniAKSLockLocking;
++	}
++	return kMiniAKSLockUnlocked;
++}
++
++static inline int32_t
++mini_aks_lock_device(MiniAKSState * st, int32_t handle, bool now, uint64_t now_sec, bool * out_changed)
++{
++	if (out_changed != NULL) {
++		*out_changed = false;
++	}
++	MiniAKSBag * bag = mini_aks_get_bag(st, handle);
++	if (bag == NULL) {
++		return kMiniAKSReturnNotFound;
++	}
++	if (!bag->has_passcode) {
++		return kMiniAKSReturnSuccess;
++	}
++	if (now || bag->grace_period == 0) {
++		bool was_locked = bag->locked;
++		bag->locked = true;
++		bag->locking_pending = false;
++		bag->lock_deadline = 0;
++		if (out_changed != NULL) {
++			*out_changed = !was_locked;
++		}
++	} else if (!bag->locked) {
++		bag->locking_pending = true;
++		bag->lock_deadline = now_sec + bag->grace_period;
++		if (out_changed != NULL) {
++			*out_changed = true;
++		}
++	}
++	return kMiniAKSReturnSuccess;
++}
++
++static inline int32_t
++mini_aks_unlock_device(MiniAKSState * st, int32_t handle, const uint8_t * secret, size_t len,
++    uint64_t now_sec, bool * out_changed)
++{
++	if (out_changed != NULL) {
++		*out_changed = false;
++	}
++	MiniAKSBag * bag = mini_aks_get_bag(st, handle);
++	if (bag == NULL) {
++		return kMiniAKSReturnNotFound;
++	}
++	mini_aks_refresh_timers(bag, now_sec);
++	if (!bag->has_passcode) {
++		bag->locked = false;
++		bag->locking_pending = false;
++		bag->unlocked_since_boot = true;
++		return kMiniAKSReturnSuccess;
++	}
++	if (mini_aks_backoff_remaining(bag, now_sec) > 0) {
++		return kMiniAKSReturnBusy;
++	}
++	if (mini_aks_check_bag_secret(bag, secret, len)) {
++		bool was_locked = bag->locked || bag->locking_pending || !bag->unlocked_since_boot;
++		bag->locked = false;
++		bag->locking_pending = false;
++		bag->lock_deadline = 0;
++		bag->unlocked_since_boot = true;
++		bag->failed_attempts = 0;
++		bag->backoff_until = 0;
++		if (out_changed != NULL) {
++			*out_changed = was_locked;
++		}
++		return kMiniAKSReturnSuccess;
++	}
++	bag->failed_attempts++;
++	uint32_t wait_sec = mini_aks_backoff_for_attempts(bag, bag->failed_attempts);
++	if (wait_sec > 0) {
++		bag->backoff_until = now_sec + wait_sec;
++	}
++	return kMiniAKSReturnBadPassword;
++}
++
++static inline int32_t
++mini_aks_verify_password(MiniAKSState * st, int32_t handle, const uint8_t * secret, size_t len,
++    uint64_t now_sec)
++{
++	MiniAKSBag * bag = mini_aks_get_bag(st, handle);
++	if (bag == NULL) {
++		return kMiniAKSReturnNotFound;
++	}
++	mini_aks_refresh_timers(bag, now_sec);
++	if (!bag->has_passcode) {
++		return len == 0 ? kMiniAKSReturnSuccess : kMiniAKSReturnBadPassword;
++	}
++	if (mini_aks_backoff_remaining(bag, now_sec) > 0) {
++		return kMiniAKSReturnBusy;
++	}
++	if (mini_aks_check_bag_secret(bag, secret, len)) {
++		bag->failed_attempts = 0;
++		bag->backoff_until = 0;
++		return kMiniAKSReturnSuccess;
++	}
++	bag->failed_attempts++;
++	uint32_t wait_sec = mini_aks_backoff_for_attempts(bag, bag->failed_attempts);
++	if (wait_sec > 0) {
++		bag->backoff_until = now_sec + wait_sec;
++	}
++	return kMiniAKSReturnBadPassword;
++}
++
++static inline int32_t
++mini_aks_change_secret(MiniAKSState * st, int32_t handle,
++    const uint8_t * old_secret, size_t old_len,
++    const uint8_t * new_secret, size_t new_len,
++    uint64_t now_sec, const MiniAKSCallbacks * cb, void * cb_ctx, int32_t * out_temp_handle)
++{
++	if (st == NULL || out_temp_handle == NULL ||
++	    old_len > kMiniAKSMaxSecretLen || new_len > kMiniAKSMaxSecretLen) {
++		return kMiniAKSReturnBadArgument;
++	}
++	if (handle == 0 && !st->sys_loaded) {
++		mini_aks_fill_bag_default(&st->bags[0]);
++		st->sys_loaded = true;
++	}
++	MiniAKSBag * cur = mini_aks_get_bag(st, handle);
++	if (cur == NULL) {
++		return kMiniAKSReturnNotFound;
++	}
++	mini_aks_refresh_timers(cur, now_sec);
++	if (cur->has_passcode && mini_aks_backoff_remaining(cur, now_sec) > 0) {
++		return kMiniAKSReturnBusy;
++	}
++	if (!mini_aks_check_bag_secret(cur, old_secret, old_len)) {
++		if (cur->has_passcode) {
++			cur->failed_attempts++;
++			uint32_t wait_sec = mini_aks_backoff_for_attempts(cur, cur->failed_attempts);
++			if (wait_sec > 0) {
++				cur->backoff_until = now_sec + wait_sec;
++			}
++		}
++		return kMiniAKSReturnBadPassword;
++	}
++	int32_t slot = mini_aks_alloc_slot(st);
++	if (slot < 0) {
++		return kMiniAKSReturnNoSpace;
++	}
++	MiniAKSBag * next = &st->bags[slot];
++	*next = *cur;
++	next->in_use = true;
++	next->from_load = false;
++	next->generation = cur->generation + 1u;
++	next->failed_attempts = 0;
++	next->backoff_until = 0;
++	next->locked = false;
++	next->locking_pending = false;
++	next->unlocked_since_boot = true;
++	mini_aks_set_bag_secret(next, new_secret, new_len, cb, cb_ctx);
++	*out_temp_handle = slot;
++	return kMiniAKSReturnSuccess;
++}
++
++static inline size_t
++mini_aks_encode_device_state(MiniAKSBag * bag, uint64_t now_sec, uint8_t * buf, size_t cap)
++{
++	uint32_t ss = mini_aks_compute_state_flags(bag, now_sec);
++	uint32_t sls = mini_aks_compute_lock_state(bag, now_sec);
++	uint64_t sb = mini_aks_backoff_remaining(bag, now_sec);
++	size_t off = 3u;
++
++	off = mini_aks_der_put_u64(buf, cap, off, "sb", sb);
++	off = mini_aks_der_put_u64(buf, cap, off, "sr", 0);
++	off = mini_aks_der_put_u64(buf, cap, off, "ss", ss);
++	off = mini_aks_der_put_u64(buf, cap, off, "sas", 0);
++	off = mini_aks_der_put_u64(buf, cap, off, "sfa", bag->failed_attempts);
++	off = mini_aks_der_put_u64(buf, cap, off, "sgs", bag->generation);
++	off = mini_aks_der_put_u64(buf, cap, off, "sls", sls);
++	off = mini_aks_der_put_u64(buf, cap, off, "sgpe", bag->grace_period > 0 ? 1u : 0u);
++	off = mini_aks_der_put_u64(buf, cap, off, "srcd", 0);
++	return mini_aks_der_finish_set(buf, cap, off);
++}
++
++static inline size_t
++mini_aks_encode_configuration(const MiniAKSBag * bag, uint8_t * buf, size_t cap)
++{
++	size_t off = 3u;
++	off = mini_aks_der_put_u64(buf, cap, off, "bd", bag->backoff_delay);
++	off = mini_aks_der_put_u64(buf, cap, off, "gp", bag->grace_period);
++	off = mini_aks_der_put_u64(buf, cap, off, "mua", bag->max_unlock_attempts);
++	return mini_aks_der_finish_set(buf, cap, off);
++}
++
++#endif /* _IOKIT_MINIAPPLEKEYSTORECORE_H */
+diff --git a/xnu/files/iokit/Kernel/MiniDrivers.h b/xnu/files/iokit/Kernel/MiniDrivers.h
+index df7f49c..07e8390 100644
+--- a/xnu/files/iokit/Kernel/MiniDrivers.h
++++ b/xnu/files/iokit/Kernel/MiniDrivers.h
+@@ -6,7 +6,6 @@
+  *   MiniIOSurface.cpp              IOSurface: pixel buffers shared between processes
+  *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
+  *   MiniAppleARMBacklight.cpp      AppleARMBacklight: the display's brightness, as CoreBrightness sets it
+- *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
+  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
+  */
+ #ifndef _IOKIT_MINIDRIVERS_H
+@@ -21,11 +20,20 @@ void MiniM2ScalerStart(IOService * provider);
+ void MiniIOMobileFramebufferStart(IOService * provider);
+ void MiniAppleARMBacklightStart(IOService * provider);
+ void MiniAppleKeyStoreStart(void);
++void MiniAppleCredentialManagerStart(void);
+ void MiniIONetworkStackStart(void);
+ extern "C" void MiniAHSFirmwareReadyNotifierStart(void);
+ extern "C" void AnnibaleBTStart(const char * bsdname, const uint8_t * address);
+ extern "C" void AnnibaleBTSetAddress(const uint8_t * address);
+ 
++/* Between AppleKeyStore and AppleCredentialManager: passcode state and ACM passphrase lookup. */
++bool MiniAppleKeyStoreHasPasscode(void);
++bool MiniAppleKeyStoreVerifyPasscode(const uint8_t * secret, size_t len);
++bool MiniAppleCredentialManagerLookupPassphrase(const uint8_t handle[16],
++    uint32_t purpose, uint8_t * outBuf, size_t * ioLen);
++bool MiniAppleCredentialManagerStashPassphrase(const uint8_t handle[16],
++    uint32_t purpose, const uint8_t * secret, size_t len);
++
+ /* A 32-bit number into a property dictionary (IOMobileFramebuffer's modes, the backlight's parameters). */
+ static inline void
+ setNumber(OSDictionary * dict, const char * key, uint64_t value)
+diff --git a/xnu26/patches/30-iokit%conf%files.patch b/xnu26/patches/30-iokit%conf%files.patch
+index 192d322..9d52084 100644
+--- a/xnu26/patches/30-iokit%conf%files.patch
++++ b/xnu26/patches/30-iokit%conf%files.patch
+@@ -2,7 +2,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
+ index c72c690d7c74..b91083851d1b 100644
+ --- a/iokit/conf/files
+ +++ b/iokit/conf/files
+-@@ -80,12 +80,27 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
++@@ -80,12 +80,28 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+  
+  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+@@ -16,6 +16,7 @@ index c72c690d7c74..b91083851d1b 100644
+ +iokit/Kernel/AnnibaleBT.cpp				optional iokitcpp
+ +iokit/Kernel/AnnibaleBattery.cpp			optional iokitcpp
+ +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+++iokit/Kernel/MiniAppleCredentialManager.cpp		optional iokitcpp
+ +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleNVRAM.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleSMC.cpp				optional iokitcpp

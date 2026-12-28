@@ -1,0 +1,296 @@
+From a40a66d56639a22b8a707c80f46c602699fd422a Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Sat, 19 Dec 2026 06:54:19 +0800
+Subject: [PATCH 04/23] graphics: carry separate depth and stencil attachments
+ into the pass
+
+Metal allows the depth and stencil attachments of one pass to be two
+textures (a Depth32Float beside a Stencil8); this GPU keeps stencil
+nowhere but beside a depth channel. The pass used to be encoded with
+neither attachment in that case, which cost the game its shadowed and
+stencilled geometry. The depth texture is now the pass zsbuf with the
+stencil aspect operating on its combined storage, and the pair's
+sizes, sample counts and load/store actions are logged once per shape
+towards honouring the stencil texture's own bytes.
+
+The batch also carries the capture instrumentation the varying-linkage
+root cause was measured with: vertex captures now keep fragment
+shaders, fragment buffer contents, entry names and the draw shape the
+host replay harness needs, and the replay-vertex mode keeps both
+stages.
+
+Tested: on device (rounds g48capture through g51linkfix) the capture
+feeds the replay that proved the linkage fault and its fix; in-game
+rendering verified in docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md.
+Refs: docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md
+
+(cherry picked from commit f1237aac75ada5e4ff27e10027be7ea11587b6a5)
+---
+ tools/userland-driver/annibalemetal.m         | 13 +++-
+ .../annibalemetal_commandbuffer.inc           |  1 +
+ tools/userland-driver/annibalemetal_diag.inc  | 62 ++++++++++++++++---
+ .../annibalemetal_renderencoder.inc           | 50 ++++++++++++++-
+ tools/userland-driver/annibalemetal_work.inc  |  2 +
+ .../annibalemetal_work_private.h              |  1 +
+ 6 files changed, 114 insertions(+), 15 deletions(-)
+
+diff --git a/tools/userland-driver/annibalemetal.m b/tools/userland-driver/annibalemetal.m
+index 3a61dd1..240dcb8 100644
+--- a/tools/userland-driver/annibalemetal.m
++++ b/tools/userland-driver/annibalemetal.m
+@@ -343,6 +343,14 @@
+ 	unsigned pass_opengl_mode_enabled;
+ 	unsigned point_coord_yflip_enabled;
+ 	float alpha_test_reference;
++
++	/* The stencil attachment when it is not the texture `depth` carries: Metal allows
++	 * the two attachments of a pass to be two textures (a Depth32Float beside a
++	 * Stencil8), which this GPU cannot map onto two buffers -- stencil lives nowhere
++	 * but beside a depth channel. The depth texture is the pass's zsbuf and the
++	 * stencil aspect operates on its combined storage; the stencil texture's own
++	 * bytes take no part yet. air_metal_render.h carries the whole of it. */
++	struct rwa_texture *stencil;
+ };
+ 
+ /*
+@@ -465,11 +473,12 @@
+ 		   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
+ 	       "struct rwa_render_info here is not the shape air_metal.c asserts, and this "
+ 	       "one the LIBRARY writes into: too short is a buffer overrun");
+-_Static_assert(sizeof(struct rwa_draw) == 344 &&
++_Static_assert(sizeof(struct rwa_draw) == 352 &&
+ 		   offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
+ 		   offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
+ 		   offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
+-		   offsetof(struct rwa_draw, alpha_test_reference) == 336,
++		   offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
++		   offsetof(struct rwa_draw, stencil) == 344,
+ 	       "struct rwa_draw here is not the shape air_metal.c asserts: pass state was "
+ 	       "inserted in the middle, or only one of the two copies was rebuilt");
+ 
+diff --git a/tools/userland-driver/annibalemetal_commandbuffer.inc b/tools/userland-driver/annibalemetal_commandbuffer.inc
+index 00cdffa..d202aed 100644
+--- a/tools/userland-driver/annibalemetal_commandbuffer.inc
++++ b/tools/userland-driver/annibalemetal_commandbuffer.inc
+@@ -709,6 +709,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
+ 		 * (-setViewport: has the whole of it). Without a viewport the contract's
+ 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
+ 		.depth = [work->depth mesaTexture],
++		.stencil = [work->stencil mesaTexture],
+ 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
+ 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
+ 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
+diff --git a/tools/userland-driver/annibalemetal_diag.inc b/tools/userland-driver/annibalemetal_diag.inc
+index 2129ed1..0067318 100644
+--- a/tools/userland-driver/annibalemetal_diag.inc
++++ b/tools/userland-driver/annibalemetal_diag.inc
+@@ -218,8 +218,9 @@ rw_keep_air(const void *render, NSData *vertex, const char *vertex_name, NSData
+ 	[rw_kept[i].vertex release];
+ 	[rw_kept[i].fragment release];
+ 	rw_kept[i].render = render;
+-	rw_kept[i].vertex = !matched || getenv("ANNIBALE_REPLAY_VERTEX") != NULL ? [vertex copy] : nil;
+-	rw_kept[i].fragment = matched ? nil : [fragment copy];
++	bool replay = getenv("ANNIBALE_REPLAY_VERTEX") != NULL;
++	rw_kept[i].vertex = !matched || replay ? [vertex copy] : nil;
++	rw_kept[i].fragment = matched && !replay ? nil : [fragment copy];
+ 	snprintf(rw_kept[i].vertex_name, sizeof(rw_kept[0].vertex_name), "%s",
+ 		 vertex_name ? vertex_name : "(none)");
+ 	snprintf(rw_kept[i].fragment_name, sizeof(rw_kept[0].fragment_name), "%s",
+@@ -460,13 +461,17 @@ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit,
+ {
+ 	@autoreleasepool {
+ 		NSMutableDictionary *buffers = [NSMutableDictionary dictionary];
+-		NSData *vertex = nil;
+-		NSString *entry = nil;
++		NSMutableDictionary *fragment_buffers = [NSMutableDictionary dictionary];
++		NSMutableDictionary *capture = [NSMutableDictionary dictionary];
++		NSData *vertex = nil, *fragment = nil;
++		NSString *entry = nil, *fragment_entry = nil;
+ 		pthread_mutex_lock(&rw_kept_lock);
+ 		for (unsigned i = 0; i < rw_kept_count; i++) {
+ 			if (rw_kept[i].render == render) {
+ 				vertex = [[rw_kept[i].vertex retain] autorelease];
++				fragment = [[rw_kept[i].fragment retain] autorelease];
+ 				entry = [NSString stringWithUTF8String:rw_kept[i].vertex_name];
++				fragment_entry = [NSString stringWithUTF8String:rw_kept[i].fragment_name];
+ 				break;
+ 			}
+ 		}
+@@ -482,20 +487,57 @@ rw_capture_vertex(AnnibaleMetalWork *work, const void *render, unsigned commit,
+ 			const uint8_t *bytes = [buffer contents];
+ 			size_t offset = work->vertexBufferOffsets[i], size = [buffer length];
+ 			if (!bytes || offset > size) {
+-				rw_print("vertex capture: unreadable buffer %u of commit %u work %u\n", i, commit, index);
++				rw_print("vertex capture: unreadable vertex buffer %u of commit %u work %u\n",
++				    i, commit, index);
+ 				return;
+ 			}
+ 			buffers[[@(i) stringValue]] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
+ 			    length:size - offset freeWhenDone:NO];
+ 		}
+-		NSDictionary *capture = @{@"entry":entry, @"vertex":vertex, @"buffers":buffers,
+-		    @"primitive":@(work->primitive), @"indexed":@(work->indexBuffer != nil),
+-		    @"start":@(work->vertexStart), @"count":@(work->vertexCount),
+-		    @"baseInstance":@(work->baseInstance), @"instances":@(work->instanceCount)};
++		for (unsigned i = 0; i < work->count; i++) {
++			id<MTLBuffer> buffer = work->buffers[i];
++			if (!buffer)
++				continue;
++			const uint8_t *bytes = [buffer contents];
++			size_t offset = work->bufferOffsets[i], size = [buffer length];
++			if (!bytes || offset > size) {
++				rw_print("vertex capture: unreadable fragment buffer %u of commit %u work %u\n",
++				    i, commit, index);
++				return;
++			}
++			fragment_buffers[[@(i) stringValue]] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
++			    length:size - offset freeWhenDone:NO];
++		}
++		capture[@"entry"] = entry;
++		capture[@"vertex"] = vertex;
++		capture[@"buffers"] = buffers;
++		capture[@"fragmentBuffers"] = fragment_buffers;
++		if (fragment)
++			capture[@"fragment"] = fragment;
++		if (fragment_entry)
++			capture[@"fragmentEntry"] = fragment_entry;
++		capture[@"primitive"] = @(work->primitive);
++		capture[@"indexed"] = @(work->indexBuffer != nil);
++		capture[@"start"] = @(work->vertexStart);
++		capture[@"count"] = @(work->vertexCount);
++		capture[@"baseInstance"] = @(work->baseInstance);
++		capture[@"instances"] = @(work->instanceCount);
++		capture[@"baseVertex"] = @(work->baseVertex);
++		capture[@"indexType"] = @(work->indexType);
++		capture[@"indexOffset"] = @(work->indexBufferOffset);
++		if (work->indexBuffer != nil) {
++			id<MTLBuffer> buffer = work->indexBuffer;
++			const uint8_t *bytes = [buffer contents];
++			size_t offset = work->indexBufferOffset, size = [buffer length];
++			if (bytes && offset <= size)
++				capture[@"indexBytes"] = [NSData dataWithBytesNoCopy:(void *)(bytes + offset)
++				    length:size - offset freeWhenDone:NO];
++		}
++		NSDictionary *capture_plist = [[capture copy] autorelease];
+ 		NSString *name = [NSString stringWithFormat:@"rv-%d-%u-%u.plist", getpid(), commit, index];
+ 		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+ 		NSError *error = nil;
+-		NSData *plist = [NSPropertyListSerialization dataWithPropertyList:capture
++		NSData *plist = [NSPropertyListSerialization dataWithPropertyList:capture_plist
+ 		    format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+ 		if (plist && [plist writeToFile:path options:NSDataWritingAtomic error:&error])
+ 			rw_print("vertex capture: %lu bytes at %s\n", (unsigned long)[plist length],
+diff --git a/tools/userland-driver/annibalemetal_renderencoder.inc b/tools/userland-driver/annibalemetal_renderencoder.inc
+index 8847f59..6b4afad 100644
+--- a/tools/userland-driver/annibalemetal_renderencoder.inc
++++ b/tools/userland-driver/annibalemetal_renderencoder.inc
+@@ -365,6 +365,7 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
+ 	BOOL _clears;
+ 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
+ 	id _depth;
++	id _stencil;
+ 	id _depthStencilState;
+ 	float _clearDepth;
+ 	unsigned _clearStencil;
+@@ -494,9 +495,50 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
+ 	id stex = [sa texture];
+ 
+ 	if (ztex != nil && stex != nil && ztex != stex) {
+-		rw_print("the depth attachment and the stencil attachment are two "
+-		         "different textures; one texture carries both aspects here, so this "
+-		         "pass is encoded with neither\n");
++		/*
++		 * Metal's two textures over one pass. This GPU keeps stencil nowhere but
++		 * beside a depth channel, so the library renders the pass into the depth
++		 * texture's combined storage and the stencil aspect operates there; the
++		 * stencil texture's own bytes neither enter nor leave the pass yet
++		 * (rwa_draw.stencil). What is logged once per shape is everything the copy
++		 * decision needs: the two sizes, the sample counts and the four load/store
++		 * actions, since a stencil that is always cleared and never stored costs
++		 * nothing to honour exactly inside the pass.
++		 */
++		_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
++		_stencil = [rw_attachment_view(stex, [sa level], [sa slice]) retain];
++		unsigned long long sig =
++		    (unsigned long long)[ztex width] * 1315423911u ^ (unsigned long long)[ztex height] << 13 ^
++		    (unsigned long long)[stex width] << 26 ^ (unsigned long long)[stex height] << 39 ^
++		    (unsigned long long)([za loadAction] + 3 * [za storeAction] +
++		                         9 * [sa loadAction] + 27 * [sa storeAction]) << 52 ^
++		    (unsigned long long)[ztex sampleCount];
++		static unsigned long long seen[32];
++		static unsigned seenCount;
++		bool known = false;
++		for (unsigned i = 0; i < seenCount && i < 32; i++)
++			known |= seen[i] == sig;
++		if (!known) {
++			if (seenCount < 32) seen[seenCount++] = sig;
++			rw_print("separate depth/stencil pass: depth %lux%lu fmt %lu %lu samples "
++			         "load %lu store %lu, stencil %lux%lu fmt %lu load %lu store %lu; "
++			         "the depth texture is the zsbuf and the stencil texture's own "
++			         "bytes take no part yet\n",
++			         (unsigned long)[ztex width], (unsigned long)[ztex height],
++			         (unsigned long)[ztex pixelFormat], (unsigned long)[ztex sampleCount],
++			         (unsigned long)[za loadAction], (unsigned long)[za storeAction],
++			         (unsigned long)[stex width], (unsigned long)[stex height],
++			         (unsigned long)[stex pixelFormat],
++			         (unsigned long)[sa loadAction], (unsigned long)[sa storeAction]);
++		}
++		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
++			_clearDepth = (float)[za clearDepth];
++			_clearsDepth = YES;
++		}
++		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
++			_clearStencil = (unsigned)[sa clearStencil];
++			_clearsStencil = YES;
++		}
+ 	} else {
+ 		if (ztex != nil) {
+ 			_depth = [rw_attachment_view(ztex, [za level], [za slice]) retain];
+@@ -739,6 +781,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
+ 			work->clearColor[i][c] = _clearColor[i][c];
+ 	}
+ 	work->depth = _depth;
++	work->stencil = _stencil;
+ 	work->depthStencilState = _depthStencilState;
+ 	work->clearDepth = _clearDepth;
+ 	work->clearStencil = _clearStencil;
+@@ -807,6 +850,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
+ 		work->resolve[i] = _resolve[i];
+ 	}
+ 	work->depth = _depth;
++	work->stencil = _stencil;
+ 	work->depthStencilState = _depthStencilState;
+ 	work->stencilReference[0] = _stencilReference[0];
+ 	work->stencilReference[1] = _stencilReference[1];
+diff --git a/tools/userland-driver/annibalemetal_work.inc b/tools/userland-driver/annibalemetal_work.inc
+index dd305b3..b1fd8c1 100644
+--- a/tools/userland-driver/annibalemetal_work.inc
++++ b/tools/userland-driver/annibalemetal_work.inc
+@@ -12,6 +12,7 @@
+ 	[(id)pipeline retain];
+ 	[(id)render retain];
+ 	[depth retain];
++	[stencil retain];
+ 	[depthStencilState retain];
+ 	[indexBuffer retain];
+ 	[sharedEvent retain];
+@@ -45,6 +46,7 @@
+ 		[(id)pipeline release];
+ 		[(id)render release];
+ 		[depth release];
++		[stencil release];
+ 		[depthStencilState release];
+ 		[indexBuffer release];
+ 		[sharedEvent release];
+diff --git a/tools/userland-driver/annibalemetal_work_private.h b/tools/userland-driver/annibalemetal_work_private.h
+index 6e05708..30712b2 100644
+--- a/tools/userland-driver/annibalemetal_work_private.h
++++ b/tools/userland-driver/annibalemetal_work_private.h
+@@ -48,6 +48,7 @@ enum RWCopyKind { RW_COPY_NONE, RW_COPY_BUFFER, RW_COPY_TEXTURE, RW_COPY_MIPMAP,
+ 	 * two attachment descriptors over one texture and a pass that clears the depth and
+ 	 * keeps the stencil is ordinary. */
+ 	id depth;
++	id stencil;   /* the separate stencil attachment, when it is not `depth` (rwa_draw) */
+ 	id depthStencilState;
+ 	float clearDepth;
+ 	unsigned clearStencil;

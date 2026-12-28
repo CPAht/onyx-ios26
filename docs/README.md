@@ -1,0 +1,57 @@
+# 文档入口
+
+项目概况见[仓库 README](../README.md)，维护规则见 [AGENTS.md](../AGENTS.md)。本文按用途索引文档；每篇文档开头的适用范围（镜像版本、机器、日期）决定它的适用条件，设备操作以现行手册为准。
+
+## 1. 当前进展与任务
+
+- [diag17：内核页对齐批量修复（2026-12-28）](progress/2026-12-28-diag17-16k-page-fix.md)：`diag16` 的纹理创建失败根因、修改清单、构建与注入校验、待上机验收项。**当前最新一轮。**
+- [diag14～diag16：SpringBoard 首帧与 A8XX 描述符（2026-12-28）](progress/2026-12-28-diag14-16-springboard-draw.md)：per-client IOVA、LRZ base、A8XX 描述符修复，fence 全部 `wrc=0` 的实测证据。
+- [分区与用户态重建（2026-12-24）](progress/2026-12-24-partition-and-userland.md)：清除 iOS18 残留、`darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB 的划分依据。
+- [RAM-only bring-up 第一轮（2026-12-21）](progress/2026-12-21-ram-only-bringup.md)：从 fastboot 临时引导到 GPU step14 的完整链路。
+- [签名绕过突破（2026-12-21）](progress/2026-12-21-signature-bypass.md)：三个 boot-arg 消除 `ContextService.xpc` panic。
+- [早期现状快照（2026-12-21）](progress/2026-12-21-status-snapshot.md)：当时的能力表，保留作对照。
+- [路线图（2026-12-28）](plan/2026-12-28-roadmap.md)：阶段划分、验收门禁、仓库形态演进。
+- [待办与候选](backlog/README.md)：按图形、系统、外设、工程分类的下一步候选。
+
+## 2. 使用与部署
+
+- [体验说明](user-guide.md)：在另一台同机型手机上复现的完整步骤。
+- [双系统分区与持久化部署](plan/dual-boot-setup.md)：B 槽 + `darwin*` 分区，含回滚。
+- [真机调试手册](plan/device-test-playbook.md)：刷机、抓日志、判据、失败回退。
+- [排查与协作手册](plan/debugging-and-collaboration.md)：与外部模型协作、批量修复、证据留存。
+- [早期 UEFI 启动壳手册](plan/uboot-boot-shell.md)：RAM-only 阶段怎么搭启动链，仍适用于排查 loader 问题。
+- [BRINGUP 完整执行手册](plan/bringup-playbook.md)：2026-12-21 版全流程，历史参考。
+
+## 3. 架构与契约
+
+- [架构总览](plan/architecture.md)：启动链、内存、GPU、用户态注入、数据流。
+- [跨层契约登记](contracts/README.md)：内核 sysctl / IOKit selector / boot-arg / 分区号等会跨仓库变动的常量。
+- [硬件规格对账（2026-12-21）](analysis/2026-12-21-hardware-audit.md)：真机 DTB 与 bugreport 逐项核对。
+
+## 4. 专题分析
+
+- [K90 v0.3.9 全量逆向与 onyx 移植矩阵（2026-12-28）](analysis/2026-12-28-k90-v039-codebase-review.md)：六个仓库逐目录拆解，三档可移植性。
+- [A8XX 纹理与采样描述符布局（2026-12-28）](analysis/2026-12-28-a8xx-descriptor-layout.md)：对照 Mesa 26.2.5 的 `fd6_view` / `tu_sampler` 重排 packer。
+- [内核 16 KB 页与 BO_MAP 冲突（2026-12-28）](analysis/2026-12-28-16k-page-bo-map.md)：`kIOReturnBadArgument` 的完整因果链。
+- [LRZ base 寄存器错写（2026-12-28）](analysis/2026-12-28-lrz-base.md)：`diag15` 的 SMMU fault 根因。
+- [参考项目跑通机制（2026-12-20）](analysis/2026-12-20-reference-project-mechanism.md)：K90 / 同 SoC 项目为什么能跑起来。
+- [评估与适配方案（2026-12-21）](analysis/2026-12-21-adaptation-plan.md)：K90 到 onyx 的分层复用评估。
+- [ABC 三路线攻克结论（2026-12-21）](analysis/2026-12-21-abc-three-routes.md)：三条技术路线的实测判定。
+- [双内核路线决策（2026-12-21）](analysis/2026-12-21-dual-kernel-decision.md)：路线选择与放弃理由。
+- [显示链移植实现方案（2026-12-21）](analysis/2026-12-21-display-chain.md)：源像素到 framebuffer 的方案。
+- [源像素合成攻坚（2026-12-21）](analysis/2026-12-21-source-pixel-compositing.md)：与参考项目的对照。
+- [GPU step1 野地址根因（2026-12-21）](analysis/2026-12-21-gpu-step1-wild-address.md)：RSC 基址 `0x16520000` → `0x17a20000`。
+- [GPU 首帧止损点报告（2026-12-21）](analysis/2026-12-21-gpu-first-frame-stop.md)：L0–L4 判据。
+
+## 5. 放置规则
+
+| 内容 | 位置 |
+|---|---|
+| 未完成事项、候选方向与验收条件 | [backlog/](backlog/README.md) |
+| 批次安排、架构决策、常设手册 | `plan/` |
+| 原理、根因、调研与实测数据 | `analysis/` |
+| 一轮一事的结果与专题链接 | `progress/` |
+| 会跨仓库变动的常量 | [contracts/](contracts/README.md) |
+| 脚本参数与产物 | 各脚本的 `--help` 与 [开发指南](development.md) |
+
+新增、移动或改名文档后同步更新本文件与所有引用。

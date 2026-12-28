@@ -1,0 +1,45 @@
+# 跨层契约的机器可读副本。改这里必须同步 docs/contracts/README.md。
+
+[device]
+codename = "onyx"
+marketing = "Redmi Turbo 4 Pro / POCO F7"
+soc = "SM8735"
+ram_gib = 16
+storage = "1 TiB UFS 4.1"
+panel = "1280x2772@120Hz"
+touch = "Novatek NT38771"
+
+[target]
+product = "iPhone18,2"
+ios_version = "26.6.2"
+ios_build = "23G90"
+xnu = "12377.121.6"
+
+[gpu]
+chip_id = 0x44030000
+name = "Adreno 825"
+generation = "A8XX"
+max_buffers = 8192
+buffer_slot_bytes = 56
+kernel_page_bytes = 16384
+scanout_align_bytes = 4096
+
+[iokit]
+bo_map_method = 3
+kIOReturnBadArgument = -536870206
+
+[partitions]
+system = { name = "darwin", size_gib = 16, role = "readonly system volume" }
+data = { name = "darwin_var", size_gib = 240, role = "/private/var" }
+nvram = { name = "darwin_nvram", size_mib = 32, role = "nvram + panic" }
+
+[boot]
+image_magic = "ANDROID!"
+payload_magic = "XNUP"
+entry_align = 16
+entries = ["loader.efi", "kernel", "ramdisk", "resident", "bootlogo", "cmdline"]
+
+[logs]
+bootui_wait = "[BootUI] Sustaining the boot overlay"
+texture_nil = "newTextureWithDescriptor: -> nil"
+draw_skip = "DRAW-SKIP"

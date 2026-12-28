@@ -1,0 +1,30 @@
+From 825ba159a464c8d0aaa9062a8e66b99a337abb53 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 15:29:25 +0800
+Subject: [PATCH 23/23] onyx: restore APFS synthetic alias accept-existing-dir
+ semantics for staged apps
+
+---
+ xnu/files/bsd/miscfs/apfs/apfs_vfsops.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+index ba8e88a..caf981a 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -759,8 +759,14 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 		goto out;
+ 	}
+ 	if (vnode_lookup(path, 0, &vp, vfs_context_current()) == 0) {
++		/* DBG onyx: a name that already exists as a directory of the volume (the staged applications
++		 * already placed in /Applications) is what the synthetic alias would stand for: say yes. */
++		if (vnode_vtype(vp) == VDIR) {
++			error = 0;
++		} else {
++			error = EEXIST;
++		}
+ 		vnode_put(vp);
+-		error = EEXIST;
+ 		goto out;
+ 	}
+ 	path[slash - path == 0 ? 1 : slash - path] = '\0';     /* the parent ("/" for "/name") */

@@ -1,0 +1,966 @@
+From a74eb6a7773e452b7c31b004fe186eb46bf81eff Mon Sep 17 00:00:00 2001
+From: iola1999 <iola1999@foxmail.com>
+Date: Mon, 21 Dec 2026 15:12:22 +0800
+Subject: [PATCH 14/23] sensors: add SPU provider for six-axis device motion
+
+CMDeviceMotion received no samples because the kernel had no
+AppleSPUHIDDevice provider and CoreMotion rejected the old vendor
+payload before dispatch. Add the in-tree SPU service family, a
+virtual-service registry binding and the 52-byte type-3 event queue.
+Keep the sensor snapshot ABI and enable the sensor diagnostics by
+default.
+
+Tested: test-adsp-ipcrtr-sensors.py passes; on device, kernel
+12377-p14spu36 in round kernel-12377-p14spu36-p14spu50 delivered
+CMDeviceMotion samples and Safari rotated to landscape.
+Refs: P14, docs/plan/2026-12-21-p14-device-motion-provider-design.md
+
+(cherry picked from commit f0ace833c2cb806e29fa89a7d1f48af32839dcb5)
+---
+ tools/tests/test-adsp-ipcrtr-sensors.py       |  37 ++
+ xnu/files/bsd/dev/annibale/annibale_battery.c |   2 +
+ xnu/files/bsd/dev/annibale/annibale_sensors.c |  37 +-
+ .../bsd/dev/annibale/annibale_sensors_ssc.inc |  37 +-
+ xnu/files/bsd/sys/annibale_sensors.h          |  16 +
+ xnu/files/iokit/Kernel/AnnibaleSPU.cpp        | 562 ++++++++++++++++++
+ xnu/files/iokit/Kernel/MiniDrivers.h          |   1 +
+ .../pexpert/gen/annibale_boot_defaults.h      |   1 +
+ xnu26/patches/30-iokit%conf%files.patch       |   1 +
+ 9 files changed, 680 insertions(+), 14 deletions(-)
+ create mode 100644 xnu/files/iokit/Kernel/AnnibaleSPU.cpp
+
+diff --git a/tools/tests/test-adsp-ipcrtr-sensors.py b/tools/tests/test-adsp-ipcrtr-sensors.py
+index 0d82ba6..483c8b4 100644
+--- a/tools/tests/test-adsp-ipcrtr-sensors.py
++++ b/tools/tests/test-adsp-ipcrtr-sensors.py
+@@ -192,6 +192,7 @@ static int sysctl_io_number(struct sysctl_req *req, int old, size_t size, int *o
+ }
+ __SYSCTL_ALS__
+ static uint32_t gyro_diag_enabled;
++static uint32_t mag_diag_enabled;
+ __SSC_INC__
+ 
+ static void replace_service_during_send(void)
+@@ -204,6 +205,12 @@ static uint32_t accel_diag_enabled;
+ static int mock_euid;
+ static int kauth_cred_get(void) { return mock_euid; }
+ static int suser(int uid, void *ignored) { (void)ignored; return uid != 0 ? EPERM : 0; }
++static int annibale_spu_set_virtual_id(uint64_t value) { (void)value; return 0; }
++static int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length)
++{
++    (void)registry_id; (void)data; (void)length;
++    return 0;
++}
+ 
+ static int accel_ioctl(unsigned long cmd, void *data)
+ {
+@@ -530,6 +537,36 @@ int main(void) {
+         assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
+         assert(ssc_motion_snapshot(&ssc_accel, &after, false) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
+     }
++    {
++        const uint64_t mag_lo = 0x4142434445464748ULL, mag_hi = 0x5152535455565758ULL;
++        uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };
++        pb_put_fixed64(&sw, 1u, mag_lo); pb_put_fixed64(&sw, 2u, mag_hi);
++        struct pb_writer ew = { ep, sizeof(ep), 0, false };
++        pb_put_len_delim(&ew, 1u, "mag", 3u);
++        pb_put_len_delim(&ew, 2u, sb, sw.pos);
++        uint32_t tx_before = g_qrtr_tx_count;
++        mag_diag_enabled = 1;
++        size_t plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH,
++            SNS_SUID_MSGID_EVENT, ep, ew.pos);
++        ssc_qrtr_rx(NULL, 5u, 18u, qmi, build_qmi_ind(qmi, pb, plen));
++        assert(ssc_mag.suid.valid && ssc_mag.suid.low == mag_lo && ssc_mag.suid.high == mag_hi);
++        sensors_ssc_tick();
++        assert(g_qrtr_tx_count == tx_before + 1u);
++        uint32_t vals[3] = { 0x41200000u, 0xc1200000u, 0x00000000u };
++        struct pb_writer sample_writer = { ep, sizeof(ep), 0, false };
++        pb_put_len_delim(&sample_writer, 1u, vals, sizeof(vals));
++        pb_put_tag(&sample_writer, 2u, 0u); pb_put_varint(&sample_writer, 3u);
++        plen = build_event_msg(pb, sizeof(pb), mag_lo, mag_hi, SNS_STD_SENSOR_MSGID_EVENT,
++            ep, sample_writer.pos);
++        ssc_qrtr_rx(NULL, 5u, 18u, qmi, build_qmi_ind(qmi, pb, plen));
++        assert(ssc_mag.sample.sequence == 1u && ssc_mag.sample.sensor_xyz_milli[0] == 10000 &&
++            ssc_mag.sample.sensor_xyz_milli[1] == -10000 && ssc_mag.sample.sensor_xyz_milli[2] == 0);
++        mag_diag_enabled = 1;
++        struct annibale_motion_snapshot_v2 mag_snapshot;
++        assert(accel_ioctl(ANNIBALE_SENSORS_GET_MAG_V2, &mag_snapshot) == 0);
++        assert(mag_snapshot.sample.sequence == 1u);
++        mag_diag_enabled = 0;
++    }
+     {
+         ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 19u);
+         assert(ssc_srv_up && ssc_als_suid.valid && ssc_prox_suid.valid && ssc_accel.suid.valid);
+diff --git a/xnu/files/bsd/dev/annibale/annibale_battery.c b/xnu/files/bsd/dev/annibale/annibale_battery.c
+index 8b3bc9b..3d46046 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_battery.c
++++ b/xnu/files/bsd/dev/annibale/annibale_battery.c
+@@ -34,6 +34,7 @@ extern void annibale_ipa_init(void);
+ extern void annibale_modem_init(void);
+ /* iokit/Kernel/AnnibaleSMC.cpp: the AppleSMC-class stub iOS services match on */
+ extern bool AnnibaleSMCStart(void);                            /* iokit/Kernel/AnnibaleSMC.cpp */
++extern bool AnnibaleSPUStart(void);                            /* iokit/Kernel/AnnibaleSPU.cpp */
+ extern bool AnnibaleBatteryStart(void);                        /* iokit/Kernel/AnnibaleBattery.cpp */
+ 
+ #define ARB_CORE_PHYS           0x0c400000UL
+@@ -1232,6 +1233,7 @@ annibale_battery_init(void)
+ 	/* batteryintelligenced aborts without an AppleSMC service to enumerate keys from, and again
+ 	 * when its first XPC activity finds no IOPMPowerSource (readings start seconds later) */
+ 	if (!AnnibaleSMCStart()) { printf("battery: the AppleSMC stub failed to register\n"); }
++	if (!AnnibaleSPUStart()) { printf("battery: the AppleSPUHIDDevice provider failed to register\n"); }
+ 	if (!AnnibaleBatteryStart()) { printf("battery: the power source service failed to register\n"); }
+ 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) { return; }
+ 	battery_trace_boot();
+diff --git a/xnu/files/bsd/dev/annibale/annibale_sensors.c b/xnu/files/bsd/dev/annibale/annibale_sensors.c
+index 44c468b..866a566 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_sensors.c
++++ b/xnu/files/bsd/dev/annibale/annibale_sensors.c
+@@ -44,6 +44,9 @@
+ #include <sys/annibale_input.h>
+ #include <sys/annibale_rpmh.h>
+ #include <sys/annibale_sensors.h>
++
++extern int annibale_spu_set_virtual_id(uint64_t value);
++extern int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+@@ -101,7 +104,7 @@ static LCK_MTX_DECLARE(sensors_lck, &sensors_lck_grp);
+ static vm_offset_t gcc_base, tlmm_base;
+ static bool initialized;
+ static int hw_i2c_mode;
+-static uint32_t accel_diag_enabled, gyro_diag_enabled;
++static uint32_t accel_diag_enabled, gyro_diag_enabled, mag_diag_enabled;
+ static int probe_mode;
+ 
+ /* Bitbang driver state, written once at init and then read-only in the poll loop. */
+@@ -438,6 +441,23 @@ annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at)
+ 	return 0;
+ }
+ 
++int
++annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at)
++{
++	if (xyz == NULL || received_at == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&sensors_lck);
++	if (!ssc_srv_up || !ssc_mag.suid.valid || ssc_mag.sample.received_at == 0) {
++		lck_mtx_unlock(&sensors_lck);
++		return EAGAIN;
++	}
++	memcpy(xyz, ssc_mag.sample.sensor_xyz_milli, sizeof(int32_t) * 3);
++	*received_at = ssc_mag.sample.received_at;
++	lck_mtx_unlock(&sensors_lck);
++	return 0;
++}
++
+ /* ---- sysctl handlers: kern.annibale.als_lux and kern.annibale.prox_near ---------------------- */
+ 
+ static int
+@@ -644,6 +664,11 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
+ 		if (gyro_diag_enabled != 1) return ENOTTY;
+ 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+ 		return ssc_motion_snapshot(&ssc_gyro, data, cmd == ANNIBALE_SENSORS_GET_GYRO_V2);
++	case ANNIBALE_SENSORS_GET_MAG_V1:
++	case ANNIBALE_SENSORS_GET_MAG_V2:
++		if (mag_diag_enabled != 1) return ENOTTY;
++		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
++		return ssc_motion_snapshot(&ssc_mag, data, cmd == ANNIBALE_SENSORS_GET_MAG_V2);
+ 	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V1: {
+ 		struct annibale_environment_snapshot_v1 *out = (struct annibale_environment_snapshot_v1 *)data;
+ 		lck_mtx_lock(&sensors_lck);
+@@ -724,6 +749,15 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
+ 		lck_mtx_unlock(&sensors_lck);
+ 		return 0;
+ 	}
++	case ANNIBALE_SENSORS_SET_SPU_ID:
++		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
++		return annibale_spu_set_virtual_id(*(const uint64_t *)data);
++	case ANNIBALE_SENSORS_SPU_EVENT: {
++		const struct annibale_spu_event *event = (const struct annibale_spu_event *)data;
++		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
++		if (event->length == 0 || event->length > sizeof(event->data)) return EINVAL;
++		return annibale_spu_post_event(event->registry_id, event->data, event->length);
++	}
+ 	default:
+ 		return ENOTTY;
+ 	}
+@@ -847,6 +881,7 @@ annibale_sensors_init(void)
+ 	lck_mtx_unlock(&sensors_lck);
+ 	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
+ 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
++	PE_parse_boot_argn("sensors_mag_diag", &mag_diag_enabled, sizeof(mag_diag_enabled));
+ 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
+ 	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
+ 	parse_scan_boot_arg();
+diff --git a/xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc b/xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc
+index 82c3e88..1662f57 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc
+@@ -1,6 +1,5 @@
+ /*
+- * Native ADSP QMI SNS_CLIENT (service 400 / 0x190, node 5) client for ambient_light, proximity
+- * and accel.
++ * Native ADSP QMI SNS_CLIENT (service 400 / 0x190, node 5) client for ambient_light, proximity, accel, gyro and mag.
+  *
+  * Uses annibale_qrtr directly (independent of Wi-Fi MHI transport setup) to:
+  *   1. Look up service 400 (QMI_SNS_CLIENT, v1 inst 0) over ADSP SMEM GLINK IPCRTR.
+@@ -58,7 +57,7 @@ static bool ssc_srv_up;
+ static uint32_t ssc_pending_lookups, ssc_pending_configs;
+ static uint64_t ssc_service_generation;
+ static uint16_t ssc_txn_id;
+-static struct ssc_suid ssc_als_suid, ssc_prox_suid;
++static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_mag_suid __attribute__((unused));
+ static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
+ static uint32_t ssc_cfg_logs;
+ static struct ssc_motion_stream {
+@@ -66,10 +65,10 @@ static struct ssc_motion_stream {
+ 	annibale_motion_snapshot_v1 sample;
+ 	uint64_t ssc_ticks;
+ 	bool has_ssc_ticks;
+-} ssc_accel, ssc_gyro;
++} ssc_accel, ssc_gyro, ssc_mag;
+ 
+ enum ssc_sensor_id {
+-	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_SENSOR_COUNT
++	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_MAG, SSC_SENSOR_COUNT
+ };
+ 
+ static const struct {
+@@ -81,6 +80,7 @@ static const struct {
+ 	[SSC_REGISTRY] = { "registry", NULL },
+ 	[SSC_ACCEL] = { "accel", &ssc_accel.suid },
+ 	[SSC_GYRO] = { "gyro", &ssc_gyro.suid },
++	[SSC_MAG] = { "mag", &ssc_mag.suid },
+ };
+ 
+ static int
+@@ -472,7 +472,9 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
+ 	lck_mtx_lock(&sensors_lck);
+ 	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+ 		struct ssc_suid *suid = ssc_sensors[i].suid;
+-		if (suid != NULL && !suid->valid && (i != SSC_GYRO || gyro_diag_enabled == 1) &&
++		if (suid != NULL && !suid->valid &&
++		    (i != SSC_GYRO || gyro_diag_enabled == 1) &&
++		    (i != SSC_MAG || mag_diag_enabled == 1) &&
+ 		    strcmp(dtype, ssc_sensors[i].name) == 0) {
+ 			*suid = first;
+ 			ssc_pending_configs |= 1u << i;
+@@ -508,7 +510,8 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
+ 	if (ssc_cfg_logs < 8u) {
+ 		ssc_cfg_logs++;
+ 		say("sensors-ssc: %s stream config: %u Hz\n",
+-		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
++		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" :
++		    ssc_suid_is(uid, &ssc_mag.suid) ? "mag" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
+ 		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
+ 	}
+ }
+@@ -542,8 +545,10 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
+ 	lck_mtx_unlock(&sensors_lck);
+ 	if (count <= 8u || count % 300u == 0) {
+ 		say("sensors-ssc: %s #%u x=%d y=%d z=%d %s status=%llu\n",
+-		    stream == &ssc_accel ? "accel" : "gyro", count, xyz[0], xyz[1], xyz[2],
+-		    stream == &ssc_accel ? "mm/s^2" : "mrad/s", (unsigned long long)status);
++		    stream == &ssc_accel ? "accel" : stream == &ssc_gyro ? "gyro" : "mag",
++		    count, xyz[0], xyz[1], xyz[2],
++		    stream == &ssc_accel ? "mm/s^2" : stream == &ssc_gyro ? "mrad/s" : "uT",
++		    (unsigned long long)status);
+ 	}
+ }
+ 
+@@ -585,6 +590,8 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
+ 		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks);
+ 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
+ 		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
++	} else if (ssc_suid_is(uid, &ssc_mag.suid)) {
++		ssc_handle_motion_sample(&ssc_mag, uid, f32, n, status, ssc_ticks);
+ 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
+ 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
+ 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
+@@ -806,8 +813,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
+ 	if (ssc_channels & ENV_ALS) als_received_at = 0;
+ 	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+ 	ssc_channels = 0;
+-	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = 0;
+-	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = false;
++	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
++	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid =
++	    ssc_gyro.suid.valid = ssc_mag.suid.valid = false;
+ 	ssc_pending_configs = 0;
+ 	ssc_pending_lookups = 0;
+ 	ssc_service_generation++;
+@@ -823,6 +831,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
+ 	if (gyro_diag_enabled != 1) {
+ 		ssc_pending_lookups &= ~(1u << SSC_GYRO);
+ 	}
++	if (mag_diag_enabled != 1) {
++		ssc_pending_lookups &= ~(1u << SSC_MAG);
++	}
+ 	lck_mtx_unlock(&sensors_lck);
+ 	say("sensors-ssc: SNS_CLIENT online at node %u port %u\n", node, port);
+ }
+@@ -830,7 +841,7 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
+ static int
+ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_suid *suid)
+ {
+-	if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
++	if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
+ 		uint8_t cfg[8];
+ 		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
+ 		pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
+@@ -873,7 +884,7 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
+ 		say("sensors-ssc: %s %s failed err=%d\n", lookup ? "SUID lookup" : "subscription", name, err);
+ 	} else if (lookup) {
+ 		say("sensors-ssc: SUID lookup \"%s\" -> err=%d\n", name, err);
+-	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
++	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
+ 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
+ 		    ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+ 	} else {
+diff --git a/xnu/files/bsd/sys/annibale_sensors.h b/xnu/files/bsd/sys/annibale_sensors.h
+index 3151695..1ee0f3a 100644
+--- a/xnu/files/bsd/sys/annibale_sensors.h
++++ b/xnu/files/bsd/sys/annibale_sensors.h
+@@ -74,6 +74,7 @@ struct annibale_accel_snapshot_v1 {
+ 
+ typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
+ #define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
++#define ANNIBALE_SENSORS_GET_MAG_V1      _IOR('S', 7, annibale_motion_snapshot_v1)
+ 
+ /* Per-channel AP receive times are zero until that channel has a valid sample. */
+ struct annibale_environment_snapshot_v1 {
+@@ -114,6 +115,19 @@ struct annibale_motion_snapshot_v2 {
+ #define ANNIBALE_MOTION_HAS_SSC_TICKS  (1ULL << 0)
+ #define ANNIBALE_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct annibale_motion_snapshot_v2)
+ #define ANNIBALE_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct annibale_motion_snapshot_v2)
++#define ANNIBALE_SENSORS_GET_MAG_V2    _IOR('S', 8, struct annibale_motion_snapshot_v2)
++
++/* The userland HID event system gives each virtual service a registry ID.
++ * CLSPUHIDDriverInterface resolves that ID through IORegistryEntryIDMatching. */
++#define ANNIBALE_SENSORS_SET_SPU_ID    _IOW('S', 10, uint64_t)
++
++/* Serialized IOHIDEvent for the FastPath user client of a virtual SPU service. */
++struct annibale_spu_event {
++	uint64_t registry_id;
++	uint32_t length;
++	uint8_t data[256];
++};
++#define ANNIBALE_SENSORS_SPU_EVENT     _IOW('S', 11, struct annibale_spu_event)
+ 
+ #ifdef KERNEL
+ #ifdef __cplusplus
+@@ -123,6 +137,8 @@ void annibale_sensors_init(void);
+ void annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
+     uint32_t prox_raw, uint8_t prox_near, uint8_t source_flags);
+ int annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at);
++int annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at);
++int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/xnu/files/iokit/Kernel/AnnibaleSPU.cpp b/xnu/files/iokit/Kernel/AnnibaleSPU.cpp
+new file mode 100644
+index 0000000..57a787f
+--- /dev/null
++++ b/xnu/files/iokit/Kernel/AnnibaleSPU.cpp
+@@ -0,0 +1,562 @@
++/*
++ * Minimal AppleSPUHIDDevice provider for the virtual orientation service.
++ *
++ * The iOS userland IOHIDEventSystem creates virtual HID services, but those
++ * services only have a HID event-system ID. CLSPUHIDDriverInterface resolves
++ * that ID through IORegistryEntryIDMatching and then asks
++ * IOCreatePlugInInterfaceForService for AppleSPULib. This provider supplies
++ * that IOService and the user-client channel; it does not try to implement a
++ * hardware SPU.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <sys/errno.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++
++extern "C" uint64_t gAnnibaleSPUVirtualID;
++
++uint64_t gAnnibaleSPUVirtualID;
++static class AppleSPUHIDDevice *gAnnibaleSPU;
++static IOService *gAnnibaleSPUProxies[16];
++static IOService *gAnnibaleSPUProxyParents[16];
++static uint32_t gAnnibaleSPUProxyCount;
++static uint32_t gAnnibaleSPUOpenCount;
++static const UInt32 kAnnibaleSPUFastPathType = 2;
++static const UInt32 kAnnibaleSPUFastPathLegacyType = 'HIDF';
++
++static inline bool
++isFastPathClientType(UInt32 type)
++{
++	return type == kAnnibaleSPUFastPathType || type == kAnnibaleSPUFastPathLegacyType;
++}
++
++class AnnibaleSPUHIDNode;
++
++static void
++setNumberProperty(IOService *service, const char *key, uint64_t value)
++{
++	OSNumber *number = OSNumber::withNumber(value, 32);
++	if (number != nullptr) {
++		service->setProperty(key, number);
++		number->release();
++	}
++}
++
++class AppleSPUHIDDeviceUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(AppleSPUHIDDeviceUserClient);
++
++	IOBufferMemoryDescriptor *fQueue;
++	UInt32 fClientType;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOService *getService(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn fastPathCall(uint32_t selector, IOExternalMethodArguments *arguments);
++};
++
++OSDefineMetaClassAndStructors(AppleSPUHIDDeviceUserClient, IOUserClient);
++
++/* IOHIDFamily owns these classes on a stock kernel. Its device driver,
++ * CoreMotion and the FastPath probe check the "IOHIDDevice" and
++ * "IOHIDEventService" class identities before opening the plug-ins. */
++class IOHIDEventService : public IOService
++{
++	OSDeclareDefaultStructors(IOHIDEventService);
++};
++
++OSDefineMetaClassAndStructors(IOHIDEventService, IOService);
++
++class IOHIDDevice : public IOHIDEventService
++{
++	OSDeclareDefaultStructors(IOHIDDevice);
++};
++
++OSDefineMetaClassAndStructors(IOHIDDevice, IOHIDEventService);
++
++bool
++AppleSPUHIDDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
++{
++	if (type != 'ashd' && !isFastPathClientType(type)) {
++		return false;
++	}
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	fClientType = type;
++	if (isFastPathClientType(type)) {
++		setNumberProperty(this, "UsagePercent", 100);
++		setNumberProperty(this, "QueueSize", 0x4000);
++	}
++	fQueue = IOBufferMemoryDescriptor::withOptions(
++	    kIOMemoryKernelUserShared | kIODirectionInOut, 0x4000);
++	if (fQueue != nullptr) {
++		memset(fQueue->getBytesNoCopy(), 0, 0x4000);
++		if (type == 'ashd') {
++			uint8_t *bytes = (uint8_t *)fQueue->getBytesNoCopy();
++			/* SPUDataQueue header the AppleSPULib attach path expects. */
++			*(uint32_t *)(bytes + 0x00) = 0x4000 - 0xC0;
++			*(uint32_t *)(bytes + 0x04) = 0x00070006;
++		}
++	}
++	return fQueue != nullptr;
++}
++
++void
++AppleSPUHIDDeviceUserClient::free(void)
++{
++	if (fQueue != nullptr) {
++		fQueue->release();
++		fQueue = nullptr;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++AppleSPUHIDDeviceUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOService *
++AppleSPUHIDDeviceUserClient::getService(void)
++{
++	if (isFastPathClientType(fClientType)) {
++		return this;
++	}
++	return IOUserClient::getService();
++}
++
++IOReturn
++AppleSPUHIDDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	if (type != 0 || fQueue == nullptr || memory == nullptr) {
++		return kIOReturnUnsupported;
++	}
++	fQueue->retain();
++	*memory = fQueue;
++	if (options != nullptr) {
++		*options = 0;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleSPUHIDDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	if (arguments == nullptr) {
++		return kIOReturnUnsupported;
++	}
++	if (isFastPathClientType(fClientType)) {
++		return fastPathCall(selector, arguments);
++	}
++	if (selector > 6) {
++		return kIOReturnUnsupported;
++	}
++	arguments->scalarOutputCount = 0;
++	if ((selector == 0 || selector == 6) && arguments->structureOutput != nullptr) {
++		uint32_t output_size = arguments->structureOutputSize;
++		memset(arguments->structureOutput, 0, output_size);
++		arguments->structureOutputSize = output_size;
++	} else {
++		arguments->structureOutputSize = 0;
++	}
++	arguments->structureOutputDescriptorSize = 0;
++	return kIOReturnSuccess;
++}
++
++class AnnibaleSPUHIDNode : public IOHIDDevice
++{
++	OSDeclareDefaultStructors(AnnibaleSPUHIDNode);
++
++	IOLock *fEventLock;
++	uint8_t fEvent[256];
++	uint32_t fEventLength;
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	void storeEvent(const void *data, uint32_t length);
++	uint32_t takeEvent(void *destination, uint32_t capacity);
++};
++
++OSDefineMetaClassAndStructors(AnnibaleSPUHIDNode, IOHIDDevice);
++
++IOReturn
++AppleSPUHIDDeviceUserClient::fastPathCall(uint32_t selector, IOExternalMethodArguments *arguments)
++{
++	uint32_t scalar_output_capacity = arguments->scalarOutputCount;
++	IOByteCount structure_output_size = arguments->structureOutputSize;
++	arguments->scalarOutputCount = 0;
++	arguments->structureOutputSize = 0;
++	switch (selector) {
++	case 0: {
++		/* Open: the FastPath class passes the map policy as an input struct. */
++		if (arguments->structureOutput != nullptr) {
++			memset(arguments->structureOutput, 0, structure_output_size);
++			arguments->structureOutputSize = structure_output_size;
++		}
++		return kIOReturnSuccess;
++	}
++	case 1:
++		/* Scalar request used by the FastPath client to report its state. */
++		if (arguments->scalarOutput != nullptr && scalar_output_capacity > 0) {
++			arguments->scalarOutput[0] = 0;
++			arguments->scalarOutputCount = 1;
++		}
++		return kIOReturnSuccess;
++	case 2: {
++		/* CopyEvent: the event length and serialized IOHIDEvent go into the
++		 * shared buffer the client mapped as memory type 0. */
++		AnnibaleSPUHIDNode *node = (AnnibaleSPUHIDNode *)getProvider();
++		uint8_t *bytes = fQueue != nullptr ? (uint8_t *)fQueue->getBytesNoCopy() : nullptr;
++		if (node == nullptr || bytes == nullptr) {
++			return kIOReturnNotReady;
++		}
++		uint32_t copied = node->takeEvent(bytes + 4, 0x4000 - 4);
++		*(uint32_t *)bytes = copied;
++		return kIOReturnSuccess;
++	}
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++class AppleSPUHIDDevice : public AnnibaleSPUHIDNode
++{
++	OSDeclareDefaultStructors(AppleSPUHIDDevice);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleSPUHIDDevice, AnnibaleSPUHIDNode);
++
++class AppleSPUHIDDriver : public AnnibaleSPUHIDNode
++{
++	OSDeclareDefaultStructors(AppleSPUHIDDriver);
++};
++
++OSDefineMetaClassAndStructors(AppleSPUHIDDriver, AnnibaleSPUHIDNode);
++
++class AppleSPUHIDService : public AnnibaleSPUHIDNode
++{
++	OSDeclareDefaultStructors(AppleSPUHIDService);
++};
++
++OSDefineMetaClassAndStructors(AppleSPUHIDService, AnnibaleSPUHIDNode);
++
++class AppleSPUTimesync : public IOService
++{
++	OSDeclareDefaultStructors(AppleSPUTimesync);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleSPUTimesync, IOService);
++
++class AppleSPU : public IOService
++{
++	OSDeclareDefaultStructors(AppleSPU);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleSPU, IOService);
++
++bool
++AppleSPUTimesync::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	OSDictionary *timesync = OSDictionary::withCapacity(2);
++	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
++	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
++	if (timesync != nullptr) {
++		if (spu != nullptr) {
++			timesync->setObject("spu", spu);
++		}
++		if (ap != nullptr) {
++			timesync->setObject("ap", ap);
++		}
++		setProperty("timesync", timesync);
++		timesync->release();
++	}
++	if (spu != nullptr) spu->release();
++	if (ap != nullptr) ap->release();
++	registerService(kIOServiceSynchronous);
++	return true;
++}
++
++bool
++AppleSPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setNumberProperty(this, "slaveAlignment", 0x40);
++	registerService(kIOServiceSynchronous);
++	return true;
++}
++
++static void
++setSPUProviderProperties(IOService *service)
++{
++	service->setProperty("Built-In", kOSBooleanTrue);
++	service->setProperty("Transport", "SPU");
++	service->setProperty("HIDServiceSupport", kOSBooleanTrue);
++	setNumberProperty(service, "UsagePercent", 100);
++	setNumberProperty(service, "QueueSize", 0x4000);
++	setNumberProperty(service, "PrimaryUsagePage", 0x20);
++	setNumberProperty(service, "PrimaryUsage", 0x8a);
++	service->setProperty("IOUserClientClass", "AppleSPUHIDDeviceUserClient");
++
++	OSDictionary *plugins = OSDictionary::withCapacity(3);
++	/* The bundle executable is a small shim that loads the cache image. */
++	OSString *path = OSString::withCString("/annibale/lib/AppleSPULib.plugin");
++	OSString *hidpath = OSString::withCString(
++	    "/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
++	if (plugins != nullptr && path != nullptr && hidpath != nullptr) {
++		plugins->setObject("3BC5CC87-845E-48AB-A9C2-9436001BA68A", path);
++		plugins->setObject("7ACF5332-1A35-4893-87CB-BA64E1887FAE", path);
++		plugins->setObject("0B842ADD-C395-4352-95F6-6585EB515623", hidpath);
++		service->setProperty("IOCFPlugInTypes", plugins);
++	}
++	if (path != nullptr) path->release();
++	if (hidpath != nullptr) hidpath->release();
++	if (plugins != nullptr) plugins->release();
++}
++
++bool
++AnnibaleSPUHIDNode::start(IOService *provider)
++{
++	if (fEventLock == nullptr) {
++		fEventLock = IOLockAlloc();
++	}
++	if (fEventLock == nullptr) {
++		return false;
++	}
++	setSPUProviderProperties(this);
++	return IOService::start(provider);
++}
++
++void
++AnnibaleSPUHIDNode::free(void)
++{
++	if (fEventLock != nullptr) {
++		IOLockFree(fEventLock);
++		fEventLock = nullptr;
++	}
++	IOService::free();
++}
++
++void
++AnnibaleSPUHIDNode::storeEvent(const void *data, uint32_t length)
++{
++	if (fEventLock == nullptr || data == nullptr || length == 0) {
++		return;
++	}
++	if (length > sizeof(fEvent)) {
++		length = sizeof(fEvent);
++	}
++	IOLockLock(fEventLock);
++	memcpy(fEvent, data, length);
++	fEventLength = length;
++	IOLockUnlock(fEventLock);
++}
++
++uint32_t
++AnnibaleSPUHIDNode::takeEvent(void *destination, uint32_t capacity)
++{
++	uint32_t length = 0;
++	if (fEventLock == nullptr || destination == nullptr) {
++		return 0;
++	}
++	IOLockLock(fEventLock);
++	length = fEventLength;
++	if (length > capacity) {
++		length = capacity;
++	}
++	if (length > 0) {
++		memcpy(destination, fEvent, length);
++	}
++	fEventLength = 0;
++	IOLockUnlock(fEventLock);
++	return length;
++}
++
++bool
++AppleSPUHIDDevice::start(IOService *provider)
++{
++	setName("AppleSPUHIDDevice");
++	if (!AnnibaleSPUHIDNode::start(provider)) {
++		return false;
++	}
++	registerService(kIOServiceSynchronous);
++	/* Publish the plugin table again after the registry name and ID are set:
++	 * existing IOKit clients can populate their service cache before start(). */
++	setSPUProviderProperties(this);
++	return true;
++}
++
++IOReturn
++AnnibaleSPUHIDNode::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    OSDictionary *properties, IOUserClient **handler)
++{
++	if (handler == nullptr || (type != 'ashd' && !isFastPathClientType(type))) {
++		return kIOReturnUnsupported;
++	}
++	gAnnibaleSPUOpenCount++;
++	if (gAnnibaleSPU != nullptr) {
++		setNumberProperty(gAnnibaleSPU, "AnnibaleOpenCount", gAnnibaleSPUOpenCount);
++	}
++	AppleSPUHIDDeviceUserClient *client = OSTypeAlloc(AppleSPUHIDDeviceUserClient);
++	if (client == nullptr || !client->initWithTask(owningTask, securityID, type, properties) ||
++	    !client->attach(this) || !client->start(this)) {
++		OSSafeReleaseNULL(client);
++		return kIOReturnError;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++static bool
++createVirtualServiceChain(uint64_t value)
++{
++	if (value == 0 || gAnnibaleSPU == nullptr) {
++		return false;
++	}
++	for (uint32_t i = 0; i < gAnnibaleSPUProxyCount; i++) {
++		if (gAnnibaleSPUProxies[i] != nullptr &&
++		    gAnnibaleSPUProxies[i]->getRegistryEntryID() == value) {
++			return true;
++		}
++	}
++	if (gAnnibaleSPUProxyCount >= sizeof(gAnnibaleSPUProxies) / sizeof(gAnnibaleSPUProxies[0])) {
++		return false;
++	}
++
++	AppleSPUHIDService *service = OSTypeAlloc(AppleSPUHIDService);
++	AppleSPUHIDDriver *driver = OSTypeAlloc(AppleSPUHIDDriver);
++	if (driver == nullptr || service == nullptr) {
++		OSSafeReleaseNULL(driver);
++		OSSafeReleaseNULL(service);
++		return false;
++	}
++	if (!driver->init() || !service->init()) {
++		OSSafeReleaseNULL(service);
++		OSSafeReleaseNULL(driver);
++		return false;
++	}
++	service->setName("AppleSPUHIDService");
++	service->setProperty("Built-In", kOSBooleanTrue);
++	service->setProperty("Transport", "SPU");
++	driver->setName("AppleSPUHIDDriver");
++	driver->setProperty("Built-In", kOSBooleanTrue);
++	driver->setProperty("Transport", "SPU");
++	setNumberProperty(driver, "PrimaryUsagePage", 0x20);
++	setNumberProperty(driver, "PrimaryUsage", 0x8a);
++	bool attached = service->attach(gAnnibaleSPU) &&
++	    service->start(gAnnibaleSPU) &&
++	    driver->attach(service) && driver->start(service);
++	if (!attached) {
++		if (driver->getProvider() != nullptr) {
++			driver->detach(service);
++		}
++		if (service->getProvider() != nullptr) {
++			service->detach(gAnnibaleSPU);
++		}
++		OSSafeReleaseNULL(service);
++		OSSafeReleaseNULL(driver);
++		return false;
++	}
++	driver->setRegistryEntryID(value);
++	driver->registerService(kIOServiceAsynchronous);
++	gAnnibaleSPUProxies[gAnnibaleSPUProxyCount] = driver;
++	gAnnibaleSPUProxyParents[gAnnibaleSPUProxyCount] = service;
++	gAnnibaleSPUProxyCount++;
++	return true;
++}
++
++extern "C" bool
++AnnibaleSPUStart(void)
++{
++	if (gAnnibaleSPU != nullptr) {
++		return true;
++	}
++	IOPlatformExpert *platform = IOService::getPlatform();
++	if (platform == nullptr) {
++		return false;
++	}
++	AppleSPUHIDDevice *service = OSTypeAlloc(AppleSPUHIDDevice);
++	if (service == nullptr || !service->init() || !service->attach(platform) ||
++	    !service->start(platform)) {
++		OSSafeReleaseNULL(service);
++		return false;
++	}
++	gAnnibaleSPU = service;
++	AppleSPUTimesync *timesync = OSTypeAlloc(AppleSPUTimesync);
++	if (timesync != nullptr && (!timesync->init() || !timesync->attach(platform) ||
++	    !timesync->start(platform))) {
++		OSSafeReleaseNULL(timesync);
++	} else if (timesync != nullptr) {
++		timesync->release();
++	}
++	AppleSPU *spu = OSTypeAlloc(AppleSPU);
++	if (spu != nullptr && (!spu->init() || !spu->attach(platform) || !spu->start(platform))) {
++		OSSafeReleaseNULL(spu);
++	} else if (spu != nullptr) {
++		spu->release();
++	}
++	return true;
++}
++
++extern "C" int
++annibale_spu_set_virtual_id(uint64_t value)
++{
++	gAnnibaleSPUVirtualID = value;
++	if (gAnnibaleSPU == nullptr) {
++		return ENXIO;
++	}
++	return createVirtualServiceChain(value) ? 0 : ENOMEM;
++}
++
++extern "C" int
++annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length)
++{
++	if (registry_id == 0 || data == nullptr || length == 0) {
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < gAnnibaleSPUProxyCount; i++) {
++		IOService *node = gAnnibaleSPUProxies[i];
++		if (node != nullptr && node->getRegistryEntryID() == registry_id) {
++			((AnnibaleSPUHIDNode *)node)->storeEvent(data, length);
++			return 0;
++		}
++	}
++	return ENOENT;
++}
+diff --git a/xnu/files/iokit/Kernel/MiniDrivers.h b/xnu/files/iokit/Kernel/MiniDrivers.h
+index 07e8390..9d57612 100644
+--- a/xnu/files/iokit/Kernel/MiniDrivers.h
++++ b/xnu/files/iokit/Kernel/MiniDrivers.h
+@@ -25,6 +25,7 @@ void MiniIONetworkStackStart(void);
+ extern "C" void MiniAHSFirmwareReadyNotifierStart(void);
+ extern "C" void AnnibaleBTStart(const char * bsdname, const uint8_t * address);
+ extern "C" void AnnibaleBTSetAddress(const uint8_t * address);
++extern "C" bool AnnibaleSPUStart(void);
+ 
+ /* Between AppleKeyStore and AppleCredentialManager: passcode state and ACM passphrase lookup. */
+ bool MiniAppleKeyStoreHasPasscode(void);
+diff --git a/xnu/files/pexpert/gen/annibale_boot_defaults.h b/xnu/files/pexpert/gen/annibale_boot_defaults.h
+index 7ec71c4..0a83d6e 100644
+--- a/xnu/files/pexpert/gen/annibale_boot_defaults.h
++++ b/xnu/files/pexpert/gen/annibale_boot_defaults.h
+@@ -24,6 +24,7 @@
+ 	"adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 adreno8_keep=1 adreno8_return=0 " \
+ 	"adreno8_speed=14 adreno8_secure_preflight=4 gpu_log=0 " \
+ 	"touchscreen=2 touch_poll_us=4000 touch_lat=0 buttons=1 " \
++	"sensors_accel_diag=1 sensors_gyro_diag=1 sensors_mag_diag=1 " \
+ 	"metal=1 cpufreq=1 gpu_coherent=1 " \
+ 	"fbwidth=1206 fbheight=2622 fbpitch=460 fb_threads=2 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 " \
+ 	"fb_idle_probe=3 " \
+diff --git a/xnu26/patches/30-iokit%conf%files.patch b/xnu26/patches/30-iokit%conf%files.patch
+index 9d52084..da0d0f0 100644
+--- a/xnu26/patches/30-iokit%conf%files.patch
++++ b/xnu26/patches/30-iokit%conf%files.patch
+@@ -20,6 +20,7 @@ index c72c690d7c74..b91083851d1b 100644
+ +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleNVRAM.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleSMC.cpp				optional iokitcpp
+++iokit/Kernel/AnnibaleSPU.cpp				optional iokitcpp
+ +iokit/Kernel/AnnibaleBaseband.cpp			optional iokitcpp
+  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+  
