@@ -105,3 +105,27 @@
 - **边界不变**：TA 依赖 QTEE QSEE SPI + TLMM GPIO 能力，本内核树 `annibale_qtee.c` 目前只有
   ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA。补齐 `gfonyx` 加载与
   `GF_CMD_*` 协议之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`。
+
+## 9. 上游 GitHub 源码交叉验收与 ABI 纠错（2026-12-28）
+
+按用户许可，从上游 K90 内核子模块 `iola1999/hackios-xnu-kernel-redmi-k90-annibale`
+分支 `k90-port`（commit `dbeeae4b6981e9d9509f4f28db8fd88abe47f206`）取回官方源码，
+归档于 `/Users/ht/Desktop/适配ios26/evidence/Turbo4Pro/k90-upstream-fp/`：
+`annibale_fp.h` (5601 B)、`annibale_fp.c` (36095 B)、`annibale_fp_hw.inc` (21176 B)、
+`annibale_fp_ids.inc` (8178 B)、`annibale_fp_km.inc` (31547 B)。
+
+**交叉验收结果**：
+- 12 个 `ANNIBALE_FP_IOC_*` 编号与 §2 反汇编结果 **100% 吻合**
+  （`_IOR('F',1,status)=0x40604601`、`_IOR('F',2,probe)=0x40304602`、`_IOWR('F',12,uint32_t)=0xc004460c` 等）。
+  此前认为的 `0x20004608` "fptool OR #3 变体" 实为官方 `ANNIBALE_FP_IOC_CANCEL` (`_IO('F',8)`) 同值，已消除重复 case。
+- **发现并纠正结构布局差异**：反汇编推定的 `struct onyx_fp_status` 把 `identities / active_op / last_ta / last_errno`
+  放在 +0x18..0x24，而官方 `struct annibale_fp_status` (0x60) 在 +0x18..0x24 是
+  `fod_down / fod_px / fod_py / gpio164_cfg`，随后 +0x28..0x44 才是 GPIO/identity/op/errno 字段。
+  `struct annibale_fp_probe_res` (0x30) 与推定布局一致。
+- **落地修复**：新增 `xnu/files/bsd/sys/annibale_fp_abi.h`，逐字保留官方 ABI 结构、enum 与 12 个 ioctl 宏
+  （省略 K90 面板常量、norm helper 与 KERNEL 内部函数原型，避免与 onyx 内部原始像素触摸钩子冲突）；
+  `annibale_fp_onyx.c` 改为 include 该头并使用官方 `struct annibale_fp_status` / `annibale_fp_probe_res` /
+  `ANNIBALE_FP_IOC_*`，`gpio164/gpio85` 字段填入 onyx GPIO130 RESET / GPIO131 IRQ 的 TLMM CFG+IN_OUT 现场读数，
+  `fod_down/fod_px/fod_py` 填入真实 AOI 触点。
+- 重新增量编译 + 链接 `rc=0`，0 error / 0 warning；
+  `mach.development.bcm2837` sha256 `ad6bd092b34737efc99a20d92e5871e2ab27df1aabf38f24565e01a2c9b11cf1`。
