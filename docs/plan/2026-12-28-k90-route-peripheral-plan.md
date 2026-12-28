@@ -18,7 +18,7 @@
 |---|---|---|---|
 | 触摸 | Novatek NT38771，`NVT-ts-spi@a90000`（`live-merged.dts:20535`），IRQ 78；`annibale_nvt.c` 已 onyx 化，`ONYX_NVT_MAX_TOUCHES=10`，`touchscreen=3` | ✅ 驱动在跑（日志 `onyx-touch: firmware ready`），触点/手势链未验收 | B1 |
 | 电量/充电 | `ti,bq27z561_master@55`（DTS:21123）、`smb1398_1_iin` | ✅ `annibale_battery.c` onyx 化，`battery=1` 日志 `BQ27Z561 SOC=67% V=4062mV` | B0 已通 |
-| 显示 | 面板 `o10u_42_02_0a_dsc_vid` 1280×2772@120Hz DSC 640×12，14-bit 背光（`sysfs/backlight.txt`），DTS `max_brightness=0xff`（DTS:20833） | 🟡 MiniFramebuffer 点亮桌面，`bl_force_on=1`；亮度/原彩/手电未接通 | B2 |
+| 显示 | 面板 `o10u_42_02_0a_dsc_vid` 1280×2772@120Hz DSC 640×12，背光 14-bit max 0x3fff（o10u 节点：bl-min 0x0f / bl-max 0x3fff / fac 0x2aae / init 0x4cc / inverted-dbv） | 🟡 MiniFramebuffer 点亮桌面，`bl_force_on=1`；**B2 diag28 已把 DCS/Backlight 量程从 K90 的 5..0x1a5e 改为 0x0f..0x3fff**，待上机 | B2 |
 | 背光/手电（torch） | K90：PMIC SPMI flash；onyx：DTS `led/flash` 节点待核实（`annibale_torch.c` 现为 K90 PMIC 通道） | ❌ 未接入 | B2 |
 | 震动（haptic） | AW8697 @ `qupv3_se5_i2c: i2c@a94000` 地址 `0x5A`（DTS:20652），固件 `aw8697_haptic.bin` / `aw8697_rtp_1.bin`（inventory 4101/120000 B）；同总线另有 `sih_haptic_688X@6b` | ❌ K90 `annibale_haptic.c` 是 PMIC hv-haptics（PMIH010X），与 onyx 不同源，需新写 I2C 驱动 | B3 |
 | 音频 | 功放 SIA91xx：`sipa_i2c_L@6C` / `sipa_i2c_R@6D` @ `qupv3_se15_i2c: i2c@89c000`（DTS:21303/21311），固件 `sipa.bin`、`aw882xx_acf.bin`；K90 是 TFA9866 + Codec，不同 | ❌ `annibale_speaker=0` 显式关闭；K90 amp/Codec 拓扑不适用 | B3 |
@@ -34,7 +34,7 @@
 ## 2. 批次（每批独立上机、单变量、留证）
 
 - **B1 触摸多点与手势**：用 `touchscreen=3` 现行驱动录 `input_fps` / 手势；对齐 K90 的 `gestures.py` 判据；不改硬件值。验收：5 点、≥120Hz、Back/Home/CC 手势生效。
-- **B2 亮度 / 原彩 / 手电**：先读 `MiniFramebufferDCS.inc` 的 DBV 路径与 `bl_force_on` 语义，把 14-bit（16383）背光接进 iOS `DisplayBrightness` 契约；再核 DTS `led/flash` 节点决定 `annibale_torch.c` 是复用还是新写。
+- **B2 亮度 / 原彩 / 手电**：量程真值已改（diag28，`0x0f..0x3fff`，见 `docs/progress/2026-12-28-b2-backlight-onyx-range.md`），待上机；原彩/手电未做，下一步核 DTS `led/flash` 节点决定 `annibale_torch.c` 复用还是新写。
 - **B3 震动 + 音频**：新写 AW8697 I2C 驱动（按 DTS `aw8697_haptic@5A`、`i2c@a94000` 与固件），保留 K90 `/dev/annibale-haptic` 面向 iOS 的 HAL 契约；音频先做 SIA91xx 双功放 + ADSP 路径调研，`annibale_speaker` 暂不动。
 - **B4 传感器**：按 5 颗芯片逐颗接入 `annibale_sensors` → `input26_service` → IOHID；先 accel/gyro/ALS/prox 四类，再磁力计/后置光感。
 - **B5 指纹**：按 `全硬件与短焦指纹优化方案.md` 阶段 1–4：`/dev/turbo-fp` 骨架 → Goodix QTEE TA 桥 → FOD/LHBM 联动 → MiniAKS/MiniACM 接入；AOI 用已标定值。
