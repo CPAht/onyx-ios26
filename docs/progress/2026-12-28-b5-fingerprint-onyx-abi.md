@@ -73,7 +73,7 @@
 | `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
 | `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
 | `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
-| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名为 `gfonyx` 且 `GF_TARGET_*`/`GF_CMD_*` 编号与请求包头已由 `libgf_hal.so` 反汇编取证（见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`），但 `GF_CMD_AUTH_*` 请求负载/模板格式、QTEE TA 加载 SMC 与 QSEE SPI/TLMM listener 仍缺，绝不伪造成功 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名为 `gfonyx`、`keymaster64` 握手包 `{0x205,0x2}`、`GF_TARGET_*`/`GF_CMD_*` 编号与请求包头、小米三级 ECDSA P-256 签名链（见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md` 与 `-keystore-signing.md`），但 `GF_CMD_AUTH_*` 请求负载/模板格式、QTEE 外部签名 TA 加载 SMC 与 QSEE SPI/TLMM listener 仍缺，绝不伪造成功 |
 
 ## 6. 离线编译验收
 
@@ -83,7 +83,7 @@
 
 ## 7. 阶段 2 下一步（取证后再写）
 
-1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。~~仍缺 `GF_CMD_*` 数值~~ → **已从 `libgf_hal.so` `.data@0x58030..0x58320` 精确还原 `GF_TARGET_*` / `GF_CMD_*` 与 64 B 请求包头 + 16 B Ion FD 描述**（详见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`）；仍缺 `GF_CMD_AUTH_*` 负载/模板格式、QTEE TA 加载 SMC 与 QSEE SPI listener，且 iOS 侧 `annibale_qtee.c` 尚无对应能力。
+1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。~~仍缺 `GF_CMD_*` 数值~~ → **已从 `libgf_hal.so` `.data@0x58030..0x58320` 精确还原 `GF_TARGET_*` / `GF_CMD_*` 与 64 B 请求包头 + 16 B Ion FD 描述**（详见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`）；续篇进一步还原 `keymaster64` 路径/握手包与 `.mdt` 小米三级 ECDSA P-256 签名链（`...-keystore-signing.md`）。仍缺 `GF_CMD_AUTH_*` 负载/模板格式、QTEE 外部签名 TA 加载 SMC 与 QSEE SPI/TLMM GPIO listener，且 iOS 侧 `annibale_qtee.c` 尚无对应能力。
 2. 复用内核已有 `annibale_qtee.c`（766 行，已实现 SM8750/SM8735 QTEE ShmBridge + SMCInvoke + QSEE listeners，当前仅暴露 CPFM 客户端）扩展 Goodix TA 客户端。
 3. 对接 `MiniAppleKeyStore` / `MiniAppleCredentialManager` 的 biometric unlock（注意这些符号在本 onyx 内核树中尚不存在，需要单独移植，不能假设可用）。
 
@@ -102,10 +102,16 @@
   `gf_bio_set_auth_result` / `GF_ERROR_*` / `gf_product_test_cmd_entry`。
 - HAL `/odm/lib64/hw/fingerprint.goodix_fod.so` + `/odm/lib64/libgf_hal.so`；
   AIDL manifest `/odm/etc/vintf/manifest/fod-aidl.xml`。
+- **续篇取证（2026-12-28 晚）**：`initCustomizedParams` 与 `startTap+0x15c` 还原第二 TA
+  `keymaster64` 路径 `/vendor/firmware_mnt/image` 与握手 `QSEECom_send_cmd(handle, {0x205,0x2}, 8, resp, 0x100)`；
+  `gfonyx.mdt` 含 256 B 签名与小米三级 ECDSA P-256 证书链；DTS 取得 `qseecom_region` 20 MB /
+  `qseecom_ta_region` 200 MB（4 MB 对齐）与 `xiaomi_fingerprint` pinctrl/netlink 真值
+  （`docs/analysis/2026-12-28-b5-gfonyx-keystore-signing.md`）。
 - **边界不变**：TA 依赖 QTEE QSEE SPI + TLMM GPIO 能力，本内核树 `annibale_qtee.c` 目前只有
-  ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA。`GF_CMD_*` 协议编号虽已取证
-  （见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`），但补齐 `gfonyx` 加载、Ion FD 描述、
-  QSEE SPI listener 与认证负载/模板格式之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`。
+  ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA；`IAppLoader_loadEmbedded`
+  不能替代外部签名 TA 加载。`GF_CMD_*` 协议编号与 `keymaster64` 握手虽已取证，但补齐 `gfonyx`
+  验签加载、Ion FD 描述、QSEE SPI/TLMM GPIO listener 与认证负载/模板格式之前，
+  ENROLL/MATCH 仍维持 `EOPNOTSUPP`。
 
 ## 9. 上游 GitHub 源码交叉验收与 ABI 纠错（2026-12-28）
 

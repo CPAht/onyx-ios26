@@ -104,7 +104,7 @@
 5. `QSEECom_send_modified_cmd(handle, sb_buf, 0x40, sb_buf, 0x40, ifd_data)` (`0x2c764`)，其中 `ifd_data`（`x5 = sp+8`）为 16 字节 Ion FD 描述：`{uint32_t ion_size, uint32_t 0, uint32_t ion_fd, uint32_t 0x20}`（`0x2c6fc..0x2c71c`）。
 6. 成功后从 Ion 映射虚拟地址 `[BUFFER_INFO]` `memcpy` 回调用方 `cmd_buf`；`invokeCommand` 读 `cmd_buf+0xc` 作为响应状态（`0x2ea10`），非零时转 `gf_strerror`。
 
-另在 `startTap+0x15c` (`0x2c1c0`) 的 TA 启动握手直接用 `QSEECom_send_cmd(handle, buf8, 8, resp, 256)`，`buf8 = 0x0000000a00000205`（低 32 位 `0x205`、高 32 位 `0x0a` = `GF_TARGET_EXT_TOOLS`），对应 `keymaster64` HMAC key 握手路径。
+另在 `startTap+0x15c` (`0x2c1c0`) 的 TA 启动握手直接用 `QSEECom_send_cmd(handle, buf8, 8, resp, 256)`，`buf8 = 0x00000002_00000205`（低 32 位 `0x205`、高 32 位 `0x02` = `GF_TARGET_ALGO`），对应 `keymaster64` HMAC key 握手路径；触发条件、路径与 `.mdt` 签名链详见 `2026-12-28-b5-gfonyx-keystore-signing.md`。
 
 ## 5. TA 内部依赖（`gfonyx.b01` 字符串取证）
 
@@ -118,15 +118,15 @@
 
 `xnu/files/bsd/dev/annibale/annibale_qtee.c`（766 行）已具备：QTEE SMC64、ShmBridge 分配/注册（`qtee_shm_alloc`）、`qtee_invoke(obj, op, ...)`、`qtee_client_env_open(uid, &obj)`、RPMB/FS/TIME listener、内嵌 `qwes` CPFM TA、`annibale_ufs_part_read()` 读分区。当前 `annibale_fp_onyx.c` 仅用 K90 ABI 与 NVT AOI 触控钩子，TA 相关 ioctl 返回 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`。
 
-仍缺的 5 项（按实施顺序，缺一不可）：
-1. **TA 加载/认证**：从 `/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}` 拼装 ELF/MBN 并经 QTEE 加载为安全 TA（`QSEECom_start_app` 等价），而非 K90 的 `fingerpr_ann`/`fpapp`。
-2. **QTEE QSEE SPI + TLMM GPIO listener**：TA 调用 `qsee_spi_*` / `qsee_tlmm_*` 时所需的安全世界 SPI 控制器与 GPIO 归属，iOS 内核目前无对应 listener。
-3. **Ion/carveout FD 描述与共享缓冲**：`QSEECom_send_modified_cmd` 的 16 字节 `{size, 0, fd, 0x20}` 传递与 0x1000 sb_buf 映射。
-4. **模板与认证协议**：`GF_CMD_AUTH_*` / `GF_CMD_ALGO_*` 的请求负载与模板格式（含 `keymaster64` HMAC key 获取、`qsee_stor_*` RPMB 分区）；目前仅有命令号，负载结构仍未知。
+仍缺的 5 项（按实施顺序，缺一不可；`keymaster64` 握手与 `.mdt` 签名链见 `2026-12-28-b5-gfonyx-keystore-signing.md`）：
+1. **TA 加载/认证**：从 `/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}` 拼装 ELF/MBN 并经 QTEE 加载为安全 TA（`QSEECom_start_app` 等价），且必须通过小米三级 ECDSA P-256 证书链验签；当前 `IAppLoader_loadEmbedded` 仅支持内嵌 `qwes`，不能替代。
+2. **QTEE QSEE SPI + TLMM GPIO listener**：TA 调用 `qsee_spi_*` / `qsee_tlmm_*` 时所需的安全世界 SPI 控制器与 GPIO 归属，iOS 内核目前无对应 listener（`qtee_listeners[3]` 仅 RPMB/FS/TIME）。
+3. **Ion/carveout FD 描述与共享缓冲**：`QSEECom_send_modified_cmd` 的 16 字节 `{size, 0, fd, 0x20}` 传递与 0x1000 sb_buf 映射；DTS 侧 QSECom 保留内存 20 MB / TA 200 MB（4 MB 对齐）已取得。
+4. **模板与认证协议**：`GF_CMD_AUTH_*` / `GF_CMD_ALGO_*` 的请求负载与模板格式（`keymaster64` 握手包 `{0x205, 0x2}` 已取得，`qsee_stor_*` RPMB 分区与模板格式仍未知）。
 5. **iOS 生物解锁集成**：`MiniAppleKeyStoreArmBioUnlock` / `MiniAppleCredentialManagerGrantBiometry` 等符号在本 onyx 内核树尚不存在，需单独移植，不能假设可用。
 
 ## 7. 结论与边界
 
-- **已获得**：TA 名、路径候选、`GF_TARGET_*`/`GF_CMD_*` 精确编号、共享内存包头、`QSEECom_send_modified_cmd` 调用约定、TA 内部依赖清单。
-- **仍未获得**：`GF_CMD_AUTH_*` 具体请求负载/模板二进制格式、QTEE TA 加载 SMC 编号、QSEE SPI listener 编号。
+- **已获得**：TA 名、路径候选、`GF_TARGET_*`/`GF_CMD_*` 精确编号、共享内存包头、`QSEECom_send_modified_cmd` 调用约定、TA 内部依赖清单、`keymaster64` 握手包与小米三级 ECDSA P-256 签名链（见续篇）。
+- **仍未获得**：`GF_CMD_AUTH_*` 具体请求负载/模板二进制格式、QTEE 外部签名 TA 加载 SMC 编号、QSEE SPI/TLMM GPIO listener 编号。
 - 因此 **ENROLL / MATCH / LIST / DELETE / TOKEN_TEST 维持 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`**，不把"命令号已知"等同于"认证可用"。
