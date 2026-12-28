@@ -161,3 +161,14 @@ AP DT 中 **i2c 与 spi 同时 disabled** 的 QUP SE 共 5 组（其余 SE 均�
 | `TSL2522-datasheet.pdf` | ams OSRAM DS001058 v6-00 | 确认 0x39 地址与完整寄存器表：`ID 0x92=0x5C`、`ENABLE 0x80`、`ALS_STATUS 0x94`→`ALS_DATA0/1 0x95..0x98`、`STATUS2 0x9D` |
 
 SIP1328 仍无公开寄存器表，驱动仅 ACK 探测，不猜寄存器。
+
+## 2026-12-28 真机 Android 侧只读交叉验证
+
+证据：`evidence/Turbo4Pro/live-20261228/hardware/{pinmux-pins,tlmm-cfg-readonly}.txt`。
+
+`/sys/kernel/debug/pinctrl/f000000.pinctrl/pinmux-pins` 全量 192 pin + `devmem` 只读 35 个 TLMM CFG 寄存器证实：
+五组 disabled SE 候选 **SE1(GPIO4/5)、SE2(GPIO8/9)、SE9(GPIO179/180)、SE12(GPIO32/33)、SE13(GPIO20/21)**
+均为 `(MUX UNCLAIMED) (GPIO UNCLAIMED)` 且 CFG=`0x00000000`（func=0 GPIO 模式），无外设占用冲突；
+SE5(GPIO12/13) 由 `a94000.i2c` 占用（AW8697 触觉）。
+Android 侧传感器由 ADSP/SSC 直连 QUP，`bus_instance→SE` 最终定案仍须在 iOS 下由
+`annibale_sensors_onyx.c` 的 ACK / WHO_AM_I bitbang 扫描给出，但候选池无冲突已实证。

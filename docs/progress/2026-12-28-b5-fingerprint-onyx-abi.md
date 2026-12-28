@@ -73,7 +73,7 @@
 | `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
 | `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
 | `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
-| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；Goodix QTEE TA 的 app name/UUID、GF_CMD_* 编号与模板格式尚未从 `/vendor/firmware` 或 QTEE 镜像取证，绝不伪造成功 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名为 `gfonyx`（见 §8），但 `GF_CMD_*` 编号、模板格式与 iOS 侧 QSEE SPI/TA 加载仍缺，绝不伪造成功 |
 
 ## 6. 离线编译验收
 
@@ -83,6 +83,25 @@
 
 ## 7. 阶段 2 下一步（取证后再写）
 
-1. 从真机 `/vendor/firmware` / `/odm/firmware` / QTEE 镜像提取 onyx Goodix FOD TA 的 `.mbn` app name、UUID 与 `GF_CMD_*` 数值；`libgf_hal.so` 已确认走 `QSEECom_start_app` + `QSEECom_send_cmd`。
+1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。仍缺 `GF_CMD_*` 数值与模板格式，且 iOS 侧 `annibale_qtee.c` 尚无 TA 加载/QSEE SPI 能力。
 2. 复用内核已有 `annibale_qtee.c`（766 行，已实现 SM8750/SM8735 QTEE ShmBridge + SMCInvoke + QSEE listeners，当前仅暴露 CPFM 客户端）扩展 Goodix TA 客户端。
 3. 对接 `MiniAppleKeyStore` / `MiniAppleCredentialManager` 的 biometric unlock（注意这些符号在本 onyx 内核树中尚不存在，需要单独移植，不能假设可用）。
+
+## 8. 2026-12-28 真机 Android 侧补采（只读）
+
+证据目录：`/Users/ht/Desktop/适配ios26/evidence/Turbo4Pro/live-20261228/b5-fp/`。
+
+- 设备节点 `/dev/xiaomi-fp` (485,0)、`/dev/mifp_id` (485,1)；`persist.vendor.sys.fp.vendor=goodix_fod`；
+  `persist.vendor.sys.fp.fod.location.X_Y=[535,2413]`、`size.width_height=[210,210]`（Android 侧坐标，与 iOS 已标定 AOI 中心 `(646.5,2513)` / 椭圆 `a=100,b=118` 不同，驱动不混用）。
+- **TA 名称定案**：`/vendor/firmware_mnt/image/gfonyx.mdt` + `gfonyx.b00..b08`
+  （`gfonyx.mdt` sha256 `5b1f5933219cdadf93bb3b3aec6db87ae9712048d306b926468ef2411992e2bf`），
+  同目录另有 `fpapp.*`；35 个 TA 清单与全量 sha256 见 `ta-uuid-sha256.txt`。
+- `gfonyx.b01`（6,086,096 B）明文字符串 28303 行（`gfonyx-b01-strings.txt`）确认：
+  `qsee_spi_open` / `qsee_spi_full_duplex` / `qsee_spi_write` / `qsee_tlmm_gpio_id_out` /
+  `qsee_tlmm_select_gpio_id_mode` / `gf_sz_algo` / `gf_pay_biometric` /
+  `gf_bio_set_auth_result` / `GF_ERROR_*` / `gf_product_test_cmd_entry`。
+- HAL `/odm/lib64/hw/fingerprint.goodix_fod.so` + `/odm/lib64/libgf_hal.so`；
+  AIDL manifest `/odm/etc/vintf/manifest/fod-aidl.xml`。
+- **边界不变**：TA 依赖 QTEE QSEE SPI + TLMM GPIO 能力，本内核树 `annibale_qtee.c` 目前只有
+  ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA。补齐 `gfonyx` 加载与
+  `GF_CMD_*` 协议之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`。

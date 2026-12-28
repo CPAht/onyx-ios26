@@ -36,6 +36,7 @@
 - [B4 `annibale_sensors_onyx.c` 离线移植（2026-12-28）](progress/2026-12-28-b4-sensors-onyx-driver.md)：SE 候选探测、官方寄存器序列、出厂标定与 XNU 编译验收；SE→bus 定案及 ALS DAF 待上机。
 - [B5 短焦指纹 ABI 反汇编取证与 onyx 阶段 1（2026-12-28）](progress/2026-12-28-b5-fingerprint-onyx-abi.md)：从 K90 `kernel.bin`/`fptool` 取证 `/dev/annibale-fp` ioctl 与结构偏移，落地 onyx GPIO/FOD/AOI 骨架；Goodix QTEE TA 明确 `TA_BRIDGE_PENDING`。
 - [B6 WCN7750 Wi-Fi / BT 真值与结构性差异（2026-12-28）](analysis/2026-12-28-b6-wcn7750-truth-gaps.md)：ath12k 不支持 WCN7750 的三源证据、BT UART GPIO40–43 适配与 Android 补采命令清单。
+- [真机 Android 侧只读补采与方案纠错（2026-12-28）](analysis/2026-12-28-live-android-capture-truth.md)：无 PCI（icnss2+qca_cld3_wcn7750）、无 MHI（PAS+QMI+IPA）、gfonyx Goodix TA 定案、B4 SE 候选引脚全空闲实证、B8 相机节点清单。
 - [A8XX 纹理与采样描述符布局（2026-12-28）](analysis/2026-12-28-a8xx-descriptor-layout.md)：对照 Mesa 26.2.5 的 `fd6_view` / `tu_sampler` 重排 packer。
 - [内核 16 KB 页与 BO_MAP 冲突（2026-12-28）](analysis/2026-12-28-16k-page-bo-map.md)：`kIOReturnBadArgument` 的完整因果链。
 - [LRZ base 寄存器错写（2026-12-28）](analysis/2026-12-28-lrz-base.md)：`diag15` 的 SMMU fault 根因。
