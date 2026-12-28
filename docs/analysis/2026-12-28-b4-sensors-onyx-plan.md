@@ -31,8 +31,10 @@
 
 - [x] 架构与硬件对照（本文档）
 - [x] 真值补采（bus_type/bus_instance/slave/irq/标定/引脚候选）→ 见 `2026-12-28-b4-sensors-onyx-truth.md`
-- [ ] tsl2522_fb 驱动 + SPU 通道
-- [ ] lsm6dsv / qmc630x / sip1328
+- [x] `annibale_sensors_onyx.c` 离线移植（4 芯片真值表、SE 候选 ACK/WHO_AM_I 探测、官方数据手册寄存器序列、出厂标定），内核编译链接通过；见 `2026-12-28-b4-sensors-onyx-driver.md`
+- [ ] 上机定案 `bus_instance → SE`（`onyx-sensors: bus map ...`）并回填真值文档 §4.3
+- [ ] tsl2522_fb raw→lux DAF 关联 + SPU/HID 通道闭环，ALS 切 `HW_I2C` 发布
+- [ ] sip1328 寄存器资料补齐后接入后摄 ALS/频闪；接近检测器件归属确认
 
 ## 2026-12-28 补采补记
 

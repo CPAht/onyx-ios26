@@ -131,6 +131,11 @@ AP DT 中 **i2c 与 spi 同时 disabled** 的 QUP SE 共 5 组（其余 SE 均�
 2. SPI 候选（SE1/SE2/SE13）用 CS 拉低后读 LSM6DSV `WHO_AM_I`（寄存器 `0x0F`，期望 `0x70`；ST 数据手册）；命中即锁定 bus_instance 3。
 3. 探测前先读 GCC wrapper 的 QUP 时钟状态确认总线没被别人持有（沿用 K90 `annibale_sensors.c` 的检查手法），失败随时回退 GPIO 输入态。
 
+> 2026-12-28 实现补记：`annibale_sensors_onyx.c` 已按上述方案落盘并离线编译通过。
+> 因 SM8735 的 GCC halt 寄存器偏移未核实，实际用 TLMM CFG 的 func 位判断引脚占用，
+> 并留 `sensors_onyx_force_probe=1` 覆盖开关；探测结果以 `onyx-sensors: bus map ...` 打印，
+> 上机后回填 §4.3 即完成定案（见 `docs/progress/2026-12-28-b4-sensors-onyx-driver.md`）。
+
 ## 5. 对 B4 驱动设计的直接结论
 
 - 4 颗芯片分两类：`lsm6dsv` 走 **SPI**（不能按 I2C 写驱动！）；`qmc630x` / `tsl2522_fb` / `sip1328` 走 **I2C**。
@@ -146,3 +151,13 @@ AP DT 中 **i2c 与 spi 同时 disabled** 的 QUP SE 共 5 组（其余 SE 均�
 - `evidence/Turbo4Pro/sensors/vendor-etc/hals-reg-odp.txt`
 - `evidence/Turbo4Pro/sensors/dumpsys-sensorservice-2026-12-28.txt`
 - `evidence/Turbo4Pro/sensors/adsp-firmware-bus-strings.txt`
+
+### 6.1 官方数据手册补采（2026-12-28，归档于 `evidence/Turbo4Pro/sensors/datasheets/`）
+
+| 文件 | 来源 | 解决的争议 |
+|---|---|---|
+| `LSM6DSV-datasheet.pdf` | ST DS13476 Rev 5 | 钉死 `WHO_AM_I 0x0F=0x70`、CTRL1/2 ODR 编码、CTRL3 BDU/IF_INC、CTRL6/8 量程与灵敏度、STATUS_REG 位、SPI mode 3 帧格式 |
+| `QMC6308-datasheet-revF.pdf` | QST 13-52-15 Rev F | **裁决寄存器冲突**：QMC6308 `Chip ID @0x00=0x80`、数据 `0x01..0x06`、STATUS `0x09`、CTRL1 `0x0A`、CTRL2 `0x0B`；「`@0x0B=0x30`」属其他料号，不适用。主线上游 `iio: magnetometer: add support for QST QMC6308` 交叉印证 |
+| `TSL2522-datasheet.pdf` | ams OSRAM DS001058 v6-00 | 确认 0x39 地址与完整寄存器表：`ID 0x92=0x5C`、`ENABLE 0x80`、`ALS_STATUS 0x94`→`ALS_DATA0/1 0x95..0x98`、`STATUS2 0x9D` |
+
+SIP1328 仍无公开寄存器表，驱动仅 ACK 探测，不猜寄存器。
