@@ -129,3 +129,18 @@
   `fod_down/fod_px/fod_py` 填入真实 AOI 触点。
 - 重新增量编译 + 链接 `rc=0`，0 error / 0 warning；
   `mach.development.bcm2837` sha256 `ad6bd092b34737efc99a20d92e5871e2ab27df1aabf38f24565e01a2c9b11cf1`。
+
+### 9.1 上游源码揭示的阶段 2 边界（关键）
+
+`annibale_fp.c` 头部与 `annibale_qtee_compat_*` 调用证实 K90 的TA栈是：
+- Qualcomm **QFS4008 超声波**指纹；
+- `annibale_qtee_compat_open_split_fw("fingerpr_ann", "fingerpr_ann", ...)` + `("fpapp", "fpapp", ...)`；
+- `QFP_CMD_*` 命令集（`PRE_ENROLL` / `ENROLL_BEGIN` / `VERIFY_ENROLL` / `SET_ENC_KEY` /
+  `SET_STORAGE_PATH` / `GET_CONFIG_VALUE` / `SET_FD_MODE` 等）；
+- 依赖 `annibale_qtee_vfs_load_apfs()` / `annibale_qtee_vfs_has_bge_bins()` 与
+  `MiniAppleKeyStoreArmBioUnlock` / `MiniAppleCredentialManagerGrantBiometry`（本 onyx 树尚无这些符号/接口）。
+
+onyx 真机（§8）则是 **Goodix 光学短焦** + `gfonyx` TA + `qsee_spi_*` + `gf_*` 命令集。
+因此 **只能复用 `/dev/annibale-fp` 的 ioctl ABI 层（阶段 1 已完成），不能把上游 `annibale_fp.c`
+的 `fingerpr_ann`/`QFP_CMD_*` TA 桥直接搬到 onyx**；阶段 2 必须按 `gfonyx` 重新实现
+TA 加载、SPI 传输与模板/认证协议，并补齐 QTEE compat/VFS 与 MiniAKS/MiniACM 生物解锁钩子。
