@@ -73,7 +73,7 @@
 | `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
 | `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
 | `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
-| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名 `gfonyx`、`keymaster64` 握手包 `{0x205,0x2}`、`GF_TARGET_*`/`GF_CMD_*` 编号、`{cmd_class,id0}` 命令头与 Ion 缓冲/`sb_buf` 分工、`GF_CMD_AUTH_*` 请求负载与模板容器/RPMB 存储体系、小米三级 ECDSA P-256 签名链、Android 17 `/dev/smcinvoke` + UID 122 外部 TA 加载调用约定及 `tz.mbn` 安全世界 SPI（见 `...-gfonyx-ta-protocol.md`、`...-keystore-signing.md`、`...-qtee-apploader-spi-truth.md`、`...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`），但模板内部加密字节布局、iOS 侧 UID 122 外部 TA 加载与 DMA heap/SMCInvoke/QUP SE4 归属仍缺，绝不伪造成功 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名 `gfonyx`、`keymaster64` 握手包 `{0x205,0x2}`、`GF_TARGET_*`/`GF_CMD_*` 编号、`{cmd_class,id0}` 命令头与 Ion 缓冲/`sb_buf` 分工、`GF_CMD_AUTH_*` 请求负载、模板 28 B 头 + IEEE CRC32 大端写回 + `auth_token` 9 B PDU 与 RPMB 体系、小米三级 ECDSA P-256 签名链、Android 17 `/dev/smcinvoke` + UID 122 外部 TA 加载调用约定及 `tz.mbn` 安全世界 SPI（见 `...-gfonyx-ta-protocol.md`、`...-keystore-signing.md`、`...-qtee-apploader-spi-truth.md`、`...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`、`...-gf-template-binary-layout.md`）；iOS 侧 5 项缺项已有实施方案（`...-b5-ios-uid122-implementation-plan.md`）但未落代码，模板内部加密字节布局仍缺，绝不伪造成功 |
 
 ## 6. 离线编译验收
 
@@ -110,10 +110,11 @@
 - **边界不变（已按 QTEE 层级纠错）**：`qsee_spi_*`/`qsee_tlmm_*` 是 `tz.mbn` 内安全世界驱动，
   非 HLOS listener；本内核树 `annibale_qtee.c` 目前只有 ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME)
   + 内嵌 `qwes` CPFM TA，`IAppLoader_loadEmbedded` 不能替代 Android 17 的 UID 122 外部签名 TA 加载。
-  `GF_CMD_*` 协议编号、`keymaster64` 握手、AUTH 请求负载与模板容器/存储体系虽已取证，但补齐
-  `gfonyx` UID 122 验签加载、DMA heap/FD 描述、QUP SE4/XPU 归属与时钟门控、模板内部加密布局之前，
-  ENROLL/MATCH 仍维持 `EOPNOTSUPP`（见 `...-qtee-apploader-spi-truth.md`、
-  `...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`）。
+  `GF_CMD_*` 协议编号、`keymaster64` 握手、AUTH 请求负载与模板外层 28 B 容器/CRC32/9 B auth_token PDU
+  虽已取证，但 iOS 侧五项缺项仅形成实施方案（`docs/plan/2026-12-28-b5-ios-uid122-implementation-plan.md`），
+  在真实完成 `gfonyx` UID 122 验签加载、DMA heap/FD 描述、SMCInvoke/CBOR、QUP SE4/XPU 归属与时钟门控、
+  模板内部加密布局之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`（见 `...-qtee-apploader-spi-truth.md`、
+  `...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`、`...-gf-template-binary-layout.md`）。
 
 ## 9. 上游 GitHub 源码交叉验收与 ABI 纠错（2026-12-28）
 

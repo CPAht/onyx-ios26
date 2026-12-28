@@ -111,7 +111,9 @@ struct gf_cmd_header {
 
 **真机运行时旁证**（`fp-dumpsys.txt`）：`sensorId: 5, provider: FingerprintProvider`，`prints=[{"id":0,"count":3,"accept":3,"reject":0,"acquire":46,...},{"id":999,...}]`；`persist.vendor.sys.fp.uid=55515334-32352E0-89985188-F5000`、`info=0x000200330c010001`、`vendor=goodix_fod`、`module=ofilm`，说明当前已录入 3 枚模板且走安全世界存储。
 
+**本节后续补采**：`gf_finger_list` 外层 28 B 头字段布局、IEEE CRC32 大端写回算法与 `auth_token` 9 B PDU 已从 `gfonyx.b01` 反汇编精确解出，详见 `docs/analysis/2026-12-28-b5-gf-template-binary-layout.md`；`gfonyx.{mdt,b00..b08}` 全部 10 个分片亦已只读补齐并计算 sha256。
+
 ## 5. 边界（不伪造）
 
-- **已获得**：Ion 缓冲 vs 64 B `sb_buf` 分工、`{cmd_class, id0}` 两段命令头、AUTH 各命令 40–100 B 请求负载字段、`gf_algo_auth_image_t` 140/148 B 与 `gf_algo_enroll_image_t` 44/64 B 输入结构、`gf_finger_list` 容器校验机制、`auth_token_%d.so` + HMAC + RPMB 存储体系。
-- **仍未获得**：安全世界 `gf_sz_algo` 生成的**模板内部加密字节布局**（`header_len`/`data_len` 各字段偏移、crc32 偏移、HMAC 覆盖范围），以及 `gf_dynamic_persist.so`/`gf_extra_feature.so`（非 ELF 高熵加密资源）内的算法参数。因此仍不能合成/伪造模板或绕过 `gfonyx` TA 完成 ENROLL/MATCH；`annibale_fp_onyx.c` 对应 ioctl 继续 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`。
+- **已获得**：Ion 缓冲 vs 64 B `sb_buf` 分工、`{cmd_class, id0}` 两段命令头、AUTH 各命令 40–100 B 请求负载字段、`gf_algo_auth_image_t` 140/148 B 与 `gf_algo_enroll_image_t` 44/64 B 输入结构、`gf_finger_list` 28 B 头（crc32/header_len/data_len/group_id/field_10/field_14）与 CRC32 校验、`auth_token` 9 B PDU（tag `0xf5` + 8 B）、`auth_token_%d.so` + HMAC + RPMB 存储体系。
+- **仍未获得**：安全世界 `gf_sz_algo` 生成的**模板内部加密字节布局**（`data[]` 内单条指纹记录的字段偏移、HMAC 覆盖范围），以及 `gf_dynamic_persist.so`/`gf_extra_feature.so`（非 ELF 高熵加密资源）内的算法参数。因此仍不能合成/伪造模板或绕过 `gfonyx` TA 完成 ENROLL/MATCH；`annibale_fp_onyx.c` 对应 ioctl 继续 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`。
