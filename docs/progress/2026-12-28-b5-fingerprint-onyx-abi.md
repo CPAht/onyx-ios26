@@ -1,0 +1,88 @@
+# B5 短焦指纹：K90 `/dev/annibale-fp` ABI 反汇编取证与 onyx 阶段 1 骨架（2026-12-28）
+
+> 离线移植与编译验收，**未上机测试**。阶段 2（Goodix QTEE TA 认证/录入/匹配）明确未实现，见「发布边界」。
+
+## 1. 为何先反汇编取证
+
+本地 K90 v0.3.9 发布包与 `hackios-xnu-kernel` 源码树均**没有** `annibale_fp.c` / `annibale_fp.h`：内核指纹栈是预编译进 `payload/kernel.bin`（Mach-O 64-bit arm64，23,495,312 B）的，用户态工具为 `root/bin/fptool`（Mach-O 64-bit arm64e，67,552 B）。因此 ioctl 常量与结构字段只能从二进制取证，不可猜值。
+
+取证方法：`otool -xV` 全段反汇编 + `nm -m` 符号表 + `__TEXT,__const` 字符串池 + `__DATA_CONST,__const` `fp_cdevsw` 指针表 + fptool 对 ioctl 返回缓冲的字段读取。
+
+## 2. K90 ABI 取证结果
+
+### 2.1 初始化与访问控制（`_annibale_fp_init` / `_fp_ioctl`，地址 `0xfffffff0076ca5f0` / `0xfffffff0076caf8c`）
+
+| 项 | 取证值 | 依据 |
+|---|---|---|
+| boot-arg 门控 | `PE_parse_boot_argn("mesa", &val, 4)`，非零且 `annibale_platform_is_annibale()` | `0xfffffff0076ca604..0x624`；字符串池 `0xfffffff0070cfd50="mesa"` |
+| 设备节点 | `cdevsw_add(-1, &fp_cdevsw)` + `devfs_make_node(..., 0600, "annibale-fp")` | `0xfffffff0076ca628..0x65c`，日志 `annibale-fp: registered %s (mode 0600, rails passive until session)` |
+| `fp_cdevsw` | `d_open=_fp_open`, `d_close=_fp_close`, `d_read=d_write=enodev`, `d_ioctl=_fp_ioctl` | `__DATA_CONST,__const` `0xfffffff00723f7e8` 指针表核对 nm |
+| 特权校验 | `IOCurrentTaskHasEntitlement("com.apple.private.applemesa.allow")` 或当前进程可执行路径 `/usr/libexec/biometrickitd` | `0xfffffff0076cb0d4`、`0xfffffff0076cb0f0`；字符串 `0xfffffff0070cfe95` / `0xfffffff0070cfec8` |
+| 解锁重置 | `MiniAppleKeyStoreDropBioUnlock()` + `MiniAppleCredentialManagerClearAllBiometry()` | `0xfffffff0076cafec..0xff0`（`0x2000460b`） |
+| K90 默认 AOI | `_fp_aoi_x0/y0/x1/y1 = 479/1817/675/1999` | `__DATA,__data` `0xfffffff007fa46b8..0xc4`；与 onyx 明显不同，必须替换 |
+
+### 2.2 ioctl 常量表（`_fp_ioctl` 全部 `mov/movk` + `cmp x1/w9` 对照 `fptool` 调用点）
+
+| 常量 | 方向/大小 | fptool / 内核语义 |
+|---|---|---|
+| `0x40604600` / `0x40604601` | OUT 0x60 | `GET_STATUS` |
+| `0x40304602` | OUT 0x30 | `probe`（经 `fp_ensure_session_ready`） |
+| `0x41c04603` / `0x40284603` | OUT 0x1c0 / 0x28 | `token-test` / 身份与 challenge 查询 |
+| `0x41c04604` / `0xc05c4604` | OUT 0x1c0 / INOUT 0x5c | `list` / `enroll` 内部阶段 |
+| `0xc05c4605` | INOUT 0x5c | `ENROLL_BEGIN`（`strlcpy` 写 name 后调用） |
+| `0xc0204605` | INOUT 0x20 | 内部 enrol step |
+| `0xc0204606` | INOUT 0x20 | `ENROLL_STEP` / FOD 等待 |
+| `0xc0c04607` | INOUT 0xc0 | `match` / `token-test` / `enroll_step` 分支（`fp_ioctl_match`、`fp_ioctl_token_test`、`fp_ioctl_enroll_step`、`fp_ids_load_once`） |
+| `0x20004608`（fptool `orr #3` → `0x2000460b`） | IN 0x00 | `cancel` / `drop-unlock` / `revoke` |
+| `0xc0204609` | INOUT 0x20 | `delete`（`fp_delete_ids`） |
+| `0x8004460a` | IN 0x04 | `annibale_fp_panel()` |
+| `0xc004460c` | INOUT 0x04 | `WAIT_FINGER`（超时 ms；`fp_run_tap_hook` / `fp_wait_fod_state` / `msleep`） |
+
+### 2.3 结构字段偏移（fptool printf 实参装填反汇编）
+
+`GET_STATUS`（0x60 B）：`+0x00 version`、`+0x04 powered`、`+0x08 fw_open`、`+0x0c km_ready`、`+0x10 gk_ready`、`+0x14 panel_on`、`+0x18 identities`、`+0x1c active_op`、`+0x20 last_ta`、`+0x24 last_errno`、`+0x48 chip_id`、`+0x50 gk_sid`、`+0x58 authenticator_id`。
+
+`PROBE`（0x30 B）：`+0x00 fpapp_chip_id`、`+0x08 authenticator_id`、`+0x10 fpapp_ok`、`+0x14 open_fw`、`+0x18 bge`、`+0x1c enc_key`、`+0x20 storage`、`+0x24 retrieve`、`+0x28 ta_fingers`、`+0x2c synced_identities`。
+
+## 3. onyx 硬件真值
+
+| 项 | 值 | 证据 |
+|---|---|---|
+| 指纹节点 | `xiaomi_fingerprint`，`compatible = "xiaomi,xiaomi-fp"`，`status = "ok"` | `evidence/Turbo4Pro/dtb/live-merged.dts:34661` |
+| IRQ | `xiaomi,gpio_irq = <0x37 0x83 0x00>` → TLMM GPIO131，`fingerprint_irq_default` pull-down | DTS `34663` / `6893` |
+| RESET | `fingerprint_reset_high` / `fingerprint_reset_low` on GPIO130 | DTS `6861` / `6877` |
+| 供电/事件 | `fp_3v3_vreg-supply`、`netlink-event = <0x19>` (25) | DTS `34665` / `34666` |
+| 模组名 | `xiaomi,vendor_names = "O10U_n2_113_311"` | DTS `34664` |
+| 设备节点 | `/dev/xiaomi-fp (487,0)`、`/dev/mifp_id (487,1)`、`/dev/ir_spi (10,269)` | `evidence/Turbo4Pro/fingerprint/turbo-fp-hal.txt` |
+| HAL/TA | `/odm/lib64/hw/fingerprint.goodix_fod.so` + `libgf_hal.so`（`QSEECom_start_app` / `send_cmd` / `IonMemory` carveout / `GF_CMD_*` / `gf_hal_set_hbm_cyan_status`） | `evidence/Turbo4Pro/fingerprint/*.so` 字符串 |
+| 触摸 FOD | NVT-ts `nvt_set_fod_downup`、`fod_press_status`、`Touch_Fod_Enable`、`TOUCH_FINGERPRINT_AUTHSTATE` | `turbo-fp-hal.txt` dmesg |
+| AOI | 1280×2772 像素（`ABS_MT_POSITION/100`），center `(646.5, 2513)`，椭圆 `((x-646.5)/100)^2+((y-2513)/118)^2<=1`，矩形 `[546,2395,747,2631]`，LHBM 圆 `(647,2513) r=130` | `aoi-calibration/aoi-result.json`（9 命中 / 1 未命中） |
+
+## 4. 本次落地代码
+
+- 新增 `xnu/files/bsd/dev/annibale/annibale_fp_onyx.c`（~620 行），boot-arg `mesa_onyx=1` 且 `annibale_platform_is_onyx()` 才启动；与 K90 `mesa` 隔离。
+- `/dev/annibale-fp`，mode 0600，cdevsw 与 K90 一致（`eno_rdwrt` for read/write）；权限沿用 `com.apple.private.applemesa.allow` entitlement 或 `/usr/libexec/biometrickitd` 路径，调试可 `fp_onyx_allow_all=1`。
+- TLMM `0x0f100000`：GPIO130 输出高（reset_high）、GPIO131 输入下拉（irq_default，含 eGPIO bit12 归属位）；AOI 椭圆命中判断；`annibale_fp_notify_touch()`、LHBM 提示、sysctl `kern.annibale.fp_log` / `fp_lock_target`、导出 `annibale_fp_*` 钩子。
+- `annibale_nvt.c`：`onyx_contact` 增 `raw_x/raw_y`，`onyx_touch_report()` 在归一化到 65535 前把 1280×2772 原始触点送 `annibale_fp_notify_touch()`；抬起时仅当坐标接近 FOD 按下点（±80 px）才清除，避免多指误清。
+- `annibale_input.c`：`annibale_input_init()` 调 `annibale_fp_onyx_init()`；`sys/annibale_input.h` 声明导出函数；`04-bsd%conf%files.patch` 登记编译。
+
+## 5. 发布边界（不把能编译说成已能用）
+
+| 能力 | 状态 |
+|---|---|
+| `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
+| `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
+| `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；Goodix QTEE TA 的 app name/UUID、GF_CMD_* 编号与模板格式尚未从 `/vendor/firmware` 或 QTEE 镜像取证，绝不伪造成功 |
+
+## 6. 离线编译验收
+
+- XNU `xnu-12377.121.6` 增量编译 + 链接 `rc=0`，`annibale_fp_onyx.c` 0 error / 0 warning。
+- `mach.development.bcm2837` sha256 `a0f993695164b1147c90cbf553428345d49e808f2f33e183bb090202adc17d28`。
+- `nm` 确认 `_annibale_fp_onyx_init`、`_annibale_fp_notify_touch`、`_sysctl__kern_annibale_fp_log`、`_sysctl__kern_annibale_fp_lock_target` 均已链接且唯一。
+
+## 7. 阶段 2 下一步（取证后再写）
+
+1. 从真机 `/vendor/firmware` / `/odm/firmware` / QTEE 镜像提取 onyx Goodix FOD TA 的 `.mbn` app name、UUID 与 `GF_CMD_*` 数值；`libgf_hal.so` 已确认走 `QSEECom_start_app` + `QSEECom_send_cmd`。
+2. 复用内核已有 `annibale_qtee.c`（766 行，已实现 SM8750/SM8735 QTEE ShmBridge + SMCInvoke + QSEE listeners，当前仅暴露 CPFM 客户端）扩展 Goodix TA 客户端。
+3. 对接 `MiniAppleKeyStore` / `MiniAppleCredentialManager` 的 biometric unlock（注意这些符号在本 onyx 内核树中尚不存在，需要单独移植，不能假设可用）。
