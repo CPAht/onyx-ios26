@@ -40,8 +40,11 @@
 - `bt-platform.txt`：全 firmware 目录搜 `*bt*` / `*hmt*` 无 WCN7750 BT rampatch/NVM；
   `/sys/class/bluetooth/hci0` 不存在；`/sys/devices/platform/soc/898000.qcom,qup_uart/` 未暴露。
   Android 侧 `/proc/modules` 有 `btpower` / `btfmcodec` / `btfm_slim_codec` / `bt_fm_swr` / `lpass_bt_swr_dlkm`。
-- **结论**：`annibale_bt_hci.c` 的 `hmtbtfw%02x.tlv` / `hmtnv%02x.b%02x`（WCN7850 命名）
-  尚无 onyx 固件支撑，**保持不改、不猜**。
+- **结论（已被同日后续补采纠错，见 `docs/progress/2026-12-28-b6-bt-firmware-correction.md`）**：
+  当时只扫了 `/vendor/firmware_mnt` 等目录，漏掉独立挂载的 `/vendor/bt_firmware`（sde9）。
+  该分区实际存在 `hmtbtfw20.tlv/.ver`（HAMILTON 2.0.1）、`hmtnv20.bin` + 板级 NVM，
+  与 `annibale_bt_hci.c` 的 `hmtbtfw%02x.tlv` / `hmtnv%02x.b%02x` 命名模板**完全同构**；
+  不再判定「固件名待定案」。GCC `QUP2_S6` 偏移仍待 iOS 侧实证。
 
 ## 2. B5 Goodix 短焦指纹（`b5-fp/`）
 
