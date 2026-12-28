@@ -14,20 +14,22 @@
 
 </div>
 
-> **这一版还不是能日常用的系统。** 目前能做到：真机从 Android fastboot 临时引导进 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、Metal 命令缓冲全部执行完成；**应用打开仍是白屏/卡死**，BootUI 覆盖层尚未退出，无线、音频、基带、相机、传感器全部未移植。所有真机验证都是 **RAM-only `fastboot boot`**，不写分区，断电即回 Android。
+> **这一版还不是能日常用的系统。** 目前能做到：真机从 Android fastboot 临时引导进 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报；**第三方 App 可用性、持久启动、无线、音频、基带、相机、传感器仍未移植或未验收**。所有真机验证都是 **RAM-only `fastboot boot`**，不写分区，断电即回 Android。
 
 ## 1. 现状
 
-截至 2026-12-28，`diag17` 镜像已构建完成但**尚未上机**（当时设备不在电脑上）。当前可见能力与证据：
+截至 2026-12-28，`diag19`、`diag20-a` 连续两轮真机通过 Metal 关键判据，但 `diag20-b`、`diag21-a` 又复现 GPU 停止，确认这是**时序竞态**而非确定性缺陷；第一现场已收敛到 `napSubmit` 返回 `fence=0` → `GPU_REPORT why=the ring is full` → `RECOVER_ABORT stage=hwsched_start fault_bits=0x1`（详见 [`docs/progress/2026-12-28-diag19-diag20-metal-unblocked.md`](docs/progress/2026-12-28-diag19-diag20-metal-unblocked.md) 与 [`docs/progress/2026-12-28-diag20b-diag21-fault-chain.md`](docs/progress/2026-12-28-diag20b-diag21-fault-chain.md)）：
 
-- **系统跑到桌面**：`launchd` → `SpringBoard` 启动，主屏图标、Dock、壁纸全部渲染出来（实拍见 [`docs/progress/2026-12-28-diag14-16-springboard-draw.md`](docs/progress/2026-12-28-diag14-16-springboard-draw.md)）。
-- **Metal 首帧通了**：`diag16` 真机上 pid 35 / 27 / 228 的 fence 全部 `wrc=0`，无运行时 SMMU fault、无 `wait_timeout`，SpringBoard 真实 draw 连续多帧成功。
-- **根因链已经走完五段**：GPU RSC 基址野地址 → GMU 固件别名与 speed bin → A8XX 纹理/采样描述符布局 → LRZ base 寄存器 → 内核 16KB 页与用户态 4KB BO 对齐冲突。每一段都有可复现的日志证据与源码依据。
-- **`diag17` 的批量修复**：把 `backend-xnu-adreno` 全路径的 BO 尺寸/IOVA 对齐从硬编码 4 KB 换成运行时内核页（onyx 为 16 KB），并移除 `DRAW-SKIP` 调试门（此前每个 command buffer 只画第一条 draw）。离线编译、签名、APFS 注入、镜像打包全部通过，等上机验收。
+- **BootUI 已真正退出**：`diag19` / `diag20` 均出现 `removeOverlayWithAnimationSettings`、`didFinishFirstBoot`、`shell launched (SpringBoard.243)`，之后 `[TouchEvents]` 与 `tl: split` 持续输出；此前把 `Sustaining the boot overlay` 当成「覆盖层不退出」属误读，它只是 SpringBoard 切换期的瞬时保持计数。
+- **Metal 纹理链路在干净轮次全通**：`diag19` / `diag20-a` 中 `IoKitError`、`Failed to allocate`、`Failed to allocate MTLTexture`、`compute bindless pool`、`A8-SNAP wait_timeout`、`GPU has stopped`、`BO_ALLOC not-ready` **全部为 0**，`wrc=0` 分别 69 / 81 次，无 SMMU fault、无 `DRAW-SKIP`。失败轮次（`diag20-b` / `diag21-a`）则出现 109/38 次 IoKitError 与 639/30 次分配失败。
+- **825 四项真值由 XNU MMIO 上电读回闭环**：`VA_START/VA_SIZE`、`GMEM 0x260000 / base 0x04000000`、`UCHE_TRAP_BASE 0x1fffffffff000`、`HIGHEST_BANK_BIT=16`、`UBWC_MODE=5 / SWIZZLE=6 / MACROTILE=1`，与 Android 侧 KGSL UAPI 实测及 Mesa `a8xx_825` 一致。
+- **根因链已走完五段**：GPU RSC 基址野地址 → GMU 固件别名与 speed bin → A8XX 纹理/采样描述符布局 → LRZ base 寄存器 → 内核 16KB 页与用户态 4KB BO 对齐冲突。每一段都有可复现的日志证据与源码依据。
+- **`diag17` 的批量修复**：把 `backend-xnu-adreno` 全路径的 BO 尺寸/IOVA 对齐从硬编码 4 KB 换成运行时内核页（onyx 为 16 KB），并移除 `DRAW-SKIP` 调试门（此前每个 command buffer 只画第一条 draw）。`diag18` 补齐 `annibale_gpu_parameter(0x0e/0x0f)` 与 MMIO 读回；`diag19` 增加恢复阶段诊断；`diag20` 将 BO 健康检查拆成 5 个精确失败谓词；`diag21` 增加 C 侧 IOLog 诊断桥并抓到 `SUBMIT FENCE0 → RECOVER_ABORT stage=hwsched_start`；`diag22` 进一步把 `context_fail what=` 与 `hwsched_start` 具体失败分支改成 IOLog（已构建，待上机）。
 - **K90 v0.3.9 全量逆向**：[`docs/analysis/2026-12-28-k90-v039-codebase-review.md`](docs/analysis/2026-12-28-k90-v039-codebase-review.md) 逐目录拆了 K90 的六个仓库，给出「能直接用 / 改硬件真值后用 / 不能直接用」三档移植矩阵，后续按这张表批量推进。
-- **验证闭环**：`tools/capture_boot.py` 一条命令完成 `adb reboot bootloader` → `fastboot boot` → 抓 USBCDC 内核日志；不需要人盯着屏幕拍照。
+- **验证闭环**：`tools/capture_boot.py` 一条命令完成 `adb reboot bootloader` → `fastboot boot` → 抓 USBCDC 内核日志；`tools/check_capture.py` 自动给出 PASS/FAIL 与逐项计数。
+- **iOS 下 USBCDC 控制通道（diag23，待上机）**：`qcom-usb-control=1` 启用 SXNU1 控制通道，`tools/sxnu_control.py` 支持 `STATUS` / `SHELL <cmd>`（写入 `kern.annibale.cmd` 交给 rootfs 中已在运行的 `annsh` 执行）/ `REBOOT`（`halt_all_cpus(TRUE)` 返回 loader）。详见 [`docs/progress/2026-12-28-diag23-usb-control-shell.md`](docs/progress/2026-12-28-diag23-usb-control-shell.md)。
 
-一句话：**离「能开 App」差的是纹理链路和 BootUI 退出，不是 GPU 从零 bring-up。**
+一句话：**系统主屏与 Metal 已在部分轮次跑通，当前主线是定位并修掉 GPU 停止竞态，然后再做 App 实测与其余硬件驱动；iOS 侧的类 adb 控制通道已在 diag23 中实现，待上机验证。**
 
 ## 2. 支持状态
 
@@ -42,15 +44,15 @@
 | 🟡 | 根文件系统 | APFS 系统卷只读挂载、SpringBoard 可执行；synthetic 目录别名已修（`diag13`）；`/private/var` 可写链路未验收 |
 | 🟡 | 分区 | `darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB 已建，[双系统部署](docs/plan/dual-boot-setup.md) 仍只做了 RAM-only 验证 |
 | ❌ | 持久启动 | B 槽持久启动与开机菜单切换未完成；当前每次都要连电脑 |
-| ❌ | 应用运行 | 点开应用是白色卡片 + 背景模糊，随后卡死（纹理创建失败的直接后果，`diag17` 待验证） |
+| 🟡 | 应用运行 | 纹理分配失败已在 `diag19`/`diag20` 清零；第三方 App 实开与稳定性未验收 |
 
 ### 显示、图形与交互
 
 | 状态 | 项目 | 说明 |
 | :---: | --- | --- |
-| 🟡 | 显示输出 | 面板点亮、桌面可见、120 Hz 面板模式；BootUI 覆盖层仍在（`Sustaining the boot overlay: pid 27`），尚未完全 dismiss |
-| 🟡 | GPU（Adreno 825） | Command buffer / fence 全通，`wrc=0`；纹理 BO_MAP 曾被内核以 `kIOReturnBadArgument` 拒绝，`diag17` 修完未上机 |
-| 🟡 | 触摸 | BootUI 与桌面点击可用；多点、手势、长按落盘未验收 |
+| 🟡 | 显示输出 | 面板点亮、桌面可见、120 Hz 面板模式；BootUI 覆盖层在 `diag19`/`diag20` 已正常 dismiss |
+| 🟡 | GPU（Adreno 825） | 干净轮次 `wrc=0`、纹理分配与 IoKitError 均为 0；`diag20-b`/`diag21-a` 复现 GPU 停止竞态，第一现场为 `napSubmit fence=0 → GPU_REPORT the ring is full → RECOVER_ABORT hwsched_start`，`diag22` 待上机锁定具体 `context_fail what` |
+| 🟡 | 触摸 | `[TouchEvents]` 与 `tl: split` 在 `diag19`/`diag20` 持续输出；多点、手势、长按落盘未验收 |
 | ❌ | 亮度 / 原彩 / 手电 | 未移植 |
 | ❌ | 声音与触感 | 未移植 |
 

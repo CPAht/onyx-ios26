@@ -1,0 +1,776 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_bo.c b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+index 05f0ee6..1248ca2 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_bo.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+@@ -21,6 +21,9 @@ static uint64_t bo_guard_pte;
+ void
+ adreno8_bo_stop(void)
+ {
++	if (bo_state != BO_FAILED) {
++		annibale_gpu_diag21("bo_stop from state=%d", (int)bo_state);
++	}
+ 	bo_state = BO_FAILED;
+ 	adreno8_reset_required = true;
+ 	adreno8_hwsched_memory_failed();
+@@ -29,6 +32,17 @@ adreno8_bo_stop(void)
+ static bool
+ bo_fail(const char *what)
+ {
++	static uint32_t diag19_bo_fail_logs;
++
++	if (diag19_bo_fail_logs++ < 8) {
++		uint32_t bits = adreno8_memory_fault_bits();
++
++		adreno8_say("[diag19] BO_FAIL what=%s\n", what);
++		annibale_gpu_diag21("BO_FAIL what=%s state=%d fault_bits=%#x", what, (int)bo_state, bits);
++		if (bits != 0) {
++			adreno8_smmu_fault_snapshot("BO_FAIL");
++		}
++	}
+ 	adreno8_bo_stop();
+ 	printf("adreno8: external BO %s failed; submissions closed and pages retained until cold reset\n", what);
+ 	return false;
+@@ -51,9 +65,12 @@ adreno8_bo_ready(void)
+ 	if (bo_state != BO_ENABLED) return false;
+ 	absolutetime_to_nanoseconds(now - bo_checked, &since);
+ 	if (bo_checked != 0 && since < BO_CHECK_NS) return true;
+-	if (!adreno8_gpu_commands_ready() || !adreno8_gpu_memory_ready() ||
+-	    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted())
+-		return bo_fail("health check");
++	/* diag20: keep the original short-circuit order, report the exact failing predicate only on failure. */
++	if (!adreno8_gpu_commands_ready()) return bo_fail("health check: commands");
++	if (!adreno8_gpu_memory_ready()) return bo_fail("health check: memory");
++	if (!adreno8_hwsched_ready()) return bo_fail("health check: hwsched");
++	if (!adreno8_hfi_poll()) return bo_fail("health check: hfi_poll");
++	if (adreno8_gpu_faulted()) return bo_fail("health check: gpu_faulted");
+ 	bo_checked = now;
+ 	return true;
+ }
+@@ -251,6 +268,10 @@ bo_say_record(uint64_t fault, const char *what, const struct bo_record *r, uint6
+ 	    r->address, r->size,
+ 	    (long long)fault - (long long)r->address, r->pid, reserved / NSEC_PER_MSEC,
+ 	    r->released != 0 ? (long long)(released / NSEC_PER_MSEC) : -1ll);
++	annibale_gpu_diag21("fault %#llx: %s %s BO %#llx+%#llx off=%lld pid=%d reserved_ms=%llu released_ms=%lld",
++	    fault, what, r->read_only ? "ro" : "rw", r->address, r->size,
++	    (long long)fault - (long long)r->address, r->pid, reserved / NSEC_PER_MSEC,
++	    r->released != 0 ? (long long)(released / NSEC_PER_MSEC) : -1ll);
+ }
+ 
+ void
+@@ -269,7 +290,7 @@ adreno8_bo_describe_fault(uint64_t fault)
+ 
+ 		if (r->reserved == 0)
+ 			continue;
+-		if (fault >= r->address && fault - r->address < r->size && holders < 4) {
++		if (fault >= r->address && fault - r->address < r->size && holders < 12) {
+ 			bo_say_record(fault, "held by", r, now);
+ 			holders++;
+ 		}
+@@ -280,13 +301,22 @@ adreno8_bo_describe_fault(uint64_t fault)
+ 		if (r->address > fault && (!above || r->address < above->address))
+ 			above = r;
+ 	}
+-	if (holders == 0)
++	if (holders == 0) {
+ 		printf("adreno8: fault %#llx: no BO in the last %u reservations held this address\n", fault,
+ 		    BO_HISTORY);
++		annibale_gpu_diag21("fault %#llx: no BO in the last %u reservations held this address",
++		    fault, BO_HISTORY);
++	}
+ 	if (below)
+ 		bo_say_record(fault, "nearest live below:", below, now);
+ 	if (above)
+ 		bo_say_record(fault, "nearest live above:", above, now);
++	{
++		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, fault & ~(uint64_t)SMMU_GRANULE_MASK);
++		if (entry != NULL) {
++			annibale_gpu_diag21("fault %#llx: page pte now %#llx", fault, *entry);
++		}
++	}
+ 	adreno8_gpu_hang_dump();
+ 	adreno8_context_describe_inflight();
+ }
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+index 68354ae..d073684 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+@@ -145,6 +145,7 @@ context_fail(const char *what)
+ 		context_slots[i].state = CONTEXT_FAILED;
+ 	adreno8_reset_required = true;
+ 	adreno8_hwsched_memory_failed();
++	annibale_gpu_diag21("context_fail what=%s", what);
+ 	printf("adreno8: context %s failed; submissions closed and pages retained until cold reset\n", what);
+ 	return false;
+ }
+@@ -161,6 +162,7 @@ context_slot_fail(uint32_t slot, const char *what)
+ 		return false;
+ 	s->state = CONTEXT_FAILED;
+ 	s->fault_count++;
++	annibale_gpu_diag21("context_slot_fail slot=%u what=%s", slot, what);
+ 	printf("adreno8: ctx %u (slot %u) %s failed; context isolated while other contexts stay alive\n",
+ 	    s->id, slot, what);
+ 	return false;
+@@ -173,8 +175,12 @@ context_health(void)
+ 	if (context_slots[ADRENO8_CONTEXT_SLOT_HIGH].state == CONTEXT_FAILED)
+ 		return context_fail("slot state");
+ 	if (!adreno8_gpu_commands_ready() || !adreno8_hwsched_ready() ||
+-	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
++	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted()) {
++		annibale_gpu_diag21("context_health fail commands=%d hwsched=%d memory=%d faulted=%d fault_bits=%#x",
++		    (int)adreno8_gpu_commands_ready(), (int)adreno8_hwsched_ready(),
++		    (int)adreno8_gpu_memory_ready(), (int)adreno8_gpu_faulted(), adreno8_memory_fault_bits());
+ 		return context_fail("execution prerequisites");
++	}
+ 	return true;
+ }
+ 
+@@ -724,10 +730,13 @@ adreno8_context_describe_inflight(void)
+ 		uint32_t sop = s->timestamp_view ? adreno8_rd(s->timestamp_view + CONTEXT_SOP) : 0;
+ 		uint32_t eop = s->timestamp_view ? adreno8_rd(s->timestamp_view + CONTEXT_EOP) : 0;
+ 
+-		if (i == 0 && !adreno8_gpu8_preempt)
++		if (i == 0 && !adreno8_gpu8_preempt) {
+ 			printf("adreno8: context inflight: SOP %u EOP %u last %u\n", sop, eop, s->last);
+-		else
++			annibale_gpu_diag21("context inflight: SOP %u EOP %u last %u", sop, eop, s->last);
++		} else {
+ 			printf("adreno8: ctx %u inflight: SOP %u EOP %u last %u\n", s->id, sop, eop, s->last);
++			annibale_gpu_diag21("ctx %u inflight: SOP %u EOP %u last %u", s->id, sop, eop, s->last);
++		}
+ 	}
+ 	for (uint32_t i = 1; i <= SUBMIT_HISTORY; i++) {
+ 		const struct submit_record *r = &submit_history[(submit_history_next - i) % SUBMIT_HISTORY];
+@@ -736,6 +745,8 @@ adreno8_context_describe_inflight(void)
+ 			continue;
+ 		printf("adreno8: submit ctx %u ts %u pid %d count %u ib0 %#llx+%#x ib_last %#llx\n",
+ 		    r->context_id, r->timestamp, r->pid, r->count, r->ib0_addr, r->ib0_words, r->ib_last_addr);
++		annibale_gpu_diag21("submit ctx %u ts %u pid %d count %u ib0 %#llx+%#x ib_last %#llx",
++		    r->context_id, r->timestamp, r->pid, r->count, r->ib0_addr, r->ib0_words, r->ib_last_addr);
+ 	}
+ }
+ 
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_gpu.c b/xnu/files/bsd/dev/adreno8/adreno8_gpu.c
+index 484e3d0..b608748 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_gpu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_gpu.c
+@@ -29,6 +29,11 @@ static bool oob_requested, oob_acked, oob_held, gpu_hang_dumped;
+ static bool
+ gpu_fail(const char *what)
+ {
++	static uint32_t diag21_gpu_fail_logs;
++
++	if (diag21_gpu_fail_logs++ < 8) {
++		annibale_gpu_diag21("gpu_fail what=%s state=%u", what, (unsigned)gpu_state);
++	}
+ 	gpu_state = GPU_FAILED;
+ 	printf("adreno8: GPU %s failed; OOB requested=%u acknowledged=%u; resources retained until cold reset\n",
+ 	    what, oob_requested, oob_acked);
+@@ -488,6 +493,31 @@ gpu_register_config(void)
+ 		return false;
+ 	gpu_write(GEN8_SP_NC_MODE_CNTL, 6);
+ 	gpu_write(GEN8_TPL1_NC_MODE_CNTL, 6);
++	/* diag18: read back the A825 GMEM/UBWC/VA truth from live GPU MMIO. */
++	{
++		uint32_t gmem_lo = gpu_read(GEN8_UCHE_CCHE_GC_GMEM_RANGE_MIN_LO);
++		uint32_t gmem_hi = gpu_read(GEN8_UCHE_CCHE_GC_GMEM_RANGE_MIN_HI);
++		uint32_t sp_nc = gpu_read(GEN8_SP_NC_MODE_CNTL);
++		uint32_t tpl1_nc = gpu_read(GEN8_TPL1_NC_MODE_CNTL);
++		uint32_t gras_nc = 0, rb_ccu_nc = 0, rb_cmp_nc = 0;
++		if (gpu_aperture(1)) {
++			gras_nc = gpu_read(GEN8_GRAS_NC_MODE_CNTL);
++			rb_ccu_nc = gpu_read(GEN8_RB_CCU_NC_MODE_CNTL);
++			rb_cmp_nc = gpu_read(GEN8_RB_CMP_NC_MODE_CNTL);
++		}
++		(void)gpu_aperture(0);
++		adreno8_say("adreno8: diag18 A825 TRUTH va_start=%#llx va_size=%#llx "
++		    "gmem_base=%#llx gmem_bytes=%#x uche_trap_base=%#llx "
++		    "highest_bank_bit=%u ubwc_mode=%u ubwc_swizzle=%u macrotile_mode=%u "
++		    "MMIO gmem=%#llx sp_nc=%#x tpl1_nc=%#x gras_nc=%#x rb_ccu_nc=%#x rb_cmp_nc=%#x\n",
++		    (unsigned long long)ADRENO8_GPU_BO_START,
++		    (unsigned long long)(ADRENO8_GPU_BO_END - ADRENO8_GPU_BO_START),
++		    (unsigned long long)0x04000000ull, 0x260000u,
++		    (unsigned long long)0x1fffffffff000ull,
++		    16u, 5u, 6u, 1u,
++		    (unsigned long long)(((uint64_t)gmem_hi << 32) | gmem_lo),
++		    sp_nc, tpl1_nc, gras_nc, rb_ccu_nc, rb_cmp_nc);
++	}
+ 	for (unsigned i = 0; i < A8_COUNT(a8_bicubic); i++)
+ 		gpu_write(a8_bicubic[i].reg, a8_bicubic[i].value);
+ 	gpu_write(GEN8_UCHE_CLIENT_PF, 0x81);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+index 1caf3c2..94eaf61 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+@@ -111,6 +111,11 @@ adreno8_hfi_reply(uint32_t id, const uint32_t *payload, uint32_t count)
+ static bool
+ adreno8_hfi_failed(void)
+ {
++	static uint32_t diag21_hfi_fail_logs;
++
++	if (diag21_hfi_fail_logs++ < 8) {
++		annibale_gpu_diag21("hfi_failed step=%u", adreno8_step);
++	}
+ 	if (adreno8_direct_ring) adreno8_ordinary_attempted = true;
+ 	adreno8_ordinary_started = false;
+ 	adreno8_hwsched_memory_failed();
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hwsched.c b/xnu/files/bsd/dev/adreno8/adreno8_hwsched.c
+index 4512e17..98efe84 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hwsched.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hwsched.c
+@@ -141,6 +141,10 @@ adreno8_hwsched_start(void)
+ 
+ 	if (adreno8_direct_ring || adreno8_hwsched_attempted || !adreno8_cx_ready() || !adreno8_gmu_talks ||
+ 	    !adreno8_hfi_tables_sent || !adreno8_gpu8_keep || adreno8_gpu8_return) {
++		annibale_gpu_diag21("hwsched_start precondition direct=%d attempted=%d cx=%d gmu=%d tables=%d keep=%d ret=%d",
++		    (int)adreno8_direct_ring, (int)adreno8_hwsched_attempted, (int)adreno8_cx_ready(),
++		    (int)adreno8_gmu_talks, (int)adreno8_hfi_tables_sent, (int)adreno8_gpu8_keep,
++		    (int)adreno8_gpu8_return);
+ 		printf("adreno8: HWSCHED requires fresh HFI tables, keep=1 and return=0\n");
+ 		adreno8_hwsched_memory_failed();
+ 		return false;
+@@ -150,17 +154,29 @@ adreno8_hwsched_start(void)
+ 	adreno8_reset_required = true;
+ 	for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); i++) {
+ 		if (!adreno8_hfi_send(11, features[i], 3, "HWSCHED startup feature")) {
++			annibale_gpu_diag21("hwsched_start hfi feature[%u] send failed", i);
+ 			return false;
+ 		}
+ 	}
+-	if (!adreno8_hfi_send(14, &handle, 1, "HWSCHED core firmware") ||
+-	    !adreno8_hfi_send(11, preemption, 3,
+-	        adreno8_gpu8_preempt ? "enable HWSCHED preemption" : "disable HWSCHED preemption") ||
+-	    !adreno8_hfi_send(11, aqe, 3, "enable AQE") ||
+-	    !adreno8_hfi_send(10, NULL, 0, "HWSCHED START")) {
++	if (!adreno8_hfi_send(14, &handle, 1, "HWSCHED core firmware")) {
++		annibale_gpu_diag21("hwsched_start hfi 14 core firmware send failed");
++		return false;
++	}
++	if (!adreno8_hfi_send(11, preemption, 3,
++	        adreno8_gpu8_preempt ? "enable HWSCHED preemption" : "disable HWSCHED preemption")) {
++		annibale_gpu_diag21("hwsched_start hfi 11 preemption send failed");
++		return false;
++	}
++	if (!adreno8_hfi_send(11, aqe, 3, "enable AQE")) {
++		annibale_gpu_diag21("hwsched_start hfi 11 aqe send failed");
++		return false;
++	}
++	if (!adreno8_hfi_send(10, NULL, 0, "HWSCHED START")) {
++		annibale_gpu_diag21("hwsched_start hfi 10 start send failed");
+ 		return false;
+ 	}
+ 	if (!adreno8_clock_started()) {
++		annibale_gpu_diag21("hwsched_start clock_started failed");
+ 		adreno8_hwsched_memory_failed();
+ 		return false;
+ 	}
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_memory.c b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+index 5ce09f3..ce2fd67 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_memory.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+@@ -322,6 +322,18 @@ adreno8_gpu_faulted(void)
+ 	return fault;
+ }
+ 
++/* diag21: which of the conditions behind adreno8_gpu_faulted() is set, without printing. */
++uint32_t
++adreno8_memory_fault_bits(void)
++{
++	uint32_t bits = adreno8_memory_failed ? 1u : 0u;
++
++	if (adreno8_gpu_space.is_on && adreno8_space_faulted(&adreno8_gpu_space)) bits |= 2u;
++	if (adreno8_gmu_space.is_on && adreno8_space_faulted(&adreno8_gmu_space)) bits |= 4u;
++	if (adreno8_secure_space.is_on && adreno8_space_faulted(&adreno8_secure_space)) bits |= 8u;
++	return bits;
++}
++
+ static struct adreno8_memory_entry *
+ adreno8_memory_entry(const struct adreno8_memory *buffer)
+ {
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h b/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
+index 585f61f..d48468d 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
+@@ -46,6 +46,8 @@ bool adreno8_gpu_memory_enable(void);
+ bool adreno8_gpu_memory_verify(void);
+ bool adreno8_gpu_memory_ready(void);
+ bool adreno8_gpu_faulted(void);
++/* diag21: bit0 memory_failed, bit1 gpu space faulted, bit2 gmu space faulted, bit3 secure space faulted. */
++uint32_t adreno8_memory_fault_bits(void);
+ bool adreno8_memory_retained(void);
+ void adreno8_memory_set_recover_armed(bool armed);
+ bool adreno8_memory_reset_for_recovery(void);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_private.h b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+index 468011f..b5d1f2f 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+@@ -314,6 +314,10 @@ bool adreno8_memory_retained(void);
+ 
+ int
+ adreno8_say(const char *format, ...);
++/* diag21: formatted line over IOLog (AnnibaleGPU.cpp); adreno8_say/printf output stops
++ * arriving in the USBCDC log late in boot, IOLog does not. */
++void
++annibale_gpu_diag21(const char *format, ...);
+ void
+ adreno8_sleep_us(uint32_t us);
+ void
+@@ -423,6 +427,8 @@ bool
+ adreno8_space_faulted(struct adreno8_gpu_space *space);
+ bool
+ adreno8_space_clear_fault(struct adreno8_gpu_space *space);
++void
++adreno8_smmu_fault_snapshot(const char *tag);
+ bool
+ adreno8_translation_walk(struct adreno8_gpu_space *space, uint32_t iova, vm_offset_t memory,
+     uint32_t size, uint32_t prot);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+index ceffc83..cfaec67 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+@@ -1151,6 +1151,41 @@ adreno8_space_faulted(struct adreno8_gpu_space *space)
+ 	return true;
+ }
+ 
++/*
++ * diag21: one-line-per-space snapshot of latched context fault registers over the reliable
++ * IOLog channel. Read-only; called only from a failure path (adreno8_bo.c bo_fail).
++ */
++void
++adreno8_smmu_fault_snapshot(const char *tag)
++{
++	struct adreno8_gpu_space *spaces[] = { &adreno8_gpu_space, &adreno8_gmu_space, &adreno8_secure_space };
++
++	if (!adreno8_smmu.base || !adreno8_smmu_pages || !adreno8_smmu_page) {
++		annibale_gpu_diag21("%s smmu snapshot unavailable", tag);
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
++		struct adreno8_gpu_space *space = spaces[i];
++		uint32_t cb, fsr;
++
++		if (!space->is_on) {
++			continue;
++		}
++		cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
++		fsr = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSR) & FSR_ALL;
++		if (fsr == 0) {
++			continue;
++		}
++		annibale_gpu_diag21("%s smmu %s ctx=%u fsr=%#x far=%#x:%#x fsynr0=%#x fsynr1=%#x sctlr=%#x",
++		    tag, space->name, space->context, fsr,
++		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_HI),
++		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_LO),
++		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSYNR0),
++		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSYNR1),
++		    adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_SCTLR));
++	}
++}
++
+ /* Clear W1C context fault status bits in SMMU_CB_FSR and verify none remain set. */
+ bool
+ adreno8_space_clear_fault(struct adreno8_gpu_space *space)
+diff --git a/xnu/files/bsd/dev/annibale/annibale_audio.c b/xnu/files/bsd/dev/annibale/annibale_audio.c
+index 1f0c54b..31513c9 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_audio.c
++++ b/xnu/files/bsd/dev/annibale/annibale_audio.c
+@@ -28,6 +28,8 @@
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -392,12 +394,86 @@ int annibale_usb_debug_console;
+ extern int qcom_usb_debug_init(void);
+ extern int qcom_usb_debug_console_active(void);
+ extern void qcom_usb_debug_report(char *out, size_t len);
++/* diag23: SXNU1 control channel over USBCDC (usbcdc/kernel/QcomUsbControl.h). Gated by
++ * boot-arg qcom-usb-control=1 so the default boot path is unchanged. */
++extern int qcom_usb_debug_control_start(void);
++extern void qcom_usb_debug_control_request(void);
++extern void qcom_usb_debug_control_pump(void);
++extern int qcom_usb_debug_control_active(void);
++extern int qcom_usb_debug_boot_cpu(void);
++extern int qcom_usb_debug_control_take_reboot(void);
++extern int qcom_usb_debug_control_arm_reboot(void);
++extern kern_return_t cpu_xcall(int cpu, void (*fn)(void *), void *arg);
++extern void halt_all_cpus(boolean_t reboot) __attribute__((noreturn));
++
++static void
++annibale_usb_control_pump_call(void *argument)
++{
++	(void)argument;
++	qcom_usb_debug_control_pump();
++}
++
++static void
++annibale_usb_control_thread(void *parameter, __unused wait_result_t result)
++{
++	int was_active = -1;
++
++	(void)parameter;
++	for (;;) {
++		/* diag25: the usbcdc pump's acquire() only succeeds on the boot CPU, so run it there. */
++		(void)cpu_xcall(qcom_usb_debug_boot_cpu(), annibale_usb_control_pump_call, NULL);
++		int active = qcom_usb_debug_control_active();
++		if (active != was_active) {
++			printf("annibale-usb: control enabled=%d\n", active);
++			was_active = active;
++		}
++		if (qcom_usb_debug_control_take_reboot()) {
++			printf("annibale-usb: control REBOOT requested; leaving iOS\n");
++			(void)qcom_usb_debug_control_arm_reboot();
++			halt_all_cpus(TRUE);
++		}
++		delay_for_interval(100, NSEC_PER_MSEC);
++	}
++}
++
++/*
++ * diag24: annibale_auto_reboot=N leaves iOS N seconds after boot through the normal
++ * halt_all_cpus(TRUE) path, so a capture round can end without physical keys.
++ */
++static void
++annibale_auto_reboot_call(thread_call_param_t p0, thread_call_param_t p1)
++{
++	(void)p0;
++	(void)p1;
++	printf("annibale-usb: delayed reboot; leaving iOS\n");
++	halt_all_cpus(TRUE);
++}
++
++static void
++annibale_auto_reboot_arm(void)
++{
++	uint32_t seconds = 0;
++	thread_call_t call;
++	uint64_t deadline;
++
++	if (!PE_parse_boot_argn("annibale_auto_reboot", &seconds, sizeof(seconds)) ||
++	    seconds == 0 || seconds > 3600) {
++		return;
++	}
++	call = thread_call_allocate(annibale_auto_reboot_call, NULL);
++	if (call == NULL) {
++		return;
++	}
++	clock_interval_to_deadline((uint64_t)seconds * 1000u, NSEC_PER_MSEC, &deadline);
++	thread_call_enter_delayed(call, deadline);
++	printf("annibale-usb: auto reboot in %u s\n", seconds);
++}
+ 
+ static void
+ annibale_usb_debug_init(void)
+ {
+ 	char line[256];
+-	int enabled = 0;
++	int enabled = 0, control_requested = 0;
+ 
+ 	if (!PE_parse_boot_argn("qcom-usb-debug", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+@@ -405,9 +481,24 @@ annibale_usb_debug_init(void)
+ 	/* The module re-reads the same boot arg; this call only exists to run it on
+ 	 * the master CPU at a point where the kernel owns the controller. */
+ 	(void)qcom_usb_debug_init();
++	{
++		int control = 0;
++		if (PE_parse_boot_argn("qcom-usb-control", &control, sizeof(control)) && control == 1) {
++			thread_t th;
++			/* diag24: the control channel is started by the boot-CPU USB pump, not here. */
++			qcom_usb_debug_control_request();
++			control_requested = 1;
++			if (kernel_thread_start(annibale_usb_control_thread, NULL, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++			}
++		}
++	}
+ 	annibale_usb_debug_console = qcom_usb_debug_console_active();
+ 	qcom_usb_debug_report(line, sizeof(line));
+ 	printf("annibale-usb: qcom-usb-debug console=%d %s\n", annibale_usb_debug_console, line);
++	if (control_requested) {
++		printf("annibale-usb: control requested (SHELL/REBOOT over USBCDC)\n");
++	}
+ 	{
+ 		/* qcom-usb-report=1: when the console did not come up, the report has
+ 		 * nowhere to go -- the serial port is the thing that failed -- so put it
+@@ -445,6 +536,7 @@ annibale_audio_init(void)
+ 	annibale_buttons_init();
+ 	annibale_battery_init();
+ 	annibale_usb_debug_init();        /* boot-arg qcom-usb-debug=1: USB CDC console (usbcdc/) */
++	annibale_auto_reboot_arm();
+ 	annibale_torch_init();
+ 	extern void annibale_adsp_init(void);
+ 	extern void annibale_audio_reach_init(void);
+diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+index 5f5161e..dc12a3f 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
++++ b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+@@ -74,9 +74,11 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x08:                                      /* PP_PGTABLE */
+ 	case 0x09:                                      /* FAULTS: unhealthy state is rejected above */
+ 	case 0x0a:                                      /* SUSPENDS: no suspend transition */
++	case 0x0e: *value = ADRENO8_GPU_BO_START; break; /* VA_START: adreno8_memory_private.h */
++	case 0x0f: *value = ADRENO8_GPU_BO_END - ADRENO8_GPU_BO_START; break; /* VA_SIZE: 12 GiB */
+ 	case 0x11: *value = 0; break;                   /* RAYTRACING: unavailable */
+ 	case 0x10: *value = 16; break;                  /* HIGHEST_BANK_BIT: gen8_0_0 onyx */
+-	case 0x12: *value = 6; break;                   /* UBWC_SWIZZLE: hakios onyx */
++	case 0x12: *value = 6; break;                   /* UBWC_SWIZZLE: GEN8_SP_NC_MODE_CNTL / RB_CCU */
+ 	case 0x13: *value = 1; break;                   /* MACROTILE_MODE: hakios onyx */
+ 	case 0x14: *value = 0x1fffffffff000ULL; break;  /* UCHE_TRAP_BASE: GPU setup */
+ 	default: return false;
+@@ -353,9 +355,17 @@ annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7
+ void
+ annibale_gpu_report(const char *why)
+ {
++	static uint32_t diag19_reports;
++
+ 	if (!annibale_platform_is_gpu()) {
+ 		return;
+ 	}
++	if (diag19_reports++ < 8) {
++		adreno8_say("[diag19] GPU REPORT why=%s last=%u retired=%u smmu_fault=%u\n",
++		    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_faulted());
++		annibale_gpu_diag21("GPU_REPORT why=%s last=%u retired=%u smmu_fault=%u",
++		    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_faulted());
++	}
+ 	adreno8_say("adreno8: AnnibaleGPU %s; last timestamp %u, retired %u; SMMU fault %u\n",
+ 	    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_faulted());
+ 	for (unsigned i = 0; i < 30 && adreno8_hfi_poll(); i++) {
+@@ -364,9 +374,15 @@ annibale_gpu_report(const char *why)
+ 	adreno8_gpu_hang_dump();
+ }
+ 
++static const char *diag19_recover_stage = "none";
++
+ static bool
+ annibale_gpu_recover_abort(bool *terminal)
+ {
++	adreno8_say("[diag19] GPU RECOVER ABORT stage=%s enabled=%d\n",
++	    diag19_recover_stage, (int)adreno8_gpu_recover_enabled);
++	annibale_gpu_diag21("RECOVER_ABORT stage=%s enabled=%d fault_bits=%#x",
++	    diag19_recover_stage, (int)adreno8_gpu_recover_enabled, adreno8_memory_fault_bits());
+ 	*terminal = true;
+ 	adreno8_memory_set_recover_armed(false);
+ 	adreno8_bo_stop();
+@@ -381,9 +397,11 @@ annibale_gpu_recover(void)
+ 	if (!annibale_platform_is_gpu()) {
+ 		return false;
+ 	}
++	diag19_recover_stage = "gate";
+ 	if (!adreno8_gpu_recover_enabled || recover_busy || recover_terminal) {
+ 		return annibale_gpu_recover_abort(&recover_terminal);
+ 	}
++	diag19_recover_stage = "preflight";
+ 	recover_busy = true;
+ 	if (!adreno8_cx_ready() || adreno8_secure_lost() || !adreno8_zap_ready() ||
+ 	    (adreno8_secure_space.is_on && adreno8_space_faulted(&adreno8_secure_space)) ||
+@@ -399,18 +417,39 @@ annibale_gpu_recover(void)
+ 	adreno8_gpu_reset_for_recovery();
+ 	adreno8_context_reset_for_recovery();
+ 	adreno8_gmu_reset_for_recovery();
+-	if (!adreno8_step_firmware() || !adreno8_step_gmu_start() || !adreno8_step_queues() ||
+-	    !adreno8_step_tables() || !adreno8_hwsched_start() || !adreno8_step_gx_power() ||
+-	    !adreno8_gpu_memory_verify() || !adreno8_gpu_cp_init() ||
+-	    !adreno8_gpu_secure_exit() || !adreno8_gpu_scratch_test() ||
+-	    !adreno8_context_rebind_for_recovery() || !adreno8_bo_reset_for_recovery()) {
+-		recover_busy = false;
+-		return annibale_gpu_recover_abort(&recover_terminal);
+-	}
++	diag19_recover_stage = "step_firmware";
++	if (!adreno8_step_firmware()) goto recover_fail;
++	diag19_recover_stage = "step_gmu_start";
++	if (!adreno8_step_gmu_start()) goto recover_fail;
++	diag19_recover_stage = "step_queues";
++	if (!adreno8_step_queues()) goto recover_fail;
++	diag19_recover_stage = "step_tables";
++	if (!adreno8_step_tables()) goto recover_fail;
++	diag19_recover_stage = "hwsched_start";
++	if (!adreno8_hwsched_start()) goto recover_fail;
++	diag19_recover_stage = "step_gx_power";
++	if (!adreno8_step_gx_power()) goto recover_fail;
++	diag19_recover_stage = "gpu_memory_verify";
++	if (!adreno8_gpu_memory_verify()) goto recover_fail;
++	diag19_recover_stage = "gpu_cp_init";
++	if (!adreno8_gpu_cp_init()) goto recover_fail;
++	diag19_recover_stage = "gpu_secure_exit";
++	if (!adreno8_gpu_secure_exit()) goto recover_fail;
++	diag19_recover_stage = "gpu_scratch_test";
++	if (!adreno8_gpu_scratch_test()) goto recover_fail;
++	diag19_recover_stage = "context_rebind_for_recovery";
++	if (!adreno8_context_rebind_for_recovery()) goto recover_fail;
++	diag19_recover_stage = "bo_reset_for_recovery";
++	if (!adreno8_bo_reset_for_recovery()) goto recover_fail;
+ 	adreno8_hfi_irq_resume();
+ 	recover_busy = false;
++	diag19_recover_stage = "done";
+ 	adreno8_say("adreno8: GPU recovery completed; submissions resumed\n");
+ 	return true;
++
++recover_fail:
++	recover_busy = false;
++	return annibale_gpu_recover_abort(&recover_terminal);
+ }
+ 
+ void
+diff --git a/xnu/files/bsd/dev/annibale/annibale_threads.c b/xnu/files/bsd/dev/annibale/annibale_threads.c
+index b0e0d2a..a70978b 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_threads.c
++++ b/xnu/files/bsd/dev/annibale/annibale_threads.c
+@@ -391,13 +391,49 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, tdump, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &tdump_dumps, 0,
+     "arm the flow-gap thread dumps: the number of dumps to buy; each fired dump spends one, 0 disarms");
+ 
++/*
++ * diag23: USBCDC SHELL verb mailbox. The onyx loader has no "oem sh" live command, so the
++ * SXNU1 control channel in usbcdc/ writes the command line here and annibale_cmd_sysctl
++ * hands it to /annibale/bin/annsh exactly like the loader mailbox did.
++ */
++static char annibale_usb_cmd[128];
++static uint64_t annibale_usb_cmd_seq;
++
++void
++annibale_usb_command_set(const char *text)
++{
++	size_t n = 0;
++
++	if (text == NULL) {
++		return;
++	}
++	while (n + 1 < sizeof(annibale_usb_cmd) && text[n] != 0) {
++		annibale_usb_cmd[n] = text[n];
++		n++;
++	}
++	annibale_usb_cmd[n] = 0;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	__atomic_store_n(&annibale_usb_cmd_seq, annibale_usb_cmd_seq + 1, __ATOMIC_RELEASE);
++}
++
+ /* "SEQ TEXT": SEQ is 0 and TEXT empty until the host has sent a command. */
+ static int
+ annibale_cmd_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+     struct sysctl_req *req)
+ {
+ 	char text[128], line[160];
+-	uint64_t seq = loader_live_command(text, sizeof(text));
++	uint64_t seq = __atomic_load_n(&annibale_usb_cmd_seq, __ATOMIC_ACQUIRE);
++
++	if (seq != 0) {
++		size_t n = 0;
++		while (n + 1 < sizeof(text) && annibale_usb_cmd[n] != 0) {
++			text[n] = annibale_usb_cmd[n];
++			n++;
++		}
++		text[n] = 0;
++	} else {
++		seq = loader_live_command(text, sizeof(text));
++	}
+ 	int n = snprintf(line, sizeof(line), "%llu %s", (unsigned long long)seq, text);
+ 
+ 	return SYSCTL_OUT(req, line, (size_t)n + 1);
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+index 574199e..d48ae0c 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+@@ -46,11 +46,30 @@
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include <stdarg.h>
+ 
+ #include "MiniIOSurface.h"
+ 
+ extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
+ 
++/*
++ * diag21: C-side diagnostics that must survive late boot. The bsd/dev/adreno8
++ * printf path (adreno8_say) stops appearing in the USBCDC log after roughly
++ * 66% of a boot, while IOLog keeps arriving. C files cannot include IOKit, so
++ * they format one line here and it goes out through IOLog.
++ */
++extern "C" void
++annibale_gpu_diag21(const char *format, ...)
++{
++	char line[256];
++	va_list list;
++
++	va_start(list, format);
++	vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	IOLog("AnnibaleGPU[diag21]: %s\n", line);
++}
++
+ extern "C" {
+ /* bsd/dev/annibale_adreno.c ("the GPU kept on"; declared in bsd/sys/annibale_input.h, which is not seen from here) */
+ bool annibale_platform_is_gpu(void);
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+index a811a26..ed90e3c 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -60,6 +60,8 @@ static bool
+ gpuReleaseMapping(uint64_t address, uint64_t size)
+ {
+ 	if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_unmap(address, size)) {
++		IOLog("AnnibaleGPU[diag21]: release-mapping fail addr=%#llx size=%llu reported=%d ready=%d\n",
++		    address, size, (int)gGPUReported, (int)annibale_gpu_ready());
+ 		gGPUReported = true;
+ 		return false;
+ 	}
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc b/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
+index c8c8c00..1e1547e 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUNative.inc
+@@ -304,6 +304,14 @@ AnnibaleGPUUserClient::nativeAdrenoMethod(IOExternalMethodArguments * args)
+ 		}
+ 		gpuLockIoctl(napBoAlloc);
+ 		if (gGPUReported || !annibale_gpu_ready()) {
++			static uint32_t diag18_notready_logs;
++			if (diag18_notready_logs++ < 16) {
++				IOLog("AnnibaleGPU[diag18]: BO_ALLOC not-ready pid=%d slot=%u "
++				    "gGPUReported=%d ready=%d accepting=%d size=%llu align_log2=%u\n",
++				    fPid, fNativeVaSlot, (int)gGPUReported,
++				    (int)annibale_gpu_ready(), (int)annibale_gpu_accepting(),
++				    (unsigned long long)size, req->align_log2);
++			}
+ 			IOLockUnlock(gGPULock);
+ 			memory->release();
+ 			return kIOReturnNotReady;
+@@ -412,7 +420,7 @@ AnnibaleGPUUserClient::nativeAdrenoMethod(IOExternalMethodArguments * args)
+ 		rep.iova = address;
+ 		uint64_t mappedSize = b->size;
+ 		IOLockUnlock(gGPULock);
+-		if (fNativeAllocs <= 8 || mappedSize >= (4u << 20)) {
++		if (fNativeAllocs <= 8 || mappedSize >= (4u << 20) || readOnly) {
+ 			IOLog("AnnibaleGPU[native]: bo map handle %llu %llu bytes at %#llx ro=%u\n",
+ 			    req->handle, mappedSize, address, readOnly ? 1u : 0u);
+ 		}
+@@ -559,6 +567,13 @@ AnnibaleGPUUserClient::nativeAdrenoMethod(IOExternalMethodArguments * args)
+ 		}
+ 		annibale_gpu_to_memory(NULL, 0);
+ 		fence = annibale_gpu_submit_slot(slot, addresses, words, count);
++		if (fence == 0) {
++			static uint32_t diag19_submit0_logs;
++			if (diag19_submit0_logs++ < 8) {
++				IOLog("[diag19] SUBMIT FENCE0 pid=%d slot=%u ibs=%u reported=%d ready=%d\n",
++				    fPid, fNativeVaSlot, count, (int)gGPUReported, (int)annibale_gpu_ready());
++			}
++		}
+ 		if (fence == 0 && !gGPUReported) {
+ 			annibale_gpu_report("the ring is full");
+ 			gGPUReported = !annibale_gpu_recover();
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc b/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
+index 39fec57..5c63aee 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
+@@ -290,6 +290,10 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
+ 		 * descriptor, including buffers still carrying their previous fence. */
+ 		gGPUReported = true;
+ 	}
++	if (request->fence == 0) {
++		IOLog("AnnibaleGPU[diag21]: submit fence0 pid=%d reported=%d slot=%d isolated=%d\n",
++		    fPid, (int)gGPUReported, slot, (int)slotIsolated);
++	}
+ 	seg_sub = mach_absolute_time();
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE WHO at US: N buffers, B of 4 MB or more, W words of commands": what was given

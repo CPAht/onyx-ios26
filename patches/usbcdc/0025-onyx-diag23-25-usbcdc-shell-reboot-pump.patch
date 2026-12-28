@@ -1,0 +1,189 @@
+--- a/usbcdc/kernel/QcomUsbControl.h
++++ b/usbcdc/kernel/QcomUsbControl.h
+@@ -25,7 +25,8 @@
+     SXNU_CONTROL_VERB_STATUS,
+     SXNU_CONTROL_VERB_REBOOT,
+     SXNU_CONTROL_VERB_SCREENSHOT,
+-    SXNU_CONTROL_VERB_SHOTNEXT
++    SXNU_CONTROL_VERB_SHOTNEXT,
++    SXNU_CONTROL_VERB_SHELL
+ };
+ 
+ struct sxnu_control_frame {
+@@ -33,6 +34,9 @@
+     uint32_t seq;
+     uint32_t crc;
+     enum sxnu_control_verb verb;
++    /* SHELL only: hex-decoded command line (up to 40 bytes + NUL; 127-byte line limit). */
++    uint8_t arg_len;
++    char arg[80];
+ };
+ 
+ struct sxnu_control_parser {
+@@ -115,6 +119,8 @@
+     if (bytes == 8u && text[0] == 'S' && text[1] == 'H' && text[2] == 'O' &&
+         text[3] == 'T' && text[4] == 'N' && text[5] == 'E' && text[6] == 'X' &&
+         text[7] == 'T') return SXNU_CONTROL_VERB_SHOTNEXT;
++    if (bytes == 5u && text[0] == 'S' && text[1] == 'H' && text[2] == 'E' &&
++        text[3] == 'L' && text[4] == 'L') return SXNU_CONTROL_VERB_SHELL;
+     return SXNU_CONTROL_VERB_INVALID;
+ }
+ 
+@@ -128,6 +134,7 @@
+     case SXNU_CONTROL_VERB_REBOOT: return "REBOOT";
+     case SXNU_CONTROL_VERB_SCREENSHOT: return "SCREENSHOT";
+     case SXNU_CONTROL_VERB_SHOTNEXT: return "SHOTNEXT";
++    case SXNU_CONTROL_VERB_SHELL: return "SHELL";
+     default: return "";
+     }
+ }
+@@ -208,7 +215,28 @@
+     verb = sxnu_control_parse_verb(p + verb_start, verb_bytes);
+     if (verb == SXNU_CONTROL_VERB_INVALID) return 0;
+     cursor++;
+-    crc_start = cursor;
++    frame->arg[0] = 0;
++    frame->arg_len = 0;
++    if (verb == SXNU_CONTROL_VERB_SHELL) {
++        size_t arg_start = cursor, crc_at, arg_bytes;
++        if (bytes < SXNU_CONTROL_CRC_HEX + 2u) return 0;
++        crc_at = bytes - SXNU_CONTROL_CRC_HEX;
++        if (crc_at <= arg_start + 1u || p[crc_at - 1u] != (uint8_t)' ') return 0;
++        arg_bytes = crc_at - 1u - arg_start;
++        if (arg_bytes == 0 || arg_bytes > (sizeof(frame->arg) - 1u) * 2u || (arg_bytes & 1u) != 0)
++            return 0;
++        for (size_t i = 0; i < arg_bytes / 2u; i++) {
++            int hi = sxnu_control_hex_value(p[arg_start + i * 2u]);
++            int lo = sxnu_control_hex_value(p[arg_start + i * 2u + 1u]);
++            if (hi < 0 || lo < 0) return 0;
++            frame->arg[i] = (char)((hi << 4) | lo);
++        }
++        frame->arg[arg_bytes / 2u] = 0;
++        frame->arg_len = (uint8_t)(arg_bytes / 2u);
++        crc_start = crc_at;
++    } else {
++        crc_start = cursor;
++    }
+     if (crc_start > bytes || bytes - crc_start != SXNU_CONTROL_CRC_HEX) return 0;
+     if (!sxnu_control_parse_hex(p + crc_start, SXNU_CONTROL_CRC_HEX, &crc)) return 0;
+     if ((uint32_t)crc != sxnu_control_crc32(line, crc_start - 1u)) return 0;
+@@ -239,7 +267,7 @@
+ {
+     if (!state || !frame) return SXNU_CONTROL_VERB_INVALID;
+     if (frame->verb < SXNU_CONTROL_VERB_HELLO ||
+-        frame->verb > SXNU_CONTROL_VERB_SHOTNEXT) return SXNU_CONTROL_VERB_INVALID;
++        frame->verb > SXNU_CONTROL_VERB_SHELL) return SXNU_CONTROL_VERB_INVALID;
+     if (frame->verb == SXNU_CONTROL_VERB_HELLO)
+         return frame->session == 0 && frame->seq == 0 ?
+                SXNU_CONTROL_VERB_HELLO : SXNU_CONTROL_VERB_INVALID;
+@@ -255,7 +283,7 @@
+                     enum sxnu_control_verb accepted)
+ {
+     if (!state || !frame || accepted < SXNU_CONTROL_VERB_HELLO ||
+-        accepted > SXNU_CONTROL_VERB_SHOTNEXT || frame->verb != accepted) return 0;
++        accepted > SXNU_CONTROL_VERB_SHELL || frame->verb != accepted) return 0;
+     if (accepted == SXNU_CONTROL_VERB_HELLO)
+         return frame->session == 0 && frame->seq == 0;
+     if (!state->session || frame->seq == 0 || frame->session != state->session ||
+--- a/usbcdc/kernel/QcomXnuUsbDebug.c
++++ b/usbcdc/kernel/QcomXnuUsbDebug.c
+@@ -5,6 +5,8 @@
+ #include "QcomXnuUsbDebug.h"
+ #include "QcomUsbBuffer.h"
+ #include "QcomUsbControl.h"
++/* diag23: kernel mailbox in bsd/dev/annibale/annibale_threads.c (kern.annibale.cmd), consumed by annsh. */
++extern void annibale_usb_command_set(const char *text);
+ #include "QcomUsbScreenshot.h"
+ #include "../usb/Dwc3.h"
+ #include "../usb/UsbCdcNcm.h"
+@@ -93,7 +95,7 @@
+ static uint8_t control_wire[SXNU_CONTROL_REPLY_BYTES + 1u];
+ static char control_reply_buf[SXNU_CONTROL_REPLY_BYTES];
+ static volatile unsigned int control_activity;
+-static volatile unsigned int control_started, control_enabled;
++static volatile unsigned int control_started, control_enabled, control_requested;
+ static volatile unsigned int control_hook_owned, control_reboot_requested;
+ static volatile unsigned int control_reboot_taken, control_reboot_armed;
+ static volatile uint32_t control_rejected, control_reply_count, control_failures;
+@@ -1595,6 +1597,14 @@
+         reply_bytes = sxnu_control_reply_finish(&writer);
+         break;
+     }
++    case SXNU_CONTROL_VERB_SHELL:
++        if (frame->arg_len == 0) {
++            reply_bytes = control_reply_reboot(reply, reply_cap, frame, "ERR", "empty");
++        } else {
++            annibale_usb_command_set(frame->arg);
++            reply_bytes = control_reply_reboot(reply, reply_cap, frame, "OK", "queued");
++        }
++        break;
+     case SXNU_CONTROL_VERB_REBOOT:
+         if (!__atomic_load_n(&control_hook_owned, __ATOMIC_ACQUIRE))
+             reply_bytes = control_reply_reboot(reply, reply_cap, frame, "ERR", "nohook");
+@@ -1690,6 +1700,47 @@
+     __atomic_store_n(&control_enabled, 1u, __ATOMIC_RELEASE);
+     __atomic_store_n(&control_started, 2u, __ATOMIC_RELEASE);
+     return 1;
++}
++int qcom_usb_debug_control_active(void)
++{
++    return __atomic_load_n(&control_enabled, __ATOMIC_ACQUIRE) ? 1 : 0;
++}
++
++/* diag24: request the control channel from any CPU; the boot-CPU pump starts it. */
++void qcom_usb_debug_control_request(void)
++{
++    __atomic_store_n(&control_requested, 1u, __ATOMIC_RELEASE);
++}
++
++/*
++ * diag24: qcom_usb_debug_poll() has no caller in this kernel, so the SXNU1 control bytes
++ * were never read and control_service() never ran. This pump is called from the console
++ * write path after it releases usb_busy; acquire() keeps it on the boot CPU.
++ */
++void qcom_usb_debug_control_pump(void)
++{
++    uint8_t bytes[SXNU_CONTROL_WORK_BYTES];
++    struct qcom_usb_debug_status status = {0};
++    uint32_t generation = 0;
++    size_t count = 0;
++    uint64_t flags;
++
++    if (__atomic_load_n(&control_requested, __ATOMIC_ACQUIRE) &&
++        !__atomic_load_n(&control_enabled, __ATOMIC_ACQUIRE)) {
++        (void)qcom_usb_debug_control_start();
++    }
++    if (!__atomic_load_n(&control_enabled, __ATOMIC_ACQUIRE)) return;
++    if (!acquire(&flags)) return;
++    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
++        buffer_status_owned();
++        bytes_copy(&status, &native.status, sizeof(status));
++        generation = dwc3_rx_generation(native.core);
++        count = dwc3_read(native.core, bytes, sizeof(bytes));
++    }
++    release(flags);
++    if (count > 0u) {
++        control_service(bytes, count, generation, &status);
++    }
+ }
+ int qcom_usb_debug_control_take_reboot(void)
+ {
+@@ -1797,7 +1848,9 @@
+             }
+         }
+     }
+-    release(flags); return accepted;
++    release(flags);
++    qcom_usb_debug_control_pump();
++    return accepted;
+ }
+ /* ---- Pure Wave-4 line-buffered console USB poll helper (host-testable, FP_ARITH=0) ---- */
+ static inline int qcom_usb_putc_should_poll(char c, unsigned int diag_enabled, size_t pending_bytes)
+@@ -1832,6 +1885,7 @@
+         }
+     }
+     release(flags);
++    qcom_usb_debug_control_pump();
+ }
+ 
+ /* ---- High-speed Port 1 cross-CPU lock-free SPSC rings (512 KiB each) ---- */
