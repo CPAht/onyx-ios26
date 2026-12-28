@@ -158,8 +158,7 @@ DTS（`live-merged.dts`）：
 2. **DMA heap / SMCInvoke 客户端**：`/dev/dma_heap/qcom,qseecom(-ta)` 与 ifd_data `{size,0,fd,0x20}` 等价机制。
 3. **QUP SE4/XPU/时钟门控**：安全世界访问 `spi@a90000` 所需的 VMIDMT/XPU 归属与 `FP_IOC_ENABLE_SPI_CLK` 等价时序；
    GPIO130 RESET / GPIO131 IRQ 已在 `annibale_fp_onyx.c` 落地。
-4. **`GF_CMD_AUTH_*` 请求负载与模板格式**：`gf_dynamic_persist.so`/`gf_extra_feature.so` 为加密资源，
-   离线不可还原；`qsee_stor_*` RPMB 模板与 `keymaster64` HMAC key 获取仍未闭环。
+4. **模板内部加密布局与 HMAC key 路径**：`GF_CMD_AUTH_*` 请求负载、`{cmd_class,id0}` 命令头、Ion 缓冲分工与 `gf_finger_list` 容器/RPMB 存储体系已由 `2026-12-28-b5-gf-auth-payload-template.md` 取得；`gf_dynamic_persist.so`/`gf_extra_feature.so` 为加密资源，安全世界生成的模板内部字节布局与 `keymaster64` HMAC key 获取仍未闭环。UID 122 完整调用约定见 `2026-12-28-b5-ios-uid122-apploader-chain.md`。
 5. **iOS 生物解锁集成**：MiniAKS/MiniACM 钩子在本内核树不存在，不能假设可用。
 
 因此 **ENROLL/MATCH/LIST/DELETE/TOKEN_TEST 继续 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`**。

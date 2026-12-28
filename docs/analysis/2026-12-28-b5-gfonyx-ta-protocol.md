@@ -26,7 +26,7 @@
 
 ## 3. GF_TARGET / GF_CMD 完整编号表（`.data@0x58030..0x58320`）
 
-命令号按 target **独立编号**（非全局唯一）；请求必须同时携带 target 与 cmd_id。
+命令号按 target **独立编号**（非全局唯一）；下表是 `.data` 枚举值。**注意**：实际线上请求并非直接发送枚举的 `target` 与 `cmd_id`，而是按 §4 纠错后的两段式 `{cmd_class(0x3e8/9/a/b/f4), id0 = 枚举值 - 1}` 写入 Ion 缓冲命令头；`GF_TARGET_*` 枚举值用于按组归类与 `sendCommand` 条件判断。
 
 ### 3.1 `GF_TARGET_*`（`.data@0x58260..0x58320`）
 
@@ -84,16 +84,16 @@
 
 ## 4. TA 请求/响应包结构（`goodix::CaEntry::sendCommand`，`0x2c668`）
 
-`HalContext::invokeCommand(void *cmd_buf, uint32_t len)` (`0x2e97c`) 加锁后调用 `CaEntry::sendCommand(cmd_buf, len)` (`0x2c558`)，核心流程：
+`HalContext::invokeCommand(void *cmd_buf, uint32_t len)` (`0x2e97c`) 加锁后调用 `CaEntry::sendCommand(cmd_buf, len)` (`0x2c558`)。**2026-12-28 补采纠错**：`memcpy` 的目标是 `IonMemory::allocate()` 返回的 carveout 缓冲（`0x2c720..0x2c724`：`memcpy([x19], x20=cmd_buf, x22=len)`），**不是 `sb_buf`**；`sb_buf` 仅承载 64 B 元数据与 Ion FD 描述，TA 通过 `ifd_data` 映射 Ion FD 读取完整 `cmd_buf`。命令头是两段式 `{cmd_class @+0x04, id0 @+0x08}`，其中 `cmd_class ∈ {0x3e8=BIO/AUTH, 0x3e9=ALGO, 0x3ea=SENSOR, 0x3eb=PRODUCT_TEST, 0x3f4=DUMP}`、`id0 = .data 枚举值 - 1`。详见 `2026-12-28-b5-gf-auth-payload-template.md`。核心流程：
 
 1. 从 `QSEECom_handle` 取 `sb_buf`（`x21 = [handle]`），清零 `sb_buf+0x00..0x1f`。
-2. `IonMemory::allocate()` + `getCarveoutIonHandle(&ion_fd, &ion_size)` 获取图像缓冲（carveout heap）。
-3. `memcpy(sb_buf, cmd_buf, len)`：`cmd_buf` 自身已包含 `{cmd_id, target, ...}` 头部；`sendCommand` 入口检查 `[cmd_buf+0x04] == 0x3e8`（即 `GF_TARGET_*` 扩展测试命令 1000+）与 `[cmd_buf+0x08] <= 0xe` 位掩码 `0x4006` 决定是否按需启动第二 TA。
-4. 在 `sb_buf` 填写 64 字节请求尾元数据：
+2. `IonMemory::allocate()` + `getCarveoutIonHandle(&ion_fd, &ion_size)` 获取图像/命令缓冲（carveout heap），构造 16 B `ifd_data = {ion_size, 0, ion_fd, 0x20}`。
+3. `memcpy([x19], cmd_buf, len)`：完整命令负载进入 Ion 缓冲；`cmd_buf+0x04` 为 `cmd_class`、`+0x08` 为 `id0`。`sendCommand` 入口检查 `[cmd_buf+0x04] == 0x3e8` 且 `[cmd_buf+0x08] <= 0xe` 且 `(1u << id0) & 0x4006`（即 `id0 ∈ {1,2,14}`）决定是否按需启动第二 TA `keymaster64`。
+4. 在 `sb_buf` 填写 64 字节请求元数据：
 
 | 偏移 | 长度 | 值/语义 | 依据 |
 |---|---|---|---|
-| `+0x00` | `len` | 上层 `cmd_buf`（含命令头与负载） | `0x2c724` memcpy |
+| `+0x00` | 8 | 清零（`0x2c6d8`），不承载 `cmd_buf`；命令负载在 Ion 缓冲 | `0x2c6d4..0x2c6d8`、`0x2c724` |
 | `+0x08` | 4 | `cmd_len`（原始 len） | `0x2c730` `stp w25, w8, [x21, #8]` |
 | `+0x0c` | 4 | `seq`（`[CaEntry+8]` 自增序列号） | `0x2c6c8` / `0x2c730` |
 | `+0x10` | 8 | `getLocaltimeInSeconds() * 1000`（ms 时间戳） | `0x2c734` / `0x2c744` / `0x2c75c` |
@@ -119,14 +119,14 @@
 `xnu/files/bsd/dev/annibale/annibale_qtee.c`（766 行）已具备：QTEE SMC64、ShmBridge 分配/注册（`qtee_shm_alloc`）、`qtee_invoke(obj, op, ...)`、`qtee_client_env_open(uid, &obj)`、RPMB/FS/TIME listener、内嵌 `qwes` CPFM TA、`annibale_ufs_part_read()` 读分区。当前 `annibale_fp_onyx.c` 仅用 K90 ABI 与 NVT AOI 触控钩子，TA 相关 ioctl 返回 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`。
 
 仍缺的 5 项（按实施顺序，缺一不可；`keymaster64` 握手与 `.mdt` 签名链见 `2026-12-28-b5-gfonyx-keystore-signing.md`）：
-1. **TA 加载/认证**：从 `/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}` 拼装 ELF/MBN 并经 QTEE 加载为安全 TA（`QSEECom_start_app` 等价），且必须通过小米三级 ECDSA P-256 证书链验签；当前 `IAppLoader_loadEmbedded` 仅支持内嵌 `qwes`，不能替代。
+1. **TA 加载/认证**：从 `/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}` 拼装 ELF/MBN 并经 QTEE 加载为安全 TA（`QSEECom_start_app` 等价），且必须通过小米三级 ECDSA P-256 证书链验签；当前 `IAppLoader_loadEmbedded`（UID 3）仅支持内嵌 `qwes`，不能替代 UID 122 compat apploader 路径，详见 `2026-12-28-b5-ios-uid122-apploader-chain.md`。
 2. **QUP SE4/XPU/时钟门控（更正旧「QSEE SPI listener」说法）**：`tz.mbn` 已内含安全世界 `qsee_spi_*`/`qsee_tlmm_*` 驱动（TA→QTEE SVC，非 HLOS listener），缺的是 iOS 侧 QUP SE4/XPU 安全归属与 `FP_IOC_ENABLE_SPI_CLK` 等价时钟门控；详见 `2026-12-28-b5-qtee-apploader-spi-truth.md`。
 3. **Ion/carveout FD 描述与共享缓冲**：`QSEECom_send_modified_cmd` 的 16 字节 `{size, 0, fd, 0x20}` 传递与 0x1000 sb_buf 映射；DTS 侧 QSECom 保留内存 20 MB / TA 200 MB（4 MB 对齐）已取得。
-4. **模板与认证协议**：`GF_CMD_AUTH_*` / `GF_CMD_ALGO_*` 的请求负载与模板格式（`keymaster64` 握手包 `{0x205, 0x2}` 已取得，`qsee_stor_*` RPMB 分区与模板格式仍未知）。
+4. **模板与认证协议**：`GF_CMD_AUTH_*` / `GF_CMD_ALGO_*` 请求负载、`{cmd_class, id0}` 两段命令头、Ion 缓冲分工及模板容器/存储体系已由 `2026-12-28-b5-gf-auth-payload-template.md` 取得；仍缺安全世界生成的模板内部加密字节布局与 `keymaster64` HMAC key 获取路径。
 5. **iOS 生物解锁集成**：`MiniAppleKeyStoreArmBioUnlock` / `MiniAppleCredentialManagerGrantBiometry` 等符号在本 onyx 内核树尚不存在，需单独移植，不能假设可用。
 
 ## 7. 结论与边界
 
 - **已获得**：TA 名、路径候选、`GF_TARGET_*`/`GF_CMD_*` 精确编号、共享内存包头、`QSEECom_send_modified_cmd` 调用约定、TA 内部依赖清单、`keymaster64` 握手包与小米三级 ECDSA P-256 签名链（见续篇）。
-- **仍未获得**：`GF_CMD_AUTH_*` 具体请求负载/模板二进制格式、iOS 侧外部签名 TA 加载与 DMA heap/SMCInvoke 客户端、QUP SE4/XPU 归属与时钟门控（Android 侧 UID 122 加载链已由 `...-qtee-apploader-spi-truth.md` 还原）。
+- **仍未获得**：安全世界生成的模板内部加密字节布局、iOS 侧 UID 122 外部签名 TA 加载与 DMA heap/SMCInvoke 客户端（Android 侧调用约定已由 `...-ios-uid122-apploader-chain.md` 还原）、QUP SE4/XPU 归属与时钟门控（见 `...-qtee-apploader-spi-truth.md`）。
 - 因此 **ENROLL / MATCH / LIST / DELETE / TOKEN_TEST 维持 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`**，不把"命令号已知"等同于"认证可用"。

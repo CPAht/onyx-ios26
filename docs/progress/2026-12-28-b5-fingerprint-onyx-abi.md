@@ -73,7 +73,7 @@
 | `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
 | `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
 | `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
-| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名 `gfonyx`、`keymaster64` 握手包 `{0x205,0x2}`、`GF_TARGET_*`/`GF_CMD_*` 编号与请求包头、小米三级 ECDSA P-256 签名链、Android 17 `/dev/smcinvoke` + UID 122 外部 TA 加载链及 `tz.mbn` 安全世界 SPI（见 `...-gfonyx-ta-protocol.md`、`...-keystore-signing.md`、`...-qtee-apploader-spi-truth.md`），但 `GF_CMD_AUTH_*` 请求负载/模板格式、iOS 侧外部 TA 加载与 DMA heap/QUP SE4 归属仍缺，绝不伪造成功 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名 `gfonyx`、`keymaster64` 握手包 `{0x205,0x2}`、`GF_TARGET_*`/`GF_CMD_*` 编号、`{cmd_class,id0}` 命令头与 Ion 缓冲/`sb_buf` 分工、`GF_CMD_AUTH_*` 请求负载与模板容器/RPMB 存储体系、小米三级 ECDSA P-256 签名链、Android 17 `/dev/smcinvoke` + UID 122 外部 TA 加载调用约定及 `tz.mbn` 安全世界 SPI（见 `...-gfonyx-ta-protocol.md`、`...-keystore-signing.md`、`...-qtee-apploader-spi-truth.md`、`...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`），但模板内部加密字节布局、iOS 侧 UID 122 外部 TA 加载与 DMA heap/SMCInvoke/QUP SE4 归属仍缺，绝不伪造成功 |
 
 ## 6. 离线编译验收
 
@@ -83,7 +83,7 @@
 
 ## 7. 阶段 2 下一步（取证后再写）
 
-1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。~~仍缺 `GF_CMD_*` 数值~~ → **已从 `libgf_hal.so` `.data@0x58030..0x58320` 精确还原 `GF_TARGET_*` / `GF_CMD_*` 与 64 B 请求包头 + 16 B Ion FD 描述**；续篇还原 `keymaster64` 路径/握手包与 `.mdt` 小米三级 ECDSA P-256 签名链（`...-keystore-signing.md`），并由 `tz.mbn` + `libQSEEComAPI.so` + `libminkdescriptor.so` 还原 Android 17 `/dev/smcinvoke` + UID 122 + `arginfo 0x1011` 加载链，纠正「缺 QSEE SPI listener」误判（`...-qtee-apploader-spi-truth.md`）。仍缺 `GF_CMD_AUTH_*` 负载/模板格式与 iOS 侧外部 TA 加载 / DMA heap / QUP SE4 归属能力。
+1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。~~仍缺 `GF_CMD_*` 数值~~ → **已从 `libgf_hal.so` `.data@0x58030..0x58320` 精确还原 `GF_TARGET_*` / `GF_CMD_*`**；续篇还原 `keymaster64` 路径/握手包与 `.mdt` 小米三级 ECDSA P-256 签名链（`...-keystore-signing.md`），并由 `tz.mbn` + `libQSEEComAPI.so` + `libminkdescriptor.so` 还原 Android 17 `/dev/smcinvoke` + UID 122 + `arginfo 0x1011` 加载链，纠正「缺 QSEE SPI listener」误判（`...-qtee-apploader-spi-truth.md`）。最新补采纠正 `sendCommand` 的 `cmd_buf` 走 Ion carveout、64 B `sb_buf` 仅元数据，还原 `{cmd_class,id0}` 命令头、`GF_CMD_AUTH_*` 请求负载与模板容器/存储体系（`...-gf-auth-payload-template.md`），并补齐 iOS 侧 UID 122 外部 TA 加载调用约定与 5 项缺口对照（`...-ios-uid122-apploader-chain.md`）。仍缺模板内部加密字节布局与 iOS 侧 UID 122 / DMA heap / SMCInvoke / QUP SE4 归属实现。
 2. 复用内核已有 `annibale_qtee.c`（766 行，已实现 SM8750/SM8735 QTEE ShmBridge + SMCInvoke + QSEE listeners，当前仅暴露 CPFM 客户端）扩展 Goodix TA 客户端。
 3. 对接 `MiniAppleKeyStore` / `MiniAppleCredentialManager` 的 biometric unlock（注意这些符号在本 onyx 内核树中尚不存在，需要单独移植，不能假设可用）。
 
@@ -110,9 +110,10 @@
 - **边界不变（已按 QTEE 层级纠错）**：`qsee_spi_*`/`qsee_tlmm_*` 是 `tz.mbn` 内安全世界驱动，
   非 HLOS listener；本内核树 `annibale_qtee.c` 目前只有 ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME)
   + 内嵌 `qwes` CPFM TA，`IAppLoader_loadEmbedded` 不能替代 Android 17 的 UID 122 外部签名 TA 加载。
-  `GF_CMD_*` 协议编号与 `keymaster64` 握手虽已取证，但补齐 `gfonyx` 验签加载、DMA heap/FD 描述、
-  QUP SE4/XPU 归属与时钟门控、认证负载/模板格式之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`
-  （见 `docs/analysis/2026-12-28-b5-qtee-apploader-spi-truth.md`）。
+  `GF_CMD_*` 协议编号、`keymaster64` 握手、AUTH 请求负载与模板容器/存储体系虽已取证，但补齐
+  `gfonyx` UID 122 验签加载、DMA heap/FD 描述、QUP SE4/XPU 归属与时钟门控、模板内部加密布局之前，
+  ENROLL/MATCH 仍维持 `EOPNOTSUPP`（见 `...-qtee-apploader-spi-truth.md`、
+  `...-gf-auth-payload-template.md`、`...-ios-uid122-apploader-chain.md`）。
 
 ## 9. 上游 GitHub 源码交叉验收与 ABI 纠错（2026-12-28）
 
