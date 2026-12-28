@@ -24,8 +24,8 @@
 | 音频 | 功放 SIA91xx：`sipa_i2c_L@6C` / `sipa_i2c_R@6D` @ `qupv3_se15_i2c: i2c@89c000`（DTS:21303/21311），固件 `sipa.bin`、`aw882xx_acf.bin`；K90 是 TFA9866 + Codec，不同 | ❌ `annibale_speaker=0` 显式关闭；K90 amp/Codec 拓扑不适用 | B3 |
 | 传感器 | 5 颗：`lsm6dsv`（accel/gyro）、`qmc630x`（mag）、`tsl2522_fb`（ALS+prox）、`sip1328`（back_lux/flicker）、Goodix FOD（`sensors/*`） | 🟡 `annibale_sensors_onyx.c` 已离线移植并编译通过（`sensors_onyx=1`）；SE 引脚探测、ALS DAF 与 SPU 闭环待上机；FOD 归 B5 | B4（FOD→B5） |
 | 指纹 | Goodix 光学短焦：`/dev/xiaomi-fp`、IRQ GPIO131 / RESET GPIO130、`pmxr2230_l16` 3.3V、AOI 中心 (646.5,2513) 椭圆 a=100 b=118（`fingerprint/aoi-calibration/aoi-result.json`） | 🟡 `annibale_fp_onyx.c` 阶段 1 已离线编译（K90 ABI 反汇编取证，`/dev/annibale-fp` 0600 + FOD/AOI/WAIT_FINGER）；Goodix QTEE TA 认证/录入/匹配未移植（`TA_BRIDGE_PENDING`） | B5 |
-| Wi-Fi | WCN7750（DTS `qcom,wcn7750` + `wcn7750/wpss.mdt`），PCIe/MHI，MAC `20:99:52:2f:ed:f3`（cmdline `wifi_mac`） | ❌ K90 `wifi/lx` ath12k 针对 WCN7850，需按 WCN7750 适配 | B6 |
-| 蓝牙 | WCN7750 `/dev/ttyHS0`、`hci_version 6.0`（`sysfs/net-bt-input.txt`） | ❌ `bt_probe=1` 只探针（日志 `0 connects`） | B6 |
+| Wi-Fi | WCN7750（DTS `qcom,wcn7750` + `wcn7750/wpss.mdt`），PCIe/MHI，MAC `20:99:52:2f:ed:f3`（cmdline `wifi_mac`） | ❌ **结构性不兼容**：本地/主线 ath12k 仅 QCN9274 + WCN7850(`0x1107`)，无 WCN7750；待真机补采 PCI ID + 固件后评估厂商 downstream 驱动 | B6（阻塞） |
+| 蓝牙 | WCN7750 `/dev/ttyHS0`、`hci_version 6.0`（`sysfs/net-bt-input.txt`） | 🟡 SE14 `0x898000` 同代，引脚已按 onyx DTB 改为 GPIO40–43 并编译；固件名/GCC 时钟偏移待补采 | B6 |
 | 基带 | `qcom,tuna-modem-pas@04080000`，MPSS.DE.7.0（X75 代），双卡 IMEI 并存 | ❌ K90 `annibale_modem_*.inc` 为 X80/SM8750 窗口 | B7 |
 | 相机 | 6 个 sensormodule：`onyx_aac_imx882_wide_ii`、`onyx_ofilm_imx882_wide_i`、`onyx_aac_ov08f_ultra_i`、`onyx_sunny_ov08f_ultra_ii`、`onyx_aac_ov20b40_front_i`、`onyx_sunny_ov20b40_front_ii` + GT9764 对焦、GT24P 系 EEPROM（inventory） | ❌ K90 `camsensor.py`/`annibale_camera.c` 为 K90 模组 | B8 |
 | 持久双系统 | 分区已建（darwin 16G / darwin_var 240G / darwin_nvram 32M） | ❌ 仅 RAM-only | B9 |
@@ -39,7 +39,7 @@
 - **B4 传感器**：架构/硬件对照、真值补采与 **`annibale_sensors_onyx.c` 离线移植已完成**（`docs/analysis/2026-12-28-b4-sensors-onyx-plan.md`、`...-truth.md`、`docs/progress/2026-12-28-b4-sensors-onyx-driver.md`）：lsm6dsv=SPI(bus 3, CS0, 9600kHz, IRQ GPIO136)、qmc630x=I2C 0x2C(bus 2, IRQ 119)、tsl2522=I2C 0x39(bus 4, IRQ 154)、sip1328=I2C 0x5B(bus 8, IRQ 35)；三份官方数据手册已归档并裁决 QMC6308 寄存器冲突。XNU 编译链接通过（0 error/0 warning）；`boot-arg sensors_onyx=1` 启用，复用 K90 `/dev/annibale-sensors` 与 sysctl ABI。剩余上机项：bus_instance→SE 引脚 ACK/WHO_AM_I 定案、tsl2522 raw→lux DAF 关联与 SPU/HID 闭环、接近检测归属确认。
 - **B5 指纹**：K90 真实节点经 `payload/kernel.bin` / `fptool` 反汇编取证为 `/dev/annibale-fp`（非早期文档中的 `/dev/turbo-fp`），门控 `mesa`、entitlement `com.apple.private.applemesa.allow`、`biometrickitd` 路径。阶段 1 `annibale_fp_onyx.c` 已完成并编译（`/dev/annibale-fp` ABI + GPIO130/131 + NVT 触摸 FOD AOI 联动 + `WAIT_FINGER` + sysctl）；阶段 2 待从真机 `/vendor/firmware`/QTEE 提取 Goodix TA app/UUID 与 `GF_CMD_*`，复用 `annibale_qtee.c` 做 TA 桥，再接 MiniAKS/MiniACM。AOI 用已标定值 `(646.5,2513)` / `a=100,b=118` / `[546,2395,747,2631]`。
   - 2026-12-28 源码核对：本地 K90 v0.3.9 发布包与 `hackios-xnu-kernel` 树均**不含** `bsd/dev/annibale/annibale_fp.c` 与 `bsd/sys/annibale_fp.h`（内核中为预编译二进制，仅 `root/bin/fptool` 可见）。故 B5 阶段 1 的 12 个 `ANNIBALE_FP_IOC_*` 常量与 struct 需先从 `fptool`/内核符号反汇编或上游 K90 源码取得，**不得猜值**；取得后再落 `sys/turbo_fp.h` 与 `turbo_fp.c`。
-- **B6 Wi-Fi / BT**：先 DTS + `wcn7750` 固件清单核对 PCIe/MHI 与 UART HS0 参数，再决定 ath12k 改 WCN7750 或另选 LinuxKPI 驱动；BT 先让 HCI 能收包（当前 `bt_probe=1` 0 connects）。
+- **B6 Wi-Fi / BT**：真值与差异见 `docs/analysis/2026-12-28-b6-wcn7750-truth-gaps.md`。Wi-Fi 已三源核实 ath12k 主线/本地均不支持 WCN7750，需先按文档第 4 节补采 PCI ID 与厂商固件再决策，禁止改 ID 硬套；BT UART 已按 onyx DTB 适配 GPIO40–43（`annibale_bt_uart.c` 编译通过），固件名与 GCC `QUP2_S6` 偏移待补采。
 - **B7 基带**：X75 与新 SMEM/IPCC 窗口、Sahara/SBL、QMI/QRTR、WDS 双卡。
 - **B8 相机**：从 6 个 `onyx_*` sensormodule 提取寄存器表，ISP/CSID 按 DTS 重写。
 - **B9 持久双系统**：B 槽写入、开机菜单、NVRAM/panic 持久化。
