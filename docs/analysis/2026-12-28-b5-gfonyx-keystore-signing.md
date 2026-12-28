@@ -125,5 +125,9 @@ GPIO130 RESET / GPIO131 IRQ 与此前 `annibale_fp_onyx.c` 实现一致；`qseec
   ECDSA P-256 签名链、DTS QSECom 保留内存与指纹 pinctrl/netlink 真值。
 - **仍未获得**：`QSEECom_start_app` 对应 QTEE SMC 编号与哈希/证书验签流程、QSEE SPI 与 TLMM GPIO
   listener 编号、`GF_CMD_AUTH_*` 请求负载与模板二进制格式、iOS MiniAKS/MiniACM 生物解锁钩子。
+  另核验同目录 `gf_dynamic_persist.so`（1,249,554 B，`de 10 13 00`）与 `gf_extra_feature.so`
+  （2,134,075 B，`07 90 20 00`）：`file` 均为 `data`、非 ELF，无动态符号、无明文
+  `GF_CMD_AUTH_*`/`template`/`QSEECom` 字符串（可打印字节仅约 38%，呈加密/打包载荷特征），
+  因此不能直接用于还原认证负载或模板结构。
 - **状态不变**：B5 ENROLL / MATCH / LIST / DELETE / TOKEN_TEST 继续返回
   `EOPNOTSUPP` + `TA_BRIDGE_PENDING`，绝不把「命令号与握手包已知」当作认证可用。
