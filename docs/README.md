@@ -19,6 +19,7 @@
 - [双系统分区与持久化部署](plan/dual-boot-setup.md)：B 槽 + `darwin*` 分区，含回滚。
 - [真机调试手册](plan/device-test-playbook.md)：刷机、抓日志、判据、失败回退。
 - [排查与协作手册](plan/debugging-and-collaboration.md)：与外部模型协作、批量修复、证据留存。
+- [K90 路线外设适配总表与批次计划（2026-12-28）](plan/2026-12-28-k90-route-peripheral-plan.md)：GPU 冻结、S3–S8 外设真值表与 B1–B9 批次。
 - [早期 UEFI 启动壳手册](plan/uboot-boot-shell.md)：RAM-only 阶段怎么搭启动链，仍适用于排查 loader 问题。
 - [BRINGUP 完整执行手册](plan/bringup-playbook.md)：2026-12-21 版全流程，历史参考。
 
