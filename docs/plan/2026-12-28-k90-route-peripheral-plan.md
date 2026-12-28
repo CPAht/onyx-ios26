@@ -37,7 +37,8 @@
 - **B2 亮度 / 原彩 / 手电**：量程真值已改（diag28，`0x0f..0x3fff`，见 `docs/progress/2026-12-28-b2-backlight-onyx-range.md`），待上机；原彩/手电未做，下一步核 DTS `led/flash` 节点决定 `annibale_torch.c` 复用还是新写。
 - **B3 震动 + 音频**：AW8697 I2C 驱动**阶段 1 已完成**（diag29：探测/初始化/RAM 波形/`/dev/onyx-haptic` 增益播放，待上机，见 `docs/progress/2026-12-28-b3-aw8697-driver.md`）；阶段 2 接 iOS `/dev/annibale-haptic` 契约；音频 SIA91xx 双功放调研未开始。
 - **B4 传感器**：架构/硬件对照、真值补采与 **`annibale_sensors_onyx.c` 离线移植已完成**（`docs/analysis/2026-12-28-b4-sensors-onyx-plan.md`、`...-truth.md`、`docs/progress/2026-12-28-b4-sensors-onyx-driver.md`）：lsm6dsv=SPI(bus 3, CS0, 9600kHz, IRQ GPIO136)、qmc630x=I2C 0x2C(bus 2, IRQ 119)、tsl2522=I2C 0x39(bus 4, IRQ 154)、sip1328=I2C 0x5B(bus 8, IRQ 35)；三份官方数据手册已归档并裁决 QMC6308 寄存器冲突。XNU 编译链接通过（0 error/0 warning）；`boot-arg sensors_onyx=1` 启用，复用 K90 `/dev/annibale-sensors` 与 sysctl ABI。剩余上机项：bus_instance→SE 引脚 ACK/WHO_AM_I 定案、tsl2522 raw→lux DAF 关联与 SPU/HID 闭环、接近检测归属确认。
-- **B5 指纹**：按 `全硬件与短焦指纹优化方案.md` 阶段 1–4：`/dev/turbo-fp` 骨架 → Goodix QTEE TA 桥 → FOD/LHBM 联动 → MiniAKS/MiniACM 接入；AOI 用已标定值。
+- **B5 指纹**：按 `全硬件与短焦指纹优化方案.md` 阶段 1–4：`/dev/turbo-fp` 骨架 → Goodix QTEE TA 桥 → FOD/LHBM 联动 → MiniAKS/MiniACM 接入；AOI 用已标定值 `(646.5,2513)` / `a=100,b=118` / `[546,2395,747,2631]`。
+  - 2026-12-28 源码核对：本地 K90 v0.3.9 发布包与 `hackios-xnu-kernel` 树均**不含** `bsd/dev/annibale/annibale_fp.c` 与 `bsd/sys/annibale_fp.h`（内核中为预编译二进制，仅 `root/bin/fptool` 可见）。故 B5 阶段 1 的 12 个 `ANNIBALE_FP_IOC_*` 常量与 struct 需先从 `fptool`/内核符号反汇编或上游 K90 源码取得，**不得猜值**；取得后再落 `sys/turbo_fp.h` 与 `turbo_fp.c`。
 - **B6 Wi-Fi / BT**：先 DTS + `wcn7750` 固件清单核对 PCIe/MHI 与 UART HS0 参数，再决定 ath12k 改 WCN7750 或另选 LinuxKPI 驱动；BT 先让 HCI 能收包（当前 `bt_probe=1` 0 connects）。
 - **B7 基带**：X75 与新 SMEM/IPCC 窗口、Sahara/SBL、QMI/QRTR、WDS 双卡。
 - **B8 相机**：从 6 个 `onyx_*` sensormodule 提取寄存器表，ISP/CSID 按 DTS 重写。
