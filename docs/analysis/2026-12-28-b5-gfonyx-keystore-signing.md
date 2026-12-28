@@ -112,10 +112,13 @@ GPIO130 RESET / GPIO131 IRQ 与此前 `annibale_fp_onyx.c` 实现一致；`qseec
 - 已注册 QSEE listener 仅 `0x2000` RPMB、`0x0a` FS、`0x0b` TIME。
 
 对照结论：
-1. `IAppLoader_loadEmbedded` 是**内嵌 TA 加载**，不是 `QSEECom_start_app` 所需的外部签名
-   `.mdt+.b0x` 加载 SMC；当前内核**没有** `QSEECom_start_app` 等效路径，也**未取得**该 SMC 编号。
-2. `qsee_spi_*` / `qsee_tlmm_gpio_id_out` 所需的 QSEE SPI 与 TLMM GPIO listener **不在**
-   `qtee_listeners[3]` 中，且未见其 listener ID 真值。
+1. `IAppLoader_loadEmbedded` 是**内嵌 TA 加载**（UID 3），不是 `QSEECom_start_app` 所需的外部签名
+   `.mdt+.b0x` 加载；Android 17 真机链已由 `2026-12-28-b5-qtee-apploader-spi-truth.md` 还原为
+   `/dev/smcinvoke` + compat apploader UID 122 + op 2 / arginfo 0x1011 + `/dev/dma_heap/qcom,qseecom(-ta)`，
+   iOS 内核尚无一整套等效实现。
+2. `qsee_spi_*` / `qsee_tlmm_gpio_id_out` 由 `tz.mbn` 在安全世界内实现（TA→QTEE SVC），
+   **不是 HLOS listener**；此前「缺 QSEE SPI/TLMM listener ID」属层级误判，
+   真实缺口是 QUP SE4/XPU 安全归属与 `FP_IOC_ENABLE_SPI_CLK` 时钟门控。
 3. `keymaster64` 握手命令 `0x205` 属于厂商 TA 内部协议；即使拿到 HMAC key，若上述 1–2 缺失，
    仍无法驱动 `gfonyx` 采集与模板 RPMB 存储。
 
@@ -123,8 +126,9 @@ GPIO130 RESET / GPIO131 IRQ 与此前 `annibale_fp_onyx.c` 实现一致；`qseec
 
 - **新增已获得**：`keymaster64` 名称/路径/握手包与触发条件、`gfonyx.mdt` ELF 段与小米三级
   ECDSA P-256 签名链、DTS QSECom 保留内存与指纹 pinctrl/netlink 真值。
-- **仍未获得**：`QSEECom_start_app` 对应 QTEE SMC 编号与哈希/证书验签流程、QSEE SPI 与 TLMM GPIO
-  listener 编号、`GF_CMD_AUTH_*` 请求负载与模板二进制格式、iOS MiniAKS/MiniACM 生物解锁钩子。
+- **仍未获得**：iOS 侧 `/dev/smcinvoke` + compat apploader UID 122 外部签名 TA 加载与验签实现、
+  QUP SE4/XPU 归属与时钟门控、`GF_CMD_AUTH_*` 请求负载与模板二进制格式、iOS MiniAKS/MiniACM 生物解锁钩子
+  （Android 17 侧加载链与安全世界 SPI 真值见 `2026-12-28-b5-qtee-apploader-spi-truth.md`）。
   另核验同目录 `gf_dynamic_persist.so`（1,249,554 B，`de 10 13 00`）与 `gf_extra_feature.so`
   （2,134,075 B，`07 90 20 00`）：`file` 均为 `data`、非 ELF，无动态符号、无明文
   `GF_CMD_AUTH_*`/`template`/`QSEECom` 字符串（可打印字节仅约 38%，呈加密/打包载荷特征），

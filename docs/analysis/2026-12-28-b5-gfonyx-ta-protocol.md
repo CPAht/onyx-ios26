@@ -120,7 +120,7 @@
 
 仍缺的 5 项（按实施顺序，缺一不可；`keymaster64` 握手与 `.mdt` 签名链见 `2026-12-28-b5-gfonyx-keystore-signing.md`）：
 1. **TA 加载/认证**：从 `/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}` 拼装 ELF/MBN 并经 QTEE 加载为安全 TA（`QSEECom_start_app` 等价），且必须通过小米三级 ECDSA P-256 证书链验签；当前 `IAppLoader_loadEmbedded` 仅支持内嵌 `qwes`，不能替代。
-2. **QTEE QSEE SPI + TLMM GPIO listener**：TA 调用 `qsee_spi_*` / `qsee_tlmm_*` 时所需的安全世界 SPI 控制器与 GPIO 归属，iOS 内核目前无对应 listener（`qtee_listeners[3]` 仅 RPMB/FS/TIME）。
+2. **QUP SE4/XPU/时钟门控（更正旧「QSEE SPI listener」说法）**：`tz.mbn` 已内含安全世界 `qsee_spi_*`/`qsee_tlmm_*` 驱动（TA→QTEE SVC，非 HLOS listener），缺的是 iOS 侧 QUP SE4/XPU 安全归属与 `FP_IOC_ENABLE_SPI_CLK` 等价时钟门控；详见 `2026-12-28-b5-qtee-apploader-spi-truth.md`。
 3. **Ion/carveout FD 描述与共享缓冲**：`QSEECom_send_modified_cmd` 的 16 字节 `{size, 0, fd, 0x20}` 传递与 0x1000 sb_buf 映射；DTS 侧 QSECom 保留内存 20 MB / TA 200 MB（4 MB 对齐）已取得。
 4. **模板与认证协议**：`GF_CMD_AUTH_*` / `GF_CMD_ALGO_*` 的请求负载与模板格式（`keymaster64` 握手包 `{0x205, 0x2}` 已取得，`qsee_stor_*` RPMB 分区与模板格式仍未知）。
 5. **iOS 生物解锁集成**：`MiniAppleKeyStoreArmBioUnlock` / `MiniAppleCredentialManagerGrantBiometry` 等符号在本 onyx 内核树尚不存在，需单独移植，不能假设可用。
@@ -128,5 +128,5 @@
 ## 7. 结论与边界
 
 - **已获得**：TA 名、路径候选、`GF_TARGET_*`/`GF_CMD_*` 精确编号、共享内存包头、`QSEECom_send_modified_cmd` 调用约定、TA 内部依赖清单、`keymaster64` 握手包与小米三级 ECDSA P-256 签名链（见续篇）。
-- **仍未获得**：`GF_CMD_AUTH_*` 具体请求负载/模板二进制格式、QTEE 外部签名 TA 加载 SMC 编号、QSEE SPI/TLMM GPIO listener 编号。
+- **仍未获得**：`GF_CMD_AUTH_*` 具体请求负载/模板二进制格式、iOS 侧外部签名 TA 加载与 DMA heap/SMCInvoke 客户端、QUP SE4/XPU 归属与时钟门控（Android 侧 UID 122 加载链已由 `...-qtee-apploader-spi-truth.md` 还原）。
 - 因此 **ENROLL / MATCH / LIST / DELETE / TOKEN_TEST 维持 `EOPNOTSUPP` + `TA_BRIDGE_PENDING`**，不把"命令号已知"等同于"认证可用"。
