@@ -5,7 +5,9 @@
 ## 1. 当前进展与任务
 
 - [diag27 A/B 与 B2/B3 外设批上机（2026-12-29）](progress/2026-12-29-gpu-ab-and-b2-b3-ondevice.md)：`adreno8_tlbiva=0` 清除 SMMU 写权限故障但转出 `unmap range` BO 故障；diag29/30 GPU 判据 PASS；B2/B3 外设判据未取得日志证据。
-- [unmap range 根因 + diag31 B3 probe 移位复跑（2026-12-29）](progress/2026-12-29-unmap-range-and-b3-probe.md)：根因是 `reap()` 把 `address=0` 未映射 buffer 送入 `gpuReleaseMapping()`；AW8697 日志移位后在 USBCDC 抓到 `no ACK at 0x5a on GPIO12/13`。根因分析见 [GPU unmap range 取证](analysis/2026-12-29-gpu-unmap-range-rootcause.md)。**当前最新一轮。**
+- [unmap range 根因 + diag31 B3 probe 移位复跑（2026-12-29）](progress/2026-12-29-unmap-range-and-b3-probe.md)：根因是 `reap()` 把 `address=0` 未映射 buffer 送入 `gpuReleaseMapping()`；AW8697 日志移位后在 USBCDC 抓到 `no ACK at 0x5a on GPIO12/13`。根因分析见 [GPU unmap range 取证](analysis/2026-12-29-gpu-unmap-range-rootcause.md)。
+- [AW8697 I2C 分步失败、供电/复位真值与屏幕文字解读（2026-12-29）](analysis/2026-12-29-aw8697-i2c-step-diagnosis-and-screen.md)：diag32 定位 `addr_w 0xb4` NACK 并修 `aw_line()`/GPIO38/5 µs 时序；Android 只读补采证实 `5-005a` AW8697 正常，剩余嫌疑为 iOS 侧 VDD 未使能；附 diag26 复跑 PASS 与 loader 自动重启画面释义。
+- [B3 分步诊断与 diag26 竞态复跑进展（2026-12-29）](progress/2026-12-29-b3-step-diagnosis-and-diag26-rerun.md)：diag32/33/34 + diag26 复跑四轮判据、sha256 与 Android 只读补采汇总。**当前最新一轮。**
 - [diag17：内核页对齐批量修复（2026-12-28）](progress/2026-12-28-diag17-16k-page-fix.md)：`diag16` 的纹理创建失败根因、修改清单、构建与注入校验、待上机验收项。
 - [diag14～diag16：SpringBoard 首帧与 A8XX 描述符（2026-12-28）](progress/2026-12-28-diag14-16-springboard-draw.md)：per-client IOVA、LRZ base、A8XX 描述符修复，fence 全部 `wrc=0` 的实测证据。
 - [分区与用户态重建（2026-12-24）](progress/2026-12-24-partition-and-userland.md)：清除 iOS18 残留、`darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB 的划分依据。
