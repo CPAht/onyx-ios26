@@ -30,6 +30,13 @@
 ## 状态
 
 - [x] 架构与硬件对照（本文档）
-- [ ] 真值补采（bus/addr/irq）
+- [x] 真值补采（bus_type/bus_instance/slave/irq/标定/引脚候选）→ 见 `2026-12-28-b4-sensors-onyx-truth.md`
 - [ ] tsl2522_fb 驱动 + SPU 通道
 - [ ] lsm6dsv / qmc630x / sip1328
+
+## 2026-12-28 补采补记
+
+- 真值已从真机 `/mnt/vendor/persist/sensors/registry/registry/`、`/odm/etc/sensors/config/`、ADSP 固件字符串与 AP DTB 补齐并归档，详见 `2026-12-28-b4-sensors-onyx-truth.md`。
+- 关键修正：**lsm6dsv 的 `bus_type=1` 是 SPI（不是 I2C/I3C）**（依据 ADSP 固件串 `bus type %d(0:I2C/1:SPI/3:I3C)`）；qmc630x I2C 0x2C、tsl2522 I2C 0x39、sip1328 I2C 0x5B。
+- 中断脚（TLMM）：lsm6dsv 136、qmc630x 119、tsl2522 154、sip1328 35。
+- 唯一未定案：`bus_instance`(3/2/4/8) → 物理 SE/引脚。DT 候选池 = SE1(gpio4/5)、SE2(gpio8/9)、SE9(gpio179/180)、SE12(gpio32/33)、SE13(gpio20/21)（I2C+SPI 都 disabled 的 5 组）；上机后用 bitbang ACK/WHO_AM_I 扫描定案（方案见真值文档 §4.3）。

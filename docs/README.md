@@ -32,6 +32,7 @@
 ## 4. 专题分析
 
 - [K90 v0.3.9 全量逆向与 onyx 移植矩阵（2026-12-28）](analysis/2026-12-28-k90-v039-codebase-review.md)：六个仓库逐目录拆解，三档可移植性。
+- [B4 传感器 onyx 真值补采（2026-12-28）](analysis/2026-12-28-b4-sensors-onyx-truth.md)：四颗物理芯片的 bus_type/bus_instance/地址/IRQ/标定/引脚候选与探测方案。
 - [A8XX 纹理与采样描述符布局（2026-12-28）](analysis/2026-12-28-a8xx-descriptor-layout.md)：对照 Mesa 26.2.5 的 `fd6_view` / `tu_sampler` 重排 packer。
 - [内核 16 KB 页与 BO_MAP 冲突（2026-12-28）](analysis/2026-12-28-16k-page-bo-map.md)：`kIOReturnBadArgument` 的完整因果链。
 - [LRZ base 寄存器错写（2026-12-28）](analysis/2026-12-28-lrz-base.md)：`diag15` 的 SMMU fault 根因。

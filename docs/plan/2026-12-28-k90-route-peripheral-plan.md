@@ -36,7 +36,7 @@
 - **B1 触摸多点与手势**：用 `touchscreen=3` 现行驱动录 `input_fps` / 手势；对齐 K90 的 `gestures.py` 判据；不改硬件值。验收：5 点、≥120Hz、Back/Home/CC 手势生效。
 - **B2 亮度 / 原彩 / 手电**：量程真值已改（diag28，`0x0f..0x3fff`，见 `docs/progress/2026-12-28-b2-backlight-onyx-range.md`），待上机；原彩/手电未做，下一步核 DTS `led/flash` 节点决定 `annibale_torch.c` 复用还是新写。
 - **B3 震动 + 音频**：AW8697 I2C 驱动**阶段 1 已完成**（diag29：探测/初始化/RAM 波形/`/dev/onyx-haptic` 增益播放，待上机，见 `docs/progress/2026-12-28-b3-aw8697-driver.md`）；阶段 2 接 iOS `/dev/annibale-haptic` 契约；音频 SIA91xx 双功放调研未开始。
-- **B4 传感器**：架构/硬件对照已完成（`docs/analysis/2026-12-28-b4-sensors-onyx-plan.md`）；**真值缺口**：各芯片 I2C bus/addr/IRQ/标定需从 Android `/vendor/etc/sensors` 与 persist registry 补采，再写 `annibale_sensors_onyx.c` 并接 `annibale_spu_post_event`。
+- **B4 传感器**：架构/硬件对照与**真值补采已完成**（`docs/analysis/2026-12-28-b4-sensors-onyx-plan.md`、`docs/analysis/2026-12-28-b4-sensors-onyx-truth.md`）：lsm6dsv=SPI(bus 3, CS0, 9600kHz, IRQ GPIO136)、qmc630x=I2C 0x2C(bus 2, IRQ 119)、tsl2522=I2C 0x39(bus 4, IRQ 154)、sip1328=I2C 0x5B(bus 8, IRQ 35)，含出厂标定/方向/采样配置；唯一未定案为 bus_instance→SE 引脚（DT 5 组 disabled SE 候选，上机 bitbang ACK 探测定案）。下一步写 `annibale_sensors_onyx.c`。
 - **B5 指纹**：按 `全硬件与短焦指纹优化方案.md` 阶段 1–4：`/dev/turbo-fp` 骨架 → Goodix QTEE TA 桥 → FOD/LHBM 联动 → MiniAKS/MiniACM 接入；AOI 用已标定值。
 - **B6 Wi-Fi / BT**：先 DTS + `wcn7750` 固件清单核对 PCIe/MHI 与 UART HS0 参数，再决定 ath12k 改 WCN7750 或另选 LinuxKPI 驱动；BT 先让 HCI 能收包（当前 `bt_probe=1` 0 connects）。
 - **B7 基带**：X75 与新 SMEM/IPCC 窗口、Sahara/SBL、QMI/QRTR、WDS 双卡。
