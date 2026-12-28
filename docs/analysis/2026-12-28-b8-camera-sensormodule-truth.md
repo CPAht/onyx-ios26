@@ -32,9 +32,15 @@
 `ab00000.qcom,cvp`、`adf134c.qcom,gdsc`、`soc:qcom,camera-flash0/1`；
 `camera-firmware.txt`：`CAMERA_ICP.{mbn,mdt,b00..b20}` 等 ISP 固件。
 
-## 4. 边界
+## 4. 阶段 2 寄存器取证与边界
+
+真机 14 个驱动库（6 sensor + 2 actuator + 6 eeprom `.so`）已补采归档于同目录 `sensor-drivers/`。
+反汇编取得 QTI 0x28 B 写寄存器结构、IMX882 模式切换寄存器 `0x0b8e..0x0b95`、
+OV20B40 曝光/增益寄存器 17 个，并解码 sensormodule 容器头与 14423 项参数映射表；
+同时证伪了日志行号与参数 ID 被误当寄存器地址的伪表。详见
+`docs/analysis/2026-12-28-b8-camera-register-truth.md`。
 
 K90 `annibale_camera.c` 平台门控为 `annibale_platform_is_annibale()`（第 1050 行），
 传感器 ID、CCI/QUP 引脚、`CSID-lite0/VFE-lite0` 寄存器组均属 K90 专属。
-按纪律不猜改硬件值，B8 维持「真值已归档、驱动未移植」状态，待取得 IMX882/OV08F/OV20B40
-寄存器初始化表与 onyx camcc/CSIPHY 时钟真值后再动手。
+按纪律不猜改硬件值，B8 维持「部分寄存器真值已证、驱动未移植、成像未实现」状态，
+待取得完整上电/初始化寄存器序列、CCI 从机地址枚举实证与 onyx camcc/CSIPHY 时钟真值后再动手。

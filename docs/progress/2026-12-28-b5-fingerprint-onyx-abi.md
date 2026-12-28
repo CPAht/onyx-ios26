@@ -73,7 +73,7 @@
 | `/dev/annibale-fp` + ioctl ABI + entitlement 校验 | ✅ 已实现，真值驱动 |
 | `GET_STATUS` / `PROBE` | ✅ 返回 0x60 / 0x30 取证布局；`powered` 为真实 GPIO131 读数，`panel_on` 真实；`fw_open/km_ready/gk_ready/fpapp_ok/open_fw` 如实置 0 |
 | `WAIT_FINGER` / `SET_PANEL` / `REVOKE` | ✅ 基于真实 NVT 触摸 FOD AOI 命中，可离线读代码验收 |
-| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名为 `gfonyx`（见 §8），但 `GF_CMD_*` 编号、模板格式与 iOS 侧 QSEE SPI/TA 加载仍缺，绝不伪造成功 |
+| ENROLL / MATCH / LIST / DELETE / TOKEN_TEST / Gatekeeper / keymaster | ❌ **TA_BRIDGE_PENDING**，返回 `EOPNOTSUPP`；真机已定案 Goodix TA 名为 `gfonyx` 且 `GF_TARGET_*`/`GF_CMD_*` 编号与请求包头已由 `libgf_hal.so` 反汇编取证（见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`），但 `GF_CMD_AUTH_*` 请求负载/模板格式、QTEE TA 加载 SMC 与 QSEE SPI/TLMM listener 仍缺，绝不伪造成功 |
 
 ## 6. 离线编译验收
 
@@ -83,7 +83,7 @@
 
 ## 7. 阶段 2 下一步（取证后再写）
 
-1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。仍缺 `GF_CMD_*` 数值与模板格式，且 iOS 侧 `annibale_qtee.c` 尚无 TA 加载/QSEE SPI 能力。
+1. ~~从真机提取 TA app name~~ → **已定案**：`/vendor/firmware_mnt/image/gfonyx.{mdt,b00..b08}`（另存 `fpapp.*`）；从 `gfonyx.b01` 明文字符串确认 TA 走 `qsee_spi_open`/`qsee_spi_full_duplex`/`qsee_tlmm_gpio_id_out` + `gf_sz_algo`。~~仍缺 `GF_CMD_*` 数值~~ → **已从 `libgf_hal.so` `.data@0x58030..0x58320` 精确还原 `GF_TARGET_*` / `GF_CMD_*` 与 64 B 请求包头 + 16 B Ion FD 描述**（详见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`）；仍缺 `GF_CMD_AUTH_*` 负载/模板格式、QTEE TA 加载 SMC 与 QSEE SPI listener，且 iOS 侧 `annibale_qtee.c` 尚无对应能力。
 2. 复用内核已有 `annibale_qtee.c`（766 行，已实现 SM8750/SM8735 QTEE ShmBridge + SMCInvoke + QSEE listeners，当前仅暴露 CPFM 客户端）扩展 Goodix TA 客户端。
 3. 对接 `MiniAppleKeyStore` / `MiniAppleCredentialManager` 的 biometric unlock（注意这些符号在本 onyx 内核树中尚不存在，需要单独移植，不能假设可用）。
 
@@ -103,8 +103,9 @@
 - HAL `/odm/lib64/hw/fingerprint.goodix_fod.so` + `/odm/lib64/libgf_hal.so`；
   AIDL manifest `/odm/etc/vintf/manifest/fod-aidl.xml`。
 - **边界不变**：TA 依赖 QTEE QSEE SPI + TLMM GPIO 能力，本内核树 `annibale_qtee.c` 目前只有
-  ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA。补齐 `gfonyx` 加载与
-  `GF_CMD_*` 协议之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`。
+  ShmBridge/SMCInvoke/QSEE listener(RPMB/FS/TIME) + 内嵌 `qwes` CPFM TA。`GF_CMD_*` 协议编号虽已取证
+  （见 `docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`），但补齐 `gfonyx` 加载、Ion FD 描述、
+  QSEE SPI listener 与认证负载/模板格式之前，ENROLL/MATCH 仍维持 `EOPNOTSUPP`。
 
 ## 9. 上游 GitHub 源码交叉验收与 ABI 纠错（2026-12-28）
 

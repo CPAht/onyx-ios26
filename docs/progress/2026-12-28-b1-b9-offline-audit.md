@@ -14,11 +14,11 @@
 | B3 震动 | `annibale_aw8697.c` 阶段 1 + 48 kHz PCM `/dev/annibale-haptic` 契约 | AW8697 `0x5a` @ `a94000.i2c`，`aw8697_haptic.bin` | diag29/diag30 待上机 |
 | B3 音频 | 维持 `annibale_speaker=0`，不改 `annibale_audio_amp.c` | AW882XX@34/35 + SIA91xx@6C/6D（DTS 21303–21352） | 本轮裁决为不同源；固件已归档 |
 | B4 传感器 | `annibale_sensors_onyx.c`（`sensors_onyx=1`），复用 `/dev/annibale-sensors` + sysctl ABI | 4 芯片 DTS/odm-config + 三份官方数据手册 | 编译通过；SE→bus 待 iOS ACK |
-| B5 指纹 | `annibale_fp_onyx.c` + `annibale_fp_abi.h`（`mesa_onyx=1`），12 ioctl 与上游 100% 吻合 | GPIO130/131，AOI `(646.5,2513)`，`gfonyx` TA | 阶段 1 编译通过；ENROLL/MATCH 仍 `EOPNOTSUPP` |
+| B5 指纹 | `annibale_fp_onyx.c` + `annibale_fp_abi.h`（`mesa_onyx=1`），12 ioctl 与上游 100% 吻合 | GPIO130/131，AOI `(646.5,2513)`，`gfonyx` TA；本轮从 `libgf_hal.so` 还原 `GF_TARGET_*`/`GF_CMD_*` 与 64 B 请求包头 | 阶段 1 编译通过；命令号已证但 TA 桥未实现，ENROLL/MATCH 仍 `EOPNOTSUPP` |
 | B6 Wi-Fi | 不改 ath12k | 无 PCI；`icnss2` + `qca_cld3_wcn7750`（12.5 MB qcacld-3.0） | 结构性不可移植，止损 |
 | B6 蓝牙 | `annibale_bt_uart.c` GPIO40–43；`annibale_bt_hci.c` 固件模板不改 | `/vendor/bt_firmware/image/hmtbtfw20.tlv` 等 + SE14 `0x898000` | 本轮补采纠错：固件同构已证；GCC 偏移待验 |
 | B7 基带 | `annibale_modem.c` + `_boot.inc` onyx 内存真值分支，门控开放，默认 `modem=0` | SMEM `0x81d00000`/IPCC `0x406000`/PAS `0x04080000`/MPSS `0x88100000`/DTB `0x94e00000`/DSM1 `0x84a00000` | 本轮新增，编译通过；PAS ID 待 TZ 实证 |
-| B8 相机 | 未写驱动 | 6 sensormodule + 6 tuned 固件已归档，5 CSIPHY + 2 CCI | 真值归档，驱动未移植 |
+| B8 相机 | 未写驱动 | 6 sensormodule + 6 tuned + 14 驱动 `.so` 已归档；本轮取证 0x28 B 寄存器结构、IMX882 `0x0b8e..0x0b95`、OV20B40 17 个曝光/增益寄存器、sensormodule 容器与参数表，证伪伪寄存器常量 | 部分寄存器真值已证，完整初始化表仍缺，驱动未移植 |
 | B9 持久双系统 | 未实现 | 分区 `darwin 16G / darwin_var 240G / darwin_nvram 32M` | 待做 |
 
 ## 第二遍：编译与产物一致性
@@ -37,6 +37,8 @@
 - 已消除的两处旧结论矛盾（全文 Grep 无残留）：
   1. B6 BT 固件「未见 / 命名待定案」→ 补采 `/vendor/bt_firmware` 后证实同构；
   2. B7「K90 `annibale_mhi.c` 不适用」→ K90 本无该文件，实际为 PAS/SMEM/IPCC/QMI 同构路径。
-- 明确不伪造的能力：B5 ENROLL/MATCH、B6 Wi-Fi `wlan0`、B3 音频输出、B8 相机成像、B9 双系统持久化。
+- 明确不伪造的能力：B5 Goodix `gfonyx` TA 桥与 ENROLL/MATCH（命令号已证 ≠ 认证可用）、B6 Wi-Fi `wlan0`、B3 音频输出、B8 相机成像（部分寄存器已证 ≠ 初始化表完整）、B9 双系统持久化。
+- 本轮新增两份取证文档：`docs/analysis/2026-12-28-b5-gfonyx-ta-protocol.md`、
+  `docs/analysis/2026-12-28-b8-camera-register-truth.md`；旧文档 B5/B8 结论已同步更新，无「仍缺 `GF_CMD_*` 数值」或「不猜寄存器表」等过期断言残留。
 - 所有 `boot-arg` 默认关闭新增 onyx 路径（除已上机验证的 `touchscreen=3` / `battery=1` / `bl_force_on=1`），
   统一上机时按 B1→B9 逐批单变量开启并留证。
