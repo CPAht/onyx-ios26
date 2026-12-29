@@ -104,7 +104,7 @@
 
 - **文档入口**：[docs/README.md](docs/README.md)，集中索引进度、待办、路线图、架构与专题分析。
 - **`tools/`**：`repack_boot.py`（重打 boot 镜像）、`capture_boot.py`（自动刷机抓日志）、`apfs_inject.py`（把新的 dylib 原位注入 APFS 系统卷）、`build-nativemetal.sh`（构建 Metal 驱动）、`survey/`（从 Android 侧采集硬件真值）。
-- **`patches/`**：内核与 UEFI 补丁。`patches/legacy-uefi/` 是早期 RAM-only 阶段的 UEFI/内核补丁，`patches/kernel/` 是当前 `onyx-port` 相对 K90 基线的 36 个提交/差异（`0001`–`0036`，含 2026-12-29 的 B2–B7 与 GPU 修复 `0026`–`0036`），`patches/usbcdc/` 为 USBCDC 控制通道补丁。
+- **`patches/`**：内核与 UEFI 补丁。`patches/legacy-uefi/` 是早期 RAM-only 阶段的 UEFI/内核补丁，`patches/kernel/` 是当前 `onyx-port` 相对 K90 基线的 35 个补丁（编号 `0001`–`0024`、`0026`–`0036`，含 2026-12-29 的 B2–B7 与 GPU 修复；`0025` 在 `patches/usbcdc/`），`patches/usbcdc/` 为 USBCDC 控制通道补丁。
 
 | 仓库 / 上游 | 内容 | 分支 |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 ## `kernel/`
 
-由 `onyx-port` 相对 K90 基线分支 `k90-port` 导出的 36 个提交/差异（`0001`–`0023` 为 `git format-patch`，`0024` 为 `diag18`–`25` 诊断差异，`0026`–`0036` 为 2026-12-28/29 的 `git format-patch`，可用 `git am` 逐个应用）。编号 `0025` 属于 `patches/usbcdc/`，不重复占用。
+本目录共 35 个补丁，由 `onyx-port` 相对 K90 基线分支 `k90-port` 导出（`0001`–`0023` 为 `git format-patch`，`0024` 为 `diag18`–`25` 诊断差异，`0026`–`0036` 为 2026-12-28/29 的 `git format-patch`，可用 `git am` 逐个应用）。编号 `0025` 属于 `patches/usbcdc/`，不重复占用。
 
 | 范围 | 内容 |
 |---|---|
