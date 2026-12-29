@@ -1,0 +1,506 @@
+===== CURATED SOURCE EVIDENCE =====
+--- iokit/Kernel/AnnibaleGPUMemory.inc:95-170 ---
+   95: 	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
+   96: 		uint64_t began = mach_absolute_time(), ns;
+   97: 
+   98: 		do {
+   99: 			busy = !gpuWait(last, GPU_PATIENCE_MS);
+  100: 		} while (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready());
+  101: 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+  102: 		IOLog("AnnibaleGPU: %u buffers given back wait for the GPU; one more waited %llu ms for submission %u: %s\n",
+  103: 		    GPU_LEFT, ns / NSEC_PER_MSEC, last, busy ? "not done" : "done");
+  104: 	}
+  105: 	if (busy && fLeftCount < GPU_LEFT) {
+  106: 		struct gpu_left * left = &fLeft[fLeftCount++];
+  107: 
+  108: 		left->memory = b->memory;
+  109: 		left->surface = b->surface;
+  110: 		left->address = b->address;
+  111: 		left->size = b->size;
+  112: 		left->fence = last;
+  113: 		left->flags = b->flags;
+  114: 		left->pooled = b->pooled;
+  115: 	} else {
+  116: 		if (!busy && b->surface == NULL && b->pooled &&
+  117: 		    keep(b->memory, b->address, b->size, b->flags, garbage)) {
+  118: 			b->memory = NULL;
+  119: 		} else if (b->address != 0 && (busy || !gpuReleaseMapping(b->address, b->size))) {
+  120: 			gGPUReported = true;
+  121: 			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
+  122: 			return;
+  123: 		}
+  124: 		if (b->address == 0) {
+  125: 			IOLog("[NAP-FREE] handle=%u iova=0 bytes=%llu action=release-unmapped\n",
+  126: 			    (uint32_t)(b - fBuffers) + 1, b->size);
+  127: 		}
+  128: 		gpuGarbageReleaseMemory(garbage, b->memory);
+  129: 		gpuGarbageDropSurface(garbage, b->surface);
+  130: 	}
+  131: 	b->surface = NULL;
+  132: 	b->pooled = false;
+  133: 	__atomic_store_n(&b->memory, NULL, __ATOMIC_RELEASE);
+  134: 	fBufferCount--;
+  135: 	fBufferBytes -= b->size;
+  136: }
+  137: 
+  138: /*
+  139:  * Reap retired buffers from fLeft under gGPULock, bounding per-call work when `budget` is non-zero
+  140:  * and deferring memory/surface teardown into `garbage` so callers release pages outside gGPULock.
+  141:  */
+  142: void
+  143: AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
+  144: {
+  145: 	uint32_t reaped = 0;
+  146: 
+  147: 	for (uint32_t i = 0; i < fLeftCount;) {
+  148: 		struct gpu_left * left = &fLeft[i];
+  149: 
+  150: 		if (budget != 0 && (reaped >= budget || (garbage != NULL &&
+  151: 		    (garbage->memory_count >= budget || garbage->surface_count >= budget)))) {
+  152: 			break;
+  153: 		}
+  154: 		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_done(left->fence)) {
+  155: 			i++;
+  156: 			continue;
+  157: 		}
+  158: 		if (left->surface == NULL && left->pooled &&
+  159: 		    keep(left->memory, left->address, left->size, left->flags, garbage)) {
+  160: 			left->memory = NULL;
+  161: 		} else if (!gpuReleaseMapping(left->address, left->size)) {
+  162: 			i++;
+  163: 			continue;
+  164: 		}
+  165: 		gpuGarbageReleaseMemory(garbage, left->memory);
+  166: 		gpuGarbageDropSurface(garbage, left->surface);
+  167: 		*left = fLeft[--fLeftCount];
+  168: 		reaped++;
+  169: 	}
+  170: }
+--- bsd/dev/adreno8/adreno8_bo.c:25-50 ---
+   25: 		annibale_gpu_diag21("bo_stop from state=%d", (int)bo_state);
+   26: 	}
+   27: 	bo_state = BO_FAILED;
+   28: 	adreno8_reset_required = true;
+   29: 	adreno8_hwsched_memory_failed();
+   30: }
+   31: 
+   32: static bool
+   33: bo_fail(const char *what)
+   34: {
+   35: 	static uint32_t diag19_bo_fail_logs;
+   36: 
+   37: 	if (diag19_bo_fail_logs++ < 8) {
+   38: 		uint32_t bits = adreno8_memory_fault_bits();
+   39: 
+   40: 		adreno8_say("[diag19] BO_FAIL what=%s\n", what);
+   41: 		annibale_gpu_diag21("BO_FAIL what=%s state=%d fault_bits=%#x", what, (int)bo_state, bits);
+   42: 		if (bits != 0) {
+   43: 			adreno8_smmu_fault_snapshot("BO_FAIL");
+   44: 		}
+   45: 	}
+   46: 	adreno8_bo_stop();
+   47: 	printf("adreno8: external BO %s failed; submissions closed and pages retained until cold reset\n", what);
+   48: 	return false;
+   49: }
+   50: 
+--- bsd/dev/adreno8/adreno8_bo.c:115-150 ---
+  115: 	return adreno8_bo_ready();
+  116: }
+  117: 
+  118: static bool
+  119: bo_range(uint64_t address, uint64_t size)
+  120: {
+  121: 	return size != 0 && ((address | size) & SMMU_GRANULE_MASK) == 0 &&
+  122: 	    address >= ADRENO8_GPU_BO_START && address < ADRENO8_GPU_BO_END &&
+  123: 	    size <= ADRENO8_GPU_BO_END - address;
+  124: }
+  125: 
+  126: /* The space has a slot for every table below ADRENO8_GPU_BO_END: no BO is refused for want of one. */
+  127: _Static_assert(sizeof(adreno8_gpu_space.leaf_slot) / sizeof(adreno8_gpu_space.leaf_slot[0]) >=
+  128:     (ADRENO8_GPU_BO_END >> 21) && sizeof(adreno8_gpu_space.tables) / sizeof(adreno8_gpu_space.tables[0]) >=
+  129:     1 + (ADRENO8_GPU_BO_END >> 30) + (ADRENO8_GPU_BO_END >> 21), "table slots below ADRENO8_GPU_BO_END");
+  130: 
+  131: /*
+  132:  * Where the search for room starts: just past the last reservation, wrapping to the start of the
+  133:  * range when the rest has no room. The search used to start at the lowest free page, and every
+  134:  * small buffer given back moved that down, so a larger reservation then stepped page by page
+  135:  * through every page in use above it: adreno8_space_find_range was about a fifth of SpringBoard's
+  136:  * processor time while it swiped pages (kernel-12377-cmd26-wait1). With a few hundred MB in use,
+  137:  * the room past the last buffer is free nearly every time.
+  138:  *
+  139:  * The cursor goes back to the start once it passes BO_WINDOW, so the addresses in use, and the
+  140:  * level-2 tables they need, stay near what is live: a table is 4 KB for each 2 MB ever touched and
+  141:  * stays until cold reset. A live set larger than BO_WINDOW still finds room past it: the search
+  142:  * runs to the end of the range, and the space has a table slot for every 2 MB of it.
+  143:  */
+  144: #define BO_WINDOW       (512u << 20)
+  145: static uint64_t bo_free_from = ADRENO8_GPU_BO_START;
+  146: 
+  147: /* What the live reservations hold, guard pages included. */
+  148: static uint64_t bo_held_bytes;
+  149: static uint32_t bo_held_count;
+  150: 
+--- bsd/dev/adreno8/adreno8_bo.c:345-400 ---
+  345: /* The pages entered since the last commit, which cleans just their entries out of the cache. */
+  346: static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
+  347: 
+  348: uint64_t
+  349: adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
+  350: {
+  351: 	uint64_t address, from = bo_free_from;
+  352: 	uint64_t span = size + SMMU_GRANULE;   /* the BO and its guard page */
+  353: 	if (!adreno8_bo_ready()) {
+  354: 		*refusal = ADRENO8_BO_REFUSE_NOT_READY;
+  355: 		return 0;
+  356: 	}
+  357: 	/* size 0 has to be refused here: its span is the guard page alone, which bo_range accepts */
+  358: 	if (!size || !bo_range(ADRENO8_GPU_BO_START, span) ||
+  359: 	    (!adreno8_space_find_range(&adreno8_gpu_space, from, ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address) &&
+  360: 	    (from == ADRENO8_GPU_BO_START || !adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_BO_START,
+  361: 	    ADRENO8_GPU_BO_END, span, SMMU_GRANULE, &address)))) {
+  362: 		bo_say_no_range(size, false, 0);
+  363: 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
+  364: 		return 0;
+  365: 	}
+  366: 	/* Populate tables before marking any leaf. A partial table allocation is retained on failure
+  367: 	 * and no physical BO page has been exposed yet, so only this buffer is refused: closing all
+  368: 	 * submissions here turned one missing table into a dead compositor (kernel-12377-cmd31-warm5).
+  369: 	 * One preparation per 2 MB leaf the span touches: every 4 KB page repeated the linear lookup of
+  370: 	 * the leaf's 1 GB parent, 512 times a leaf. */
+  371: 	for (uint64_t at = 0; at < span; at = ((address + at) | ((1ULL << 21) - 1)) + 1 - address) {
+  372: 		if (!adreno8_space_prepare_page(&adreno8_gpu_space, address + at)) {
+  373: 			printf("adreno8: no page table for GPU address %#llx: a buffer of %llu KB is refused\n",
+  374: 			    address + at, size >> 10);
+  375: 			*refusal = ADRENO8_BO_REFUSE_NO_TABLE;
+  376: 			return 0;
+  377: 		}
+  378: 	}
+  379: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
+  380: 		*adreno8_space_entry(&adreno8_gpu_space, address + at) = ADRENO8_PTE_EXTERNAL;
+  381: 	/* published with the BO's own pages at the next commit */
+  382: 	*adreno8_space_entry(&adreno8_gpu_space, address + size) = bo_guard_pte;
+  383: 	if (address + size < bo_mapped_low) bo_mapped_low = address + size;
+  384: 	if (address + span > bo_mapped_high) bo_mapped_high = address + span;
+  385: 	bo_note_reserve(address, size);
+  386: 	bo_held_bytes += span;
+  387: 	bo_held_count++;
+  388: 	bo_free_from = address + span < ADRENO8_GPU_BO_START + BO_WINDOW ? address + span : ADRENO8_GPU_BO_START;
+  389: 	return address;
+  390: }
+  391: 
+  392: /*
+  393:  * Reserve the caller's own GPU address (NativeAdrenoABI v2 client-chosen IOVA): the same
+  394:  * bookkeeping as adreno8_bo_reserve() but at an address picked by userland instead of the
+  395:  * bump cursor. Used by NativeMetal's 0x4147 user client on onyx.
+  396:  */
+  397: uint64_t
+  398: adreno8_bo_reserve_at(uint64_t want, uint64_t size, uint32_t *refusal)
+  399: {
+  400: 	uint64_t span = size + SMMU_GRANULE;
+--- bsd/dev/adreno8/adreno8_bo.c:475-520 ---
+  475: 
+  476: /* One page of a buffer: the GPU's health is checked at its reservation and at its commit. */
+  477: bool
+  478: adreno8_bo_map(uint64_t address, uint64_t phys, bool read_only)
+  479: {
+  480: 	if (bo_state != BO_ENABLED) return false;
+  481: 	uint64_t *entry = bo_range(address, SMMU_GRANULE) ? adreno8_space_entry(&adreno8_gpu_space, address) : NULL;
+  482: 	if (!entry || *entry != ADRENO8_PTE_EXTERNAL || !phys ||
+  483: 	    (phys & SMMU_GRANULE_MASK) || phys >= SMMU_PHYS_LIMIT)
+  484: 		return bo_fail("physical page");
+  485: 	uint32_t prot = ADRENO8_MEM_READ | ADRENO8_MEM_EXEC | (read_only ? 0 : ADRENO8_MEM_WRITE);
+  486: 	*entry = phys | adreno8_bo_attributes(prot) | ADRENO8_PTE_EXTERNAL;
+  487: 	if (read_only)
+  488: 		bo_note_read_only(address);
+  489: 	if (address < bo_mapped_low) bo_mapped_low = address;
+  490: 	if (address + SMMU_GRANULE > bo_mapped_high) bo_mapped_high = address + SMMU_GRANULE;
+  491: 	return true;
+  492: }
+  493: 
+  494: bool
+  495: adreno8_bo_mapped(uint64_t address, uint64_t size)
+  496: {
+  497: 	/* IB byte lengths need not be 4 KiB aligned; check every page the range touches. */
+  498: 	size = (size + SMMU_GRANULE - 1) & ~(uint64_t)SMMU_GRANULE_MASK;
+  499: 	if (bo_state != BO_ENABLED || !bo_range(address, size)) return false;
+  500: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
+  501: 		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, address + at);
+  502: 
+  503: 		if (entry == NULL || *entry == 0 || *entry == ADRENO8_PTE_EXTERNAL ||
+  504: 		    *entry == bo_guard_pte || (*entry & 1) == 0) return false;
+  505: 	}
+  506: 	return true;
+  507: }
+  508: 
+  509: bool
+  510: adreno8_bo_commit(void)
+  511: {
+  512: 	uint64_t low = bo_mapped_low, high = bo_mapped_high;
+  513: 	if (!adreno8_bo_ready()) return false;
+  514: 	bo_mapped_low = UINT64_MAX;
+  515: 	bo_mapped_high = 0;
+  516: 	return adreno8_space_publish_range(&adreno8_gpu_space, low < high ? low : 0, low < high ? high - low : 0) ||
+  517: 	    bo_fail("map TLB synchronization");
+  518: }
+  519: 
+  520: static bool
+--- bsd/dev/adreno8/adreno8_bo.c:554-571 ---
+  554: bool
+  555: adreno8_bo_unmap(uint64_t address, uint64_t size)
+  556: {
+  557: 	if (!adreno8_bo_ready()) return false;
+  558: 	if (!bo_range(address, size)) return bo_fail("unmap range");
+  559: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
+  560: 		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, address + at);
+  561: 		if (!entry || !bo_owned(*entry)) return bo_fail("unmap ownership");
+  562: 	}
+  563: 	/* No wait for the GPU: the caller unmaps only once every submission that could still read the
+  564: 	 * buffer has retired (AnnibaleGPUMemory.inc, freeBuffer()). */
+  565: 	uint64_t began = mach_absolute_time();
+  566: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
+  567: 		*adreno8_space_entry(&adreno8_gpu_space, address + at) = ADRENO8_PTE_EXTERNAL;
+  568: 	bool published = adreno8_space_publish_range(&adreno8_gpu_space, address, size);
+  569: 	unmap_note(began, mach_absolute_time());
+  570: 	return published || bo_fail("unmap TLB synchronization");
+  571: }
+--- bsd/dev/adreno8/adreno8_bo.c:860-878 ---
+  860: 	}
+  861: }
+  862: 
+  863: bool
+  864: adreno8_bo_release(uint64_t address, uint64_t size)
+  865: {
+  866: 	if (!adreno8_bo_ready()) return false;
+  867: 	if (!bo_range(address, size)) return bo_fail("release range");
+  868: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
+  869: 		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, address + at);
+  870: 		if (!entry || *entry != ADRENO8_PTE_EXTERNAL) return bo_fail("release ownership");
+  871: 	}
+  872: 	uint64_t *guard = adreno8_space_entry(&adreno8_gpu_space, address + size);
+  873: 	/* A guard that a neighbouring client-chosen BO claimed is left alone; one that is the
+  874: 	 * zero page is cleared here. */
+  875: 	if (guard != NULL && *guard == bo_guard_pte) {
+  876: 		*guard = 0;
+  877: 	}
+  878: 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
+--- bsd/dev/adreno8/adreno8_smmu.c:410-441 ---
+  410: /*
+  411:  * The leaf entries of whole pages [address, address + size) out of the cache, then the TLB
+  412:  * invalidation: what an external buffer's map or unmap changed. The tables the range needs
+  413:  * exist already; adreno8_space_add_table cleaned each one and its parent entry when it made them.
+  414:  */
+  415: bool
+  416: adreno8_space_publish_range(struct adreno8_gpu_space *space, uint64_t address, uint64_t size)
+  417: {
+  418: 	uint64_t began = mach_absolute_time(), end = address + size;
+  419: 
+  420: 	if (!space->is_on || ((address | size) & SMMU_GRANULE_MASK) != 0 || end > SMMU_VA_LIMIT || end < address) {
+  421: 		return false;
+  422: 	}
+  423: 	for (uint64_t at = address, stop; at < end; at = stop) {
+  424: 		uint64_t *entry = adreno8_space_entry(space, at);
+  425: 
+  426: 		stop = (at | ((1ULL << 21) - 1)) + 1;   /* the end of this leaf's 2 MB */
+  427: 		stop = stop < end ? stop : end;
+  428: 		if (entry == NULL) {
+  429: 			return false;
+  430: 		}
+  431: 		adreno8_to_memory((vm_offset_t)entry, (vm_size_t)((stop - at) / SMMU_GRANULE * sizeof(*entry)));
+  432: 	}
+  433: 	uint64_t cleaned = mach_absolute_time();
+  434: 	bool quiet = adreno8_quiet, synced;
+  435: 
+  436: 	adreno8_quiet = true;
+  437: 	synced = adreno8_smmu_tlb_invalidate_range(space, address, size);
+  438: 	adreno8_quiet = quiet;
+  439: 	publish_note(size / SMMU_GRANULE * sizeof(uint64_t), began, cleaned, mach_absolute_time());
+  440: 	return synced;
+  441: }
+--- bsd/dev/adreno8/adreno8_smmu.c:606-621 ---
+  606: bool
+  607: adreno8_space_sync(struct adreno8_gpu_space *space)
+  608: {
+  609: 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
+  610: 
+  611: 	/* Every leaf has nG set, so this ASID invalidation covers the whole space. */
+  612: 	adreno8_settle();
+  613: 	adreno8_put(&adreno8_smmu, "cb tlb asid", cb + SMMU_CB_TLBASID, space->context);
+  614: 	adreno8_put(&adreno8_smmu, "cb tlb sync", cb + SMMU_CB_TLBSYNC, 1);
+  615: 	if (!adreno8_wait_for(&adreno8_smmu, cb + SMMU_CB_TLBSTATUS, 1, 0, 100)) {
+  616: 		printf("adreno8: %u: context %u TLB sync timed out\n", adreno8_step, space->context);
+  617: 		return false;
+  618: 	}
+  619: 	adreno8_settle();
+  620: 	return true;
+  621: }
+--- bsd/dev/adreno8/adreno8_smmu.c:1208-1229 ---
+ 1208: bool
+ 1209: adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *space, uint64_t va, uint64_t size)
+ 1210: {
+ 1211: 	if (!space || !space->is_on || size == 0) return true;
+ 1212: 	uint64_t start = va & ~SMMU_GRANULE_MASK;
+ 1213: 	uint64_t end = (va + size + SMMU_GRANULE - 1) & ~SMMU_GRANULE_MASK;
+ 1214: 	if (!adreno8_tlb_by_address || (end - start) / SMMU_GRANULE > 64)
+ 1215: 		return adreno8_space_sync(space);
+ 1216: 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
+ 1217: 	for (uint64_t addr = start; addr < end; addr += SMMU_GRANULE) {
+ 1218: 		uint64_t tlbiva = (((uint64_t)space->context & 0xffULL) << 48) | ((addr >> 12) & 0xfffffffffULL);
+ 1219: 		adreno8_smmu_write64(adreno8_smmu.base + cb + SMMU_CB_TLBIVA, tlbiva);
+ 1220: 	}
+ 1221: 	adreno8_settle();
+ 1222: 	adreno8_put(&adreno8_smmu, "cb tlb sync", cb + SMMU_CB_TLBSYNC, 1);
+ 1223: 	if (!adreno8_wait_for(&adreno8_smmu, cb + SMMU_CB_TLBSTATUS, 1, 0, 100)) {
+ 1224: 		printf("adreno8: %u: context %u TLB range sync timed out\n", adreno8_step, space->context);
+ 1225: 		return false;
+ 1226: 	}
+ 1227: 	adreno8_settle();
+ 1228: 	return true;
+ 1229: }
+--- bsd/dev/annibale/annibale_gpu_dispatch.c:18-45 ---
+   18: uint32_t gpu_va;
+   19: uint32_t gpu_log;
+   20: 
+   21: bool
+   22: adreno8_step_service(void)
+   23: {
+   24: 	if (!annibale_platform_is_gpu() || !adreno8_gpu8_keep || adreno8_gpu8_return) {
+   25: 		adreno8_say("adreno8: AnnibaleGPU requires the annibale platform, keep=1 and return=0\n");
+   26: 		return false;
+   27: 	}
+   28: 	if (!adreno8_bo_enable()) {
+   29: 		adreno8_say("adreno8: AnnibaleGPU external BO enable was refused\n");
+   30: 		return false;
+   31: 	}
+   32: 	adreno8_hfi_irq_attach();
+   33: 	gpu_va = 0; /* The shared address space has no per-client placement or BO-count query. */
+   34: 	PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
+   35: 	if (!AnnibaleGPUStart()) {
+   36: 		adreno8_say("adreno8: AnnibaleGPU service registration failed\n");
+   37: 		adreno8_bo_stop();
+   38: 		return false;
+   39: 	}
+   40: 	adreno8_memory_set_recover_armed(adreno8_gpu_recover_enabled);
+   41: 	if (adreno8_gpu8_ifpc) {
+   42: 		adreno8_gpu_oob_release();
+   43: 	}
+   44: 	adreno8_say("adreno8: AnnibaleGPU registered with A830 BOs and standard HWSCHED submission\n");
+   45: 	return true;
+--- bsd/dev/annibale/annibale_gpu_dispatch.c:89-142 ---
+   89: uint64_t
+   90: annibale_gpu_address(uint64_t size, uint32_t *refusal)
+   91: {
+   92: 	if (!annibale_platform_is_gpu()) {
+   93: 		*refusal = ADRENO8_BO_REFUSE_NOT_READY;
+   94: 		return 0;
+   95: 	}
+   96: 	return adreno8_bo_reserve(size, refusal);
+   97: }
+   98: 
+   99: /* NativeAdrenoABI v2 (NativeMetal): reserve an exact GPU address that userland chose. */
+  100: uint64_t
+  101: annibale_gpu_address_at(uint64_t want, uint64_t size, uint32_t *refusal)
+  102: {
+  103: 	if (!annibale_platform_is_gpu()) {
+  104: 		*refusal = ADRENO8_BO_REFUSE_NOT_READY;
+  105: 		return 0;
+  106: 	}
+  107: 	return adreno8_bo_reserve_at(want, size, refusal);
+  108: }
+  109: 
+  110: void
+  111: annibale_gpu_address_free(uint64_t address, uint64_t size)
+  112: {
+  113: 	if (annibale_platform_is_gpu()) {
+  114: 		(void)adreno8_bo_release(address, size);
+  115: 	}
+  116: }
+  117: 
+  118: void
+  119: annibale_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes,
+  120:     unsigned *most, uint64_t *lost, uint32_t *refused)
+  121: {
+  122: 	*used = *largest = *lost = 0;
+  123: 	*live = *holes = *most = *refused = 0;
+  124: }
+  125: 
+  126: bool
+  127: annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+  128: {
+  129: 	return annibale_platform_is_gpu() && adreno8_bo_map(address, phys, read_only);
+  130: }
+  131: 
+  132: bool
+  133: annibale_gpu_mapped(void)
+  134: {
+  135: 	return annibale_platform_is_gpu() && adreno8_bo_commit();
+  136: }
+  137: 
+  138: bool
+  139: annibale_gpu_unmap(uint64_t address, uint64_t size)
+  140: {
+  141: 	return annibale_platform_is_gpu() && adreno8_bo_unmap(address, size);
+  142: }
+--- bsd/dev/adreno8/adreno8.c:100-112 ---
+  100: 
+  101: uint32_t adreno8_gmu_from_pll;                 /* adreno8_gmuclk */
+  102: 
+  103: bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT diagnostic */
+  104: bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
+  105: bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
+  106: bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
+  107: bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
+  108: 
+  109: uint32_t adreno8_step;                         /* the one being performed */
+  110: 
+  111: uint32_t adreno8_newest_step;                  /* the highest one asked for: the one that has not been seen to work */
+  112: 
+--- bsd/dev/adreno8/adreno8.c:420-432 ---
+  420: 	one = 0;
+  421: 	adreno8_gpu_stall = PE_parse_boot_argn("adreno8_gpu_stall", &one, sizeof(one)) && one == 1;
+  422: 	one = 0;
+  423: 	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
+  424: 	one = 0;
+  425: 	adreno8_gpu_recover_enabled = PE_parse_boot_argn("gpu_recover", &one, sizeof(one)) && one == 1;
+  426: 	one = 1;
+  427: 	adreno8_tlb_by_address = !PE_parse_boot_argn("adreno8_tlbiva", &one, sizeof(one)) || one != 0;
+  428: 	PE_parse_boot_argn("adreno8_skip", &adreno8_skip_steps, sizeof(adreno8_skip_steps));
+  429: 	PE_parse_boot_argn("adreno8_empty_powerup", &empty_powerup, sizeof(empty_powerup));
+  430: 	PE_parse_boot_argn("adreno8_raw_nop", &raw_nop, sizeof(raw_nop));
+  431: 	PE_parse_boot_argn("adreno8_direct_ring", &direct_ring, sizeof(direct_ring));
+  432: 	adreno8_direct_ring = direct_ring == 1;
+===== CURATED LOG LINES =====
+--- diag27-r54-capture-20261229.log ---
+ 7769: AnnibaleGPU[native]: bo map handle 109 iova 0x180600000 refused (2)
+ 7770: [NAP-FREE] handle=109 iova=0 bytes=7323648 action=release-unmapped
+ 8208: AnnibaleGPU[native]: bo map handle 172 iova 0x182e00000 refused (2)
+ 8210: [NAP-FREE] handle=172 iova=0 bytes=7323648 action=release-unmapped
+ 8388: AnnibaleGPU[native]: bo map handle 197 iova 0x181a00000 refused (2)
+ 8972: [NAP-FREE] handle=167 iova=0 bytes=12763136 action=release-unmapped
+ 8975: [NAP-FREE] handle=168 iova=0 bytes=12763136 acti2026-12-23 13:01:59.942298+0800 backboardd[35:3154] [TouchEvents] contact 1 presence: touching
+ 9426: AnnibaleGPU[native]: bo map handle 276 iova 0x1bf970000 refused (2)
+ 9432: [NAP-FREE] handle=276 iova=0 bytes=131072 action=release-unmapped
+ 9497: [NAP-FREE] handle=281 iova=0 bytes=753664 action=release-unmapped
+ 9526: AnnibaleGPU[native]: bo map handle 281 iova 0x1bf210000 refused (2)
+ 9668: AnnibaleGPU[native]: bo map handle 318 iova 0x1bf640000 refused (2)
+ 9714: AnnibaleGPU[native]: bo map handle 336 iova 0x1beb20000 refused (2)
+ 9715: [NAP-FREE] handle=336 iova=0 bytes=98304 action=release-unmapped
+ 9716: AnnibaleGPU[diag21]: BO_FAIL what=unmap range state=1 fault_bits=0
+ 9717: AnnibaleGPU[diag21]: bo_stop from state=1
+ 9718: AnnibaleGPU[diag21]: release-mapping fail addr=0 size=1490944 reported=0 ready=0
+--- diag26-r54-capture-a.log ---
+ 7355: [NM-V2 pid=226] DRAW-IDX cb#13 prim=4 icount=4 itype=0 inst=1 pso=0x14eded000 vsva=0x1fff3b100/512 fsva=0x1fff3b300/1280 rt0=1AnnibaleGPU[diag21]: fault 0x1ff3d0e80: page pte now 0x80000aa2788f47
+ 7386: AnnibaleGPU[diag21]: BO_FAIL what=health check: commands state=1 fault_bits=0x2
+ 7387: AnnibaleGPU[diag21]: BO_FAIL smmu gpu ctx=0 fsr=0x8 far=0x1:0xff3d0e80 fsynr0=0x50013 fsynr1=0x4 sctlr=0x27
+ 7390: AnnibaleGPU[diag21]: hfi_failed step=23
+ 7392: AnnibaleGPU[diag21]: hfi_failed step=23
+ 7397: AnnibaleGPU[diag21]: hfi_failed step=23
+--- diag34-r54-capture-20261229.log ---
+10971: AnnibaleGPU[native]: bo map handle 201 iova 0x1bfa10000 refused (2)
+10972: [NAP-FREE] handle=201icount=6 itype=0 inst=1 pso=0x11e5a2000 vsva=0x13ff3c300/256 fsva=0x13ff3c400/256 rt0=912x80
+11014: AnnibaleGPU[native]: bo map handle 512 iova 0x1ffc40000 refused (2)
+11015: [NAP-FREE] handle=512 iova=0 bytes=81920 action=release-unmapped
+11026: AnnibaleGPU[diag21]: BO_FAIL what=unmap range state=1 fault_bits=0
+11027: AnnibaleGPU[diag21]: bo_stop from state=1
+11028: AnnibaleGPU[diag21]: release-mapping fail addr=0 size=81920 reported=0 ready=0
+11032: AnnibaleGPU[native]: bo map handle 533 iova 0x1ffec0000 refused (2)
+11034: AnnibaleGPU[native]: bo map handle 534 iova 0x1ffec0000 refused (2)

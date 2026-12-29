@@ -1,0 +1,253 @@
+=== annibale_aw8697.c ===
+    1: /*
+    2:  * onyx (Redmi Turbo 4 Pro / POCO F7, SM8735) haptic motor: Awinic AW8697 LRA driver.
+    3:  *
+    4:  * Truth from the merged onyx device tree (evidence/Turbo4Pro/dtb/live-merged.dts, ~20652):
+    5:  *   aw8697_haptic@5A on qupv3_se5_i2c: i2c@a94000 (SE5)   SDA GPIO12 / SCL GPIO13 (pinctrl 4725/4741)
+    6:  *   reset-gpio  GPIO38 (0x26)      irq-gpio GPIO135 (0x87)       status "ok"
+    7:  *   firmware /odm/firmware/aw8697_haptic.bin (4101 B), aw8697_rtp_1.bin (120000 B)
+    8:  * Register map and init/play/standby sequences from the mainline aw8697 driver
+    9:  * (LKML "Input: aw8697 - Add Awinic AW8697 haptics driver", v3, 2026-10-13), which itself is
+   10:  * based on aw86927: ID 0x00 (0x97; soft reset 0xaa), SYSINT 0x02, SYSINTM 0x03, SYSCTRL 0x04,
+   11:  * GO 0x05, WAVSEQ1/2 0x07/0x08, WAVLOOP1 0x0f, DBGCTRL 0x20, BASEADDRH/L 0x21/0x22,
+   12:  * PWMPRC 0x2d, PWMDBG 0x2e, BSTDBG1..3 0x31..0x33, ANADBG 0x35, DATDBG 0x39, PRLVL 0x3e,
+   13:  * RAMADDRH/L 0x40/0x41, RAMDATA 0x42, GLBSTATE 0x46, BSTAUTO 0x47, ADCTEST 0x66,
+   14:  * RSPARE 0x5d.
+   15:  *
+   16:  * Boot-arg aw_haptic=1 starts it. /dev/onyx-haptic: write one byte (0 stops, 1..128 sets the RAM
+   17:  * loop gain). iOS's actuator HAL contract (K90 /dev/annibale-haptic, 48 kHz samples) is stage 2.
+   18:  */
+   19: #include <kern/clock.h>
+   20: #include <kern/locks.h>
+   21: #include <kern/sched_prim.h>
+   22: #include <kern/thread.h>
+   23: #include <libkern/libkern.h>
+   24: #include <mach/mach_types.h>
+   25: extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+   26: #include <sys/annibale_audio.h>
+   27: #include <pexpert/pexpert.h>
+   28: #include <miscfs/devfs/devfs.h>
+   29: #include <sys/conf.h>
+   30: #include <sys/systm.h>
+   31: #include <sys/uio.h>
+   32: 
+   33: #define AW_ADDR             0x5a
+   34: #define AW_REG_ID           0x00
+   35: #define AW_ID_SOFTRST       0xaa
+   36: #define AW_CHIPID           0x97
+   37: #define AW_REG_SYSINT       0x02
+   38: #define AW_REG_SYSINTM      0x03
+   39: #define AW_REG_SYSCTRL      0x04
+   40: #define AW_REG_GO           0x05
+   41: #define AW_REG_WAVSEQ1      0x07
+   42: #define AW_REG_WAVSEQ2      0x08
+   43: #define AW_REG_WAVLOOP1     0x0f
+   44: #define AW_REG_DBGCTRL      0x20
+   45: #define AW_REG_BASEADDRH    0x21
+   46: #define AW_REG_BASEADDRL    0x22
+   47: #define AW_REG_PWMPRC       0x2d
+   48: #define AW_REG_PWMDBG       0x2e
+   49: #define AW_REG_BSTDBG1      0x31
+   50: #define AW_REG_BSTDBG2      0x32
+   51: #define AW_REG_BSTDBG3      0x33
+   52: #define AW_REG_ANADBG       0x35
+   53: #define AW_REG_DATDBG       0x39
+   54: #define AW_REG_PRLVL        0x3e
+   55: #define AW_REG_RAMADDRH     0x40
+   56: #define AW_REG_RAMADDRL     0x41
+   57: #define AW_REG_RAMDATA      0x42
+   58: #define AW_REG_GLBSTATE     0x46
+   59: #define AW_REG_BSTAUTO      0x47
+   60: #define AW_REG_ADCTEST      0x66
+  250: 	return ok;
+  251: }
+  252: 
+  253: static bool
+  254: aw_write_reg(uint8_t reg, uint8_t value)
+  255: {
+  256: 	return aw_write_regs(reg, &value, 1);
+  257: }
+  258: 
+  259: static bool
+  260: aw_update_bits(uint8_t reg, uint8_t mask, uint8_t value)
+  261: {
+  262: 	uint8_t old = 0;
+  263: 
+  264: 	if (!aw_read_reg(reg, &old)) {
+  265: 		return false;
+  266: 	}
+  267: 	return aw_write_reg(reg, (uint8_t)((old & ~mask) | (value & mask)));
+  268: }
+  269: 
+  270: static void
+  271: aw_gpio_init(void)
+  272: {
+  273: 	/* SDA/SCL as open-drain GPIO with pull-up; reset GPIO38 as output, low. */
+  274: 	const unsigned pins[2] = { AW_GPIO_SDA, AW_GPIO_SCL };
+  275: 
+  276: 	for (unsigned i = 0; i < 2; i++) {
+  277: 		uint32_t cfg = aw_rd(pins[i], 0);
+  278: 
+  279: 		aw_cfg[i] = cfg;
+  280: 		aw_wr(pins[i], 0, (cfg & ~AW_TLMM_FUNC_MASK) | 0x3u | AW_TLMM_OUTPUT);
+  281: 		aw_io[i] = aw_rd(pins[i], 4);
+  282: 		aw_wr(pins[i], 4, 0x2u);
+  283: 	}
+  284: 	{
+  285: 		uint32_t cfg = aw_rd(AW_GPIO_RESET, 0);
+  286: 
+  287: 		aw_wr(AW_GPIO_RESET, 0, (cfg & ~AW_TLMM_FUNC_MASK) | 0x3u | AW_TLMM_OUTPUT);
+  288: 	}
+  289: 	printf("aw8697: tlmm before reset sda12 cfg=%#x io=%#x scl13 cfg=%#x io=%#x "
+  290: 	    "reset38 cfg=%#x io=%#x\n",
+  291: 	    aw_rd(AW_GPIO_SDA, 0), aw_rd(AW_GPIO_SDA, 4),
+  292: 	    aw_rd(AW_GPIO_SCL, 0), aw_rd(AW_GPIO_SCL, 4),
+  293: 	    aw_rd(AW_GPIO_RESET, 0), aw_rd(AW_GPIO_RESET, 4));
+  294: 	/* DTS: pinctrl-0 0x709 awinic_reset_reset = output-low, pinctrl-1 0x70a
+  295: 	 * awinic_reset_active = output-high. Assert low, then release to high. */
+  296: 	aw_wr(AW_GPIO_RESET, 4, 0x0u);           /* assert reset (low) */
+  297: 	delay_for_interval(8000, NSEC_PER_USEC);
+  298: 	aw_wr(AW_GPIO_RESET, 4, 0x2u);           /* release reset (high) */
+  299: 	delay_for_interval(1500, NSEC_PER_USEC);
+  300: 	printf("aw8697: tlmm after reset (low 8000us, high 1500us) "
+  301: 	    "sda12_in=%u scl13_in=%u reset38 cfg=%#x io=%#x\n",
+  302: 	    (unsigned)(aw_rd(AW_GPIO_SDA, 4) & 1u), (unsigned)(aw_rd(AW_GPIO_SCL, 4) & 1u),
+  303: 	    aw_rd(AW_GPIO_RESET, 0), aw_rd(AW_GPIO_RESET, 4));
+  304: }
+  305: 
+  306: static bool
+  307: aw_hw_init(void)
+  308: {
+  309: 	static const uint8_t bst[3] = { 0x30, 0xeb, 0xd4 };
+  310: 
+  311: 	if (!aw_update_bits(AW_REG_PWMDBG, 0x60, 0x40)) return false;   /* [6:5] = 2: 24 kHz */
+  312: 	if (!aw_update_bits(AW_REG_PWMPRC, 0x80, 0x00)) return false;
+  313: 	if (!aw_update_bits(AW_REG_PRLVL, 0x80, 0x00)) return false;
+  314: 	if (!aw_update_bits(AW_REG_ADCTEST, 0x40, 0x40)) return false;  /* VBAT_HW */
+  315: 	if (!aw_write_regs(AW_REG_BSTDBG1, bst, sizeof(bst))) return false;
+  316: 	if (!aw_update_bits(AW_REG_ANADBG, 0x0c, 0x0c)) return false;   /* [3:2] = 3 */
+  317: 	if (!aw_write_reg(AW_REG_RSPARE, 0x68)) return false;
+  318: 	if (!aw_update_bits(AW_REG_BSTAUTO, 0x04, 0x00)) return false;
+  319: 	return true;
+  320: }
+  321: 
+  322: /* 128-point full-cycle sine (0..254) in the format the RAM loop plays. */
+  323: static void
+  324: aw_waveform(uint8_t wave[128])
+  325: {
+  326: 	static const int16_t sin_q[33] = {
+  327: 		0, 12, 25, 37, 49, 60, 71, 81, 90, 98, 106, 112, 117, 121, 124, 126,
+  328: 		127, 126, 124, 121, 117, 112, 106, 98, 90, 81, 71, 60, 49, 37, 25, 12, 0
+  329: 	};
+  330: 
+  331: 	for (unsigned i = 0; i < 128; i++) {
+  332: 		int v = i <= 32 ? sin_q[i] : i <= 64 ? sin_q[64 - i] :
+  333: 		    i <= 96 ? -sin_q[i - 64] : -sin_q[128 - i];
+  334: 
+  335: 		wave[i] = (uint8_t)(127 + v);
+  336: 	}
+  337: }
+  338: 
+  339: static bool
+  340: aw_ram_init(void)
+  440: 		(void)uiomove(&c, 1, uio);
+  441: 	}
+  442: 	return 0;
+  443: }
+  444: 
+  445: static int
+  446: aw_write(dev_t dev, struct uio *uio, __unused int ioflag)
+  447: {
+  448: 	uint8_t cmd = 0;
+  449: 
+  450: 	if (minor(dev) != 1) {
+  451: 		return aw_pcm_write(uio);
+  452: 	}
+  453: 	if (uio_resid(uio) < 1) {
+  454: 		return 0;
+  455: 	}
+  456: 	if (uiomove((caddr_t)&cmd, 1, uio) != 0) {
+  457: 		return EIO;
+  458: 	}
+  459: 	if (cmd == 0) {
+  460: 		aw_stop();
+  461: 		aw_gain = 0;
+  462: 		aw_playing = false;
+  463: 	} else {
+  464: 		aw_play(cmd);
+  465: 		aw_playing = true;
+  466: 		aw_last_gain = cmd;
+  467: 	}
+  468: 	printf("aw8697: /dev/onyx-haptic %s (gain=%u)\n", cmd ? "play" : "stop", aw_gain);
+  469: 	return 0;
+  470: }
+  471: 
+  472: static void
+  473: aw_serve_tick(void)
+  474: {
+  475: 	uint32_t peak = __atomic_exchange_n(&aw_stream_peak, 0, __ATOMIC_RELAXED);
+  476: 	uint32_t frames = __atomic_exchange_n(&aw_stream_frames, 0, __ATOMIC_RELAXED);
+  477: 	uint64_t last = __atomic_load_n(&aw_stream_last, __ATOMIC_RELAXED);
+  478: 	uint64_t idle_ns = UINT64_MAX;
+  479: 	uint32_t gain;
+  480: 
+  481: 	if (last != 0) {
+  482: 		absolutetime_to_nanoseconds(mach_absolute_time() - last, &idle_ns);
+  483: 	}
+  484: 	gain = peak >> 8;
+  485: 	if (gain > 0x80) {
+  486: 		gain = 0x80;
+  487: 	}
+  488: 	if (frames > 0 && gain >= 1 && idle_ns < 60 * NSEC_PER_MSEC) {
+  489: 		if (!aw_playing) {
+  490: 			aw_play((uint8_t)gain);
+  491: 			aw_playing = true;
+  492: 			aw_last_gain = gain;
+  493: 			printf("aw8697: stream play gain=%u\n", gain);
+  494: 		} else if (gain != aw_last_gain) {
+  495: 			(void)aw_write_reg(AW_REG_DATDBG, (uint8_t)gain);
+  496: 			aw_last_gain = gain;
+  497: 		}
+  498: 	} else if (aw_playing && idle_ns >= 60 * NSEC_PER_MSEC) {
+  499: 		aw_stop();
+  500: 		aw_playing = false;
+  501: 		aw_last_gain = 0;
+  502: 		printf("aw8697: stream stop\n");
+  503: 	}
+  504: }
+  505: 
+  506: static int
+  507: aw_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+  508: {
+  509: 	return 0;
+  510: }
+  511: 
+  512: static const struct cdevsw aw_cdevsw = {
+  513: 	.d_open = aw_open, .d_close = aw_open, .d_read = eno_rdwrt, .d_write = aw_write,
+  514: 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+  515: 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+  516: };
+  517: 
+  518: static void
+  519: aw8697_thread(__unused void *parameter, __unused wait_result_t result)
+  520: {
+  521: 	uint8_t id = 0;
+  522: 
+  523: 	aw_tlmm = ml_io_map(AW_TLMM_BASE, 0x100000);
+  524: 	if (aw_tlmm == 0) {
+  525: 		printf("aw8697: tlmm map failed\n");
+  526: 		return;
+  527: 	}
+  528: 	aw_gpio_init();
+  529: 	if (!aw_read_reg(AW_REG_ID, &id)) {
+  530: 		printf("aw8697: no ACK at 0x%02x on GPIO%u/%u\n", AW_ADDR, AW_GPIO_SDA, AW_GPIO_SCL);
+  531: 		return;
+  532: 	}
+  533: 	printf("aw8697: chip id %#x (expect %#x)\n", id, AW_CHIPID);
+  534: 	if (id != AW_CHIPID) {
+  535: 		return;
+  536: 	}
+  537: 	(void)aw_write_reg(AW_REG_ID, AW_ID_SOFTRST);
+  538: 	delay_for_interval(3000, NSEC_PER_USEC);
+  539: 	(void)aw_read_reg(AW_REG_ID, &id);
+  540: 	(void)aw_update_bits(AW_REG_DBGCTRL, 0x04, 0x04);
