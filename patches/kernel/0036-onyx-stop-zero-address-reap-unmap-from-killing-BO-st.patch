@@ -1,0 +1,85 @@
+From b2fd8d6f9e50157321676f768d530472aefb4fd8 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Tue, 29 Dec 2026 08:12:31 +0800
+Subject: [PATCH 36/36] onyx: stop zero-address reap unmap from killing BO
+ state, expose NO_RANGE reason
+
+---
+ xnu/files/bsd/dev/adreno8/adreno8_bo.c       | 25 ++++++++++++++++++++
+ xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc |  2 +-
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_bo.c b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+index 1248ca2..e1820eb 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_bo.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+@@ -192,6 +192,11 @@ bo_say_no_range(uint64_t size, bool final, uint32_t pending_fence)
+ 	    "the longest %llu KB; %u more refused since the last line; %s NO_RANGE span %llu KB reclaim fence %u\n",
+ 	    size >> 10, bo_held_count, bo_held_bytes >> 20, free_bytes >> 20, runs, longest >> 10, unsaid[final],
+ 	    final ? "after reclaim" : "reserve", (size + SMMU_GRANULE) >> 10, pending_fence);
++	annibale_gpu_diag21("NO_RANGE %s size=%lluKB hold=%lluMB free=%lluMB runs=%u longest=%lluKB span=%lluKB fence=%u more=%u",
++	    final ? "after-reclaim" : "reserve", (unsigned long long)(size >> 10),
++	    (unsigned long long)(bo_held_bytes >> 20), (unsigned long long)(free_bytes >> 20), runs,
++	    (unsigned long long)(longest >> 10), (unsigned long long)((size + SMMU_GRANULE) >> 10),
++	    pending_fence, unsaid[final]);
+ 	said_at[final] = now;
+ 	unsaid[final] = 0;
+ }
+@@ -404,6 +409,12 @@ adreno8_bo_reserve_at(uint64_t want, uint64_t size, uint32_t *refusal)
+ 		return 0;
+ 	}
+ 	if (!size || !bo_range(want, size)) {
++		static uint32_t bad_range_logs;
++		if (bad_range_logs++ < 8) {
++			annibale_gpu_diag21("reserve-at NO_RANGE why=range want=%#llx size=%llu",
++			    (unsigned long long)want, (unsigned long long)size);
++		}
++		bo_say_no_range(size, false, 0);
+ 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
+ 		return 0;
+ 	}
+@@ -442,6 +453,9 @@ adreno8_bo_reserve_at(uint64_t want, uint64_t size, uint32_t *refusal)
+ 				if (conflict_logs++ < 8) {
+ 					printf("[A8-BO] reserve-at conflict want=%#llx size=%llu va=%#llx pte=%#llx\n",
+ 					    want, size, a, e != NULL ? *e : 0ULL);
++					annibale_gpu_diag21("reserve-at NO_RANGE why=conflict want=%#llx size=%llu va=%#llx pte=%#llx",
++					    (unsigned long long)want, (unsigned long long)size, (unsigned long long)a,
++					    e != NULL ? (unsigned long long)*e : 0ULL);
+ 				}
+ 				bo_say_no_range(size, false, 0);
+ 				*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
+@@ -554,7 +568,18 @@ unmap_note(uint64_t began, uint64_t ended)
+ bool
+ adreno8_bo_unmap(uint64_t address, uint64_t size)
+ {
++	static uint32_t zero_unmap_logs;
++
+ 	if (!adreno8_bo_ready()) return false;
++	/* A refused bo map leaves address=0; there is nothing mapped to release.
++	 * Treating zero as a no-op prevents a bookkeeping miss from escalating into
++	 * bo_fail("unmap range") and permanently stopping all BO submissions. */
++	if (address == 0) {
++		if (zero_unmap_logs++ < 8) {
++			annibale_gpu_diag21("unmap skipped addr=0 size=%llu", (unsigned long long)size);
++		}
++		return true;
++	}
+ 	if (!bo_range(address, size)) return bo_fail("unmap range");
+ 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
+ 		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, address + at);
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+index ed90e3c..9c7fa90 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -158,7 +158,7 @@ AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
+ 		if (left->surface == NULL && left->pooled &&
+ 		    keep(left->memory, left->address, left->size, left->flags, garbage)) {
+ 			left->memory = NULL;
+-		} else if (!gpuReleaseMapping(left->address, left->size)) {
++		} else if (left->address != 0 && !gpuReleaseMapping(left->address, left->size)) {
+ 			i++;
+ 			continue;
+ 		}
+-- 
+2.50.1 (Apple Git-155)
+

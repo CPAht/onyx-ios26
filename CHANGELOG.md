@@ -9,7 +9,39 @@
 
 ## 2. 版本
 
-### v0.3.0-diag17（2026-12-28，**未验证**）
+### v0.3.1-diag35 / diag36g（2026-12-29，**已验证 PASS**）
+
+**改动**（内核 `b2fd8d6`，[补丁 `0036`](patches/kernel/0036-onyx-stop-zero-address-reap-unmap-from-killing-BO-st.patch)）
+
+- `AnnibaleGPUMemory.inc` `reap()` 跳过 `address=0`；`adreno8_bo_unmap(0)` no-op（不再 `bo_fail("unmap range")`）；
+- `NO_RANGE` 细因写入 USBCDC（`why=range|conflict`、`hold/free/runs/longest/span`）；未改分配策略与 TLB 策略。
+
+**产物**
+
+| 产物 | sha256 |
+|---|---|
+| `mach.development.onyx-diag35` | `fcc255017da0f324d86d0310d8987332ceff25774078de3f4968866fcb3b6844` |
+| `boot-ios26-onyx-diag35.r54.img` | `5e71f7c6cf58aff552f2d311ba79bd21109bb06e0b16f0dad9277943e3375bab` |
+
+**判据**：`check_capture.py` PASS，`BO_FAIL=0`、`wrc=0`（83 次，diag36g 77 次）、`diag18 A825 TRUTH=3`、`Overlay didFinishFirstBoot=1`；`NO_RANGE why=conflict want=0x1bf9f0000`（`free=11877MB`），证伪碎片耗尽。
+**合并臂**：diag36 / 36a–36e 0 字节，diag36g（原 cmdline + NUL 后追加不可见 token）PASS；0 字节归因 `sensors_onyx=1` / `mesa_onyx=1` / `modem=1`，未验收。详见 [GPU 修复与合并测试](docs/progress/2026-12-29-gpu-fix-api-github-merged-test.md)。
+
+### v0.3.1-diag26 / diag31–diag34（2026-12-29，**GPU PASS / B3 未验收**）
+
+- diag26 SMMU `fsr=0x8` 竞态单独复跑 PASS，未归因，不改 TLB 策略；
+- B3 AW8697 probe 日志移至 USB CDC 后，diag32 抓到 `addr_w addr=0x5a reg=00 byte=0xb4` NACK；修 `aw_line()` 开漏 IO bit、GPIO38 复位极性、`aw_bus_delay()` 2→5 µs（[补丁 `0034`/`0035`](patches/README.md)），diag33/34 仍 NACK；Android 只读证实 `awinic_haptic 5-005a` 正常。详见 [B3 分步诊断](docs/progress/2026-12-29-b3-step-diagnosis-and-diag26-rerun.md)。
+
+### v0.3.0-diag27–diag30（2026-12-29，**GPU PASS / B2、B3 未验收**）
+
+- `adreno8_tlbiva=0` A/B 消除 SMMU 写权限故障并转出 `unmap range` BO 故障；diag29/30 GPU 判据 PASS；B2/B3 未取得有效运行态日志。详见 [diag27 A/B 与外设批上机](docs/progress/2026-12-29-gpu-ab-and-b2-b3-ondevice.md)。
+
+### v0.3.0-diag18–diag26 与 K90 路线外设（2026-12-28～29，**离线落地 / 部分上机**）
+
+- GPU 故障遥测、USBCDC SXNU1 控制通道、自动重启（[补丁 `0024`](patches/kernel/0024-onyx-diag18-25-gpu-truth-fault-chain-usb-control-auto-reboot.patch)、[`0025`](patches/usbcdc/0025-onyx-diag23-25-usbcdc-shell-reboot-pump.patch)）；
+- K90 v0.3.9 全源码逆向与 B1–B8 离线移植：[`0026`](patches/README.md)–`0035` 覆盖 B2 背光/手电、B3 AW8697、B4 传感器岛、B5 指纹 ABI/TA、B6 BT UART、B7 基带 PAS；B8 相机寄存器真值见 [`docs/analysis/2026-12-28-b8-camera-register-truth.md`](docs/analysis/2026-12-28-b8-camera-register-truth.md)；
+- 外部 API 只读分析与 GitHub GPU 调研结论见 `docs/external-api/`。
+
+### v0.3.0-diag17（2026-12-28，**已由 diag19/20-a/diag35 等后续轮次验证**）
 
 **改动**
 

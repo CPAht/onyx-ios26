@@ -14,22 +14,21 @@
 
 </div>
 
-> **这一版还不是能日常用的系统。** 目前能做到：真机从 Android fastboot 临时引导进 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报；**第三方 App 可用性、持久启动、无线、音频、基带、相机、传感器仍未移植或未验收**。所有真机验证都是 **RAM-only `fastboot boot`**，不写分区，断电即回 Android。
+> **这一版还不是能日常用的系统。** 目前能做到：真机从 Android fastboot 临时引导进 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报；**第三方 App 可用性、持久启动、无线、音频、基带、相机、传感器仍未验收**。所有真机验证都是 **RAM-only `fastboot boot`**，不写分区，断电即回 Android。
 
-## 1. 现状
+## 1. 现状（2026-12-29）
 
-截至 2026-12-28，`diag19`、`diag20-a` 连续两轮真机通过 Metal 关键判据，但 `diag20-b`、`diag21-a` 又复现 GPU 停止，确认这是**时序竞态**而非确定性缺陷；第一现场已收敛到 `napSubmit` 返回 `fence=0` → `GPU_REPORT why=the ring is full` → `RECOVER_ABORT stage=hwsched_start fault_bits=0x1`（详见 [`docs/progress/2026-12-28-diag19-diag20-metal-unblocked.md`](docs/progress/2026-12-28-diag19-diag20-metal-unblocked.md) 与 [`docs/progress/2026-12-28-diag20b-diag21-fault-chain.md`](docs/progress/2026-12-28-diag20b-diag21-fault-chain.md)）：
+主线已按 **K90 v0.3.9 全源码逆向 / GP GPU 路线**推进，GPU 致命故障链 `unmap range` 已定位并修复，BootUI / Metal 判据连续通过：
 
-- **BootUI 已真正退出**：`diag19` / `diag20` 均出现 `removeOverlayWithAnimationSettings`、`didFinishFirstBoot`、`shell launched (SpringBoard.243)`，之后 `[TouchEvents]` 与 `tl: split` 持续输出；此前把 `Sustaining the boot overlay` 当成「覆盖层不退出」属误读，它只是 SpringBoard 切换期的瞬时保持计数。
-- **Metal 纹理链路在干净轮次全通**：`diag19` / `diag20-a` 中 `IoKitError`、`Failed to allocate`、`Failed to allocate MTLTexture`、`compute bindless pool`、`A8-SNAP wait_timeout`、`GPU has stopped`、`BO_ALLOC not-ready` **全部为 0**，`wrc=0` 分别 69 / 81 次，无 SMMU fault、无 `DRAW-SKIP`。失败轮次（`diag20-b` / `diag21-a`）则出现 109/38 次 IoKitError 与 639/30 次分配失败。
-- **825 四项真值由 XNU MMIO 上电读回闭环**：`VA_START/VA_SIZE`、`GMEM 0x260000 / base 0x04000000`、`UCHE_TRAP_BASE 0x1fffffffff000`、`HIGHEST_BANK_BIT=16`、`UBWC_MODE=5 / SWIZZLE=6 / MACROTILE=1`，与 Android 侧 KGSL UAPI 实测及 Mesa `a8xx_825` 一致。
-- **根因链已走完五段**：GPU RSC 基址野地址 → GMU 固件别名与 speed bin → A8XX 纹理/采样描述符布局 → LRZ base 寄存器 → 内核 16KB 页与用户态 4KB BO 对齐冲突。每一段都有可复现的日志证据与源码依据。
-- **`diag17` 的批量修复**：把 `backend-xnu-adreno` 全路径的 BO 尺寸/IOVA 对齐从硬编码 4 KB 换成运行时内核页（onyx 为 16 KB），并移除 `DRAW-SKIP` 调试门（此前每个 command buffer 只画第一条 draw）。`diag18` 补齐 `annibale_gpu_parameter(0x0e/0x0f)` 与 MMIO 读回；`diag19` 增加恢复阶段诊断；`diag20` 将 BO 健康检查拆成 5 个精确失败谓词；`diag21` 增加 C 侧 IOLog 诊断桥并抓到 `SUBMIT FENCE0 → RECOVER_ABORT stage=hwsched_start`；`diag22` 进一步把 `context_fail what=` 与 `hwsched_start` 具体失败分支改成 IOLog（已构建，待上机）。
-- **K90 v0.3.9 全量逆向**：[`docs/analysis/2026-12-28-k90-v039-codebase-review.md`](docs/analysis/2026-12-28-k90-v039-codebase-review.md) 逐目录拆了 K90 的六个仓库，给出「能直接用 / 改硬件真值后用 / 不能直接用」三档移植矩阵，后续按这张表批量推进。
-- **验证闭环**：`tools/capture_boot.py` 一条命令完成 `adb reboot bootloader` → `fastboot boot` → 抓 USBCDC 内核日志；`tools/check_capture.py` 自动给出 PASS/FAIL 与逐项计数。
-- **iOS 下 USBCDC 控制通道（diag23，待上机）**：`qcom-usb-control=1` 启用 SXNU1 控制通道，`tools/sxnu_control.py` 支持 `STATUS` / `SHELL <cmd>`（写入 `kern.annibale.cmd` 交给 rootfs 中已在运行的 `annsh` 执行）/ `REBOOT`（`halt_all_cpus(TRUE)` 返回 loader）。详见 [`docs/progress/2026-12-28-diag23-usb-control-shell.md`](docs/progress/2026-12-28-diag23-usb-control-shell.md)。
+- **GPU 零地址解映射致命链已切断**：`AnnibaleGPUMemory.inc` 的 `reap()` 把未映射 buffer 的 `address=0` 送入 `gpuReleaseMapping()`，经 `adreno8_bo_unmap()` 升级为 `bo_fail("unmap range")`，永久关闭 BO 准入。现加零地址守卫并让 `NO_RANGE` 细因 USBCDC 可见（内核 [补丁 `0036`](patches/kernel/0036-onyx-stop-zero-address-reap-unmap-from-killing-BO-st.patch)）；未改分配器与 TLB 策略。详见 [`docs/analysis/2026-12-29-gpu-unmap-range-rootcause.md`](docs/analysis/2026-12-29-gpu-unmap-range-rootcause.md)。
+- **`diag35` / `diag36g` 真机 PASS**：`check_capture.py` 零容忍项全 0、`wrc=0`（83 / 77 次）、`diag18 A825 TRUTH`、`Overlay didFinishFirstBoot=1`、`TouchEvents` 持续上报；唯一次 `NO_RANGE why=conflict`（PTE 冲突）且 `free=11877MB`，证伪「IOVA 碎片耗尽」。
+- **偶发 SMMU `fsr=0x8` 竞态未归因**：`diag26` 单独复跑 PASS，与 `unmap range`（`fault_bits=0`）是不同故障链，暂不猜测性改 TLB 策略。
+- **K90 路线外设已离线落地 11 个内核提交**：`0026`–`0035` 覆盖 B2 背光/手电真值、B3 AW8697、B4 传感器岛、B5 短焦指纹 ABI 与 TA 取证、B6 BT UART GPIO40–43、B7 基带 PAS 区；但 **B2/B3 无有效运行态验收**（AW8697 仍 `addr_w 0xb4` NACK，Android 侧 `5-005a` 正常），B4/B5/B7 的合并开关臂 `diag36` 系列 0 字节、未通过，已排除 cmdline 长度与打包因素，归因到 `sensors_onyx=1` / `mesa_onyx=1` / `modem=1` 开关本身。详见 [`docs/progress/2026-12-29-gpu-fix-api-github-merged-test.md`](docs/progress/2026-12-29-gpu-fix-api-github-merged-test.md)。
+- **取证与外脑闭环**：外部 API `gpt-6.1-sol` 只读分析 + GitHub 同思路项目调研（`iola1999/hackios-redmi-k90-annibale` G33 RCA、`Shad0w23333/Adreno830` `sync_after_map`、drm/msm TLB ops），全部落盘于 `docs/external-api/`；具体修改均由本地完成。
+- **历史根因链（2026-12-28）**：GPU RSC 基址野地址 → GMU 固件别名与 speed bin → A8XX 纹理/采样描述符布局 → LRZ base 寄存器 → 内核 16 KB 页与用户态 4 KB BO 对齐冲突（`diag17` 批量修复）；`diag18`–`diag23` 的故障链与控制通道见 [`docs/README.md`](docs/README.md)。
+- **验证闭环**：`tools/capture_boot.py` / `tools/check_capture.py`、`tools/sxnu_control.py`（USBCDC SXNU1 `STATUS`/`SHELL`/`REBOOT`）与 `tools/external_api_analyze.py`（只读外脑分析）。
 
-一句话：**系统主屏与 Metal 已在部分轮次跑通，当前主线是定位并修掉 GPU 停止竞态，然后再做 App 实测与其余硬件驱动；iOS 侧的类 adb 控制通道已在 diag23 中实现，待上机验证。**
+一句话：**GPU 零地址解映射致命链已修并在 `diag35`/`diag36g` 两轮上机 PASS；当前主线是 B2/B3 供电与 I²C 现场取证，以及把 B4/B5/B7 开关逐项单变量解耦后再做合并验收。**
 
 ## 2. 支持状态
 
@@ -51,21 +50,22 @@
 | 状态 | 项目 | 说明 |
 | :---: | --- | --- |
 | 🟡 | 显示输出 | 面板点亮、桌面可见、120 Hz 面板模式；BootUI 覆盖层在 `diag19`/`diag20` 已正常 dismiss |
-| 🟡 | GPU（Adreno 825） | 干净轮次 `wrc=0`、纹理分配与 IoKitError 均为 0；`diag20-b`/`diag21-a` 复现 GPU 停止竞态，第一现场为 `napSubmit fence=0 → GPU_REPORT the ring is full → RECOVER_ABORT hwsched_start`，`diag22` 待上机锁定具体 `context_fail what` |
-| 🟡 | 触摸 | `[TouchEvents]` 与 `tl: split` 在 `diag19`/`diag20` 持续输出；多点、手势、长按落盘未验收 |
-| ❌ | 亮度 / 原彩 / 手电 | 未移植 |
-| ❌ | 声音与触感 | 未移植 |
+| 🟡 | GPU（Adreno 825） | K90 GP 路零地址解映射修复后 `diag35`/`diag36g` PASS（`BO_FAIL=0`、`wrc=0`、BootUI 首启完成）；偶发 SMMU `fsr=0x8` 未归因，`NO_RANGE why=conflict` 非耗尽 |
+| 🟡 | 触摸 | `[TouchEvents]` 与 `tl: split` 持续输出；多点、手势、长按落盘未验收 |
+| 🟡 | 亮度 / 手电 | B2 背光量程（`0x0f`–`0x3fff`，init `0x4cc`）与手电 300 mA/5 mA 真值已入补丁；`dcs:` 0 条，未取得运行态验收 |
+| 🟡 | 声音与触感 | B3 AW8697 驱动与 48 kHz 流契约已落地；iOS 侧 `addr_w 0xb4` NACK（Android `5-005a` 正常），待供电/波形取证 |
 
 ### 网络、通信与外设
 
 | 状态 | 项目 | 说明 |
 | :---: | --- | --- |
-| ❌ | Wi-Fi（WCN7750） | 未移植；需要先从原厂固件取板级参数 |
-| ❌ | 蓝牙 | 未移植 |
-| ❌ | 蜂窝 / 基带 | 未移植 |
-| ❌ | 相机 / 视频编解码 | 未移植 |
-| ❌ | 传感器（IMU / ALS / 接近） | 未移植 |
-| 🟡 | USB | USBCDC 调试串口可用（`qcom-usb-debug=1`），日志实时回读；`usbmux` 与原生 USB 设备模式未做 |
+| ❌ | Wi-Fi（WCN7750） | 未移植；`ath12k` 不支持 WCN7750，需另取板级/固件方案 |
+| 🟡 | 蓝牙 | B6 UART 引脚真值 GPIO40–43（K90 为 24–27）已入补丁，未验收 |
+| 🟡 | 蜂窝 / 基带 | B7 PAS 内存区与只读调查模式已入补丁；`modem=1` 臂 0 字节，未验收 |
+| 🟡 | 相机 | B8 QTI Chromatix/sensormodule 寄存器真值已取证，驱动未移植 |
+| 🟡 | 传感器（IMU / ALS / 接近） | B4 四芯片驱动 `annibale_sensors_onyx.c` 已编译落地；`sensors_onyx=1` 臂 0 字节，未验收 |
+| 🟡 | 指纹（短焦） | B5 `/dev/annibale-fp` ABI 对齐上游官方头、QTEE UID 122 / `gfonyx` 取证完成；`mesa_onyx=1` 臂 0 字节，未验收 |
+| 🟡 | USB | USBCDC 调试串口与 SXNU1 控制通道可用（`qcom-usb-debug=1` / `qcom-usb-control=1`）；`usbmux` 与原生 USB 设备模式未做 |
 
 ## 3. 在别人的手机上复现
 
@@ -104,7 +104,7 @@
 
 - **文档入口**：[docs/README.md](docs/README.md)，集中索引进度、待办、路线图、架构与专题分析。
 - **`tools/`**：`repack_boot.py`（重打 boot 镜像）、`capture_boot.py`（自动刷机抓日志）、`apfs_inject.py`（把新的 dylib 原位注入 APFS 系统卷）、`build-nativemetal.sh`（构建 Metal 驱动）、`survey/`（从 Android 侧采集硬件真值）。
-- **`patches/`**：内核与 UEFI 补丁。`patches/legacy-uefi/` 是早期 RAM-only 阶段的 UEFI/内核补丁，`patches/kernel/` 是当前 `onyx-port` 相对 K90 基线的 23 个提交导出的补丁序列。
+- **`patches/`**：内核与 UEFI 补丁。`patches/legacy-uefi/` 是早期 RAM-only 阶段的 UEFI/内核补丁，`patches/kernel/` 是当前 `onyx-port` 相对 K90 基线的 36 个提交/差异（`0001`–`0036`，含 2026-12-29 的 B2–B7 与 GPU 修复 `0026`–`0036`），`patches/usbcdc/` 为 USBCDC 控制通道补丁。
 
 | 仓库 / 上游 | 内容 | 分支 |
 |---|---|---|

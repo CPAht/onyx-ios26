@@ -1,0 +1,478 @@
+From 938bed1cc8760ccbd5e29bd01a0a06c61733a12a Mon Sep 17 00:00:00 2001
+From: onyx-bringup <onyx@local>
+Date: Mon, 28 Dec 2026 20:37:35 +0800
+Subject: [PATCH 27/36] onyx: B3 stage1 AW8697 haptic driver
+ (bsd/dev/annibale/annibale_aw8697.c)
+
+---
+ xnu/files/bsd/dev/annibale/annibale_audio.c  |   1 +
+ xnu/files/bsd/dev/annibale/annibale_aw8697.c | 419 +++++++++++++++++++
+ xnu/files/bsd/sys/annibale_audio.h           |   1 +
+ xnu26/patches/04-bsd%conf%files.patch        |   1 +
+ 4 files changed, 422 insertions(+)
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_aw8697.c
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_audio.c b/xnu/files/bsd/dev/annibale/annibale_audio.c
+index 890dfa5..e96d398 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_audio.c
++++ b/xnu/files/bsd/dev/annibale/annibale_audio.c
+@@ -534,6 +534,7 @@ annibale_audio_init(void)
+ 	audio_recording_init();
+ 	annibale_virtio_sound_init();
+ 	annibale_haptic_init();
++	annibale_aw8697_init();
+ 	annibale_buttons_init();
+ 	annibale_battery_init();
+ 	annibale_usb_debug_init();        /* boot-arg qcom-usb-debug=1: USB CDC console (usbcdc/) */
+diff --git a/xnu/files/bsd/dev/annibale/annibale_aw8697.c b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+new file mode 100644
+index 0000000..7a4a1cd
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+@@ -0,0 +1,419 @@
++/*
++ * onyx (Redmi Turbo 4 Pro / POCO F7, SM8735) haptic motor: Awinic AW8697 LRA driver.
++ *
++ * Truth from the merged onyx device tree (evidence/Turbo4Pro/dtb/live-merged.dts, ~20652):
++ *   aw8697_haptic@5A on qupv3_se5_i2c: i2c@a94000 (SE5)   SDA GPIO12 / SCL GPIO13 (pinctrl 4725/4741)
++ *   reset-gpio  GPIO38 (0x26)      irq-gpio GPIO135 (0x87)       status "ok"
++ *   firmware /odm/firmware/aw8697_haptic.bin (4101 B), aw8697_rtp_1.bin (120000 B)
++ * Register map and init/play/standby sequences from the mainline aw8697 driver
++ * (LKML "Input: aw8697 - Add Awinic AW8697 haptics driver", v3, 2026-10-13), which itself is
++ * based on aw86927: ID 0x00 (0x97; soft reset 0xaa), SYSINT 0x02, SYSINTM 0x03, SYSCTRL 0x04,
++ * GO 0x05, WAVSEQ1/2 0x07/0x08, WAVLOOP1 0x0f, DBGCTRL 0x20, BASEADDRH/L 0x21/0x22,
++ * PWMPRC 0x2d, PWMDBG 0x2e, BSTDBG1..3 0x31..0x33, ANADBG 0x35, DATDBG 0x39, PRLVL 0x3e,
++ * RAMADDRH/L 0x40/0x41, RAMDATA 0x42, GLBSTATE 0x46, BSTAUTO 0x47, ADCTEST 0x66,
++ * RSPARE 0x5d.
++ *
++ * Boot-arg aw_haptic=1 starts it. /dev/onyx-haptic: write one byte (0 stops, 1..128 sets the RAM
++ * loop gain). iOS's actuator HAL contract (K90 /dev/annibale-haptic, 48 kHz samples) is stage 2.
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#include <sys/annibale_audio.h>
++#include <pexpert/pexpert.h>
++#include <miscfs/devfs/devfs.h>
++#include <sys/conf.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++
++#define AW_ADDR             0x5a
++#define AW_REG_ID           0x00
++#define AW_ID_SOFTRST       0xaa
++#define AW_CHIPID           0x97
++#define AW_REG_SYSINT       0x02
++#define AW_REG_SYSINTM      0x03
++#define AW_REG_SYSCTRL      0x04
++#define AW_REG_GO           0x05
++#define AW_REG_WAVSEQ1      0x07
++#define AW_REG_WAVSEQ2      0x08
++#define AW_REG_WAVLOOP1     0x0f
++#define AW_REG_DBGCTRL      0x20
++#define AW_REG_BASEADDRH    0x21
++#define AW_REG_BASEADDRL    0x22
++#define AW_REG_PWMPRC       0x2d
++#define AW_REG_PWMDBG       0x2e
++#define AW_REG_BSTDBG1      0x31
++#define AW_REG_BSTDBG2      0x32
++#define AW_REG_BSTDBG3      0x33
++#define AW_REG_ANADBG       0x35
++#define AW_REG_DATDBG       0x39
++#define AW_REG_PRLVL        0x3e
++#define AW_REG_RAMADDRH     0x40
++#define AW_REG_RAMADDRL     0x41
++#define AW_REG_RAMDATA      0x42
++#define AW_REG_GLBSTATE     0x46
++#define AW_REG_BSTAUTO      0x47
++#define AW_REG_ADCTEST      0x66
++#define AW_REG_RSPARE       0x5d
++
++#define AW_GPIO_SDA         12u
++#define AW_GPIO_SCL         13u
++#define AW_GPIO_RESET       38u
++#define AW_TLMM_BASE        0x0f100000UL
++
++#define AW_TLMM_FUNC_MASK   0x3cu
++#define AW_TLMM_OUTPUT      (1u << 9)
++
++static vm_offset_t aw_tlmm;
++static uint32_t aw_cfg[2], aw_io[2];
++static uint8_t aw_major = 0xff;
++static uint8_t aw_gain;
++
++static uint32_t
++aw_rd(unsigned pin, unsigned offset)
++{
++	return *(volatile uint32_t *)(aw_tlmm + pin * 0x1000u + offset);
++}
++
++static void
++aw_wr(unsigned pin, unsigned offset, uint32_t value)
++{
++	*(volatile uint32_t *)(aw_tlmm + pin * 0x1000u + offset) = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++aw_bus_delay(void)
++{
++	delay_for_interval(2, NSEC_PER_USEC);
++}
++
++/* Open-drain: drive low with OUTPUT, release with the pin as input (as annibale_battery.c does). */
++static void
++aw_line(unsigned pin, bool high)
++{
++	if ((aw_rd(pin, 0) & AW_TLMM_FUNC_MASK) != 0) {
++		aw_wr(pin, 0, (aw_rd(pin, 0) & ~AW_TLMM_FUNC_MASK));
++	}
++	aw_wr(pin, 0, high ? (aw_rd(pin, 0) & ~AW_TLMM_OUTPUT) : (aw_rd(pin, 0) | AW_TLMM_OUTPUT));
++	aw_bus_delay();
++}
++
++static bool
++aw_sclk_high(void)
++{
++	aw_line(AW_GPIO_SCL, true);
++	for (unsigned i = 0; i < 2000; i++) {
++		if (aw_rd(AW_GPIO_SCL, 4) & 1) {
++			return true;
++		}
++		aw_bus_delay();
++	}
++	return false;
++}
++
++static bool
++aw_i2c_start(void)
++{
++	aw_line(AW_GPIO_SDA, true);
++	if (!aw_sclk_high() || !(aw_rd(AW_GPIO_SDA, 4) & 1)) {
++		return false;
++	}
++	aw_line(AW_GPIO_SDA, false);
++	aw_line(AW_GPIO_SCL, false);
++	return true;
++}
++
++static void
++aw_i2c_stop(void)
++{
++	aw_line(AW_GPIO_SCL, false);
++	aw_line(AW_GPIO_SDA, false);
++	(void)aw_sclk_high();
++	aw_line(AW_GPIO_SDA, true);
++}
++
++static bool
++aw_send_byte(uint8_t value)
++{
++	for (unsigned bit = 0; bit < 8; bit++) {
++		aw_line(AW_GPIO_SDA, (value & 0x80) != 0);
++		if (!aw_sclk_high()) {
++			return false;
++		}
++		aw_line(AW_GPIO_SCL, false);
++		value <<= 1;
++	}
++	aw_line(AW_GPIO_SDA, true);
++	if (!aw_sclk_high()) {
++		return false;
++	}
++	bool ack = !(aw_rd(AW_GPIO_SDA, 4) & 1);
++	aw_line(AW_GPIO_SCL, false);
++	return ack;
++}
++
++static uint8_t
++aw_read_byte(bool ack)
++{
++	uint8_t value = 0;
++
++	aw_line(AW_GPIO_SDA, true);
++	for (unsigned bit = 0; bit < 8; bit++) {
++		if (!aw_sclk_high()) {
++			return 0;
++		}
++		value = (uint8_t)((value << 1) | (aw_rd(AW_GPIO_SDA, 4) & 1));
++		aw_line(AW_GPIO_SCL, false);
++	}
++	aw_line(AW_GPIO_SDA, !ack);
++	(void)aw_sclk_high();
++	aw_line(AW_GPIO_SCL, false);
++	aw_line(AW_GPIO_SDA, true);
++	return value;
++}
++
++static bool
++aw_read_reg(uint8_t reg, uint8_t *value)
++{
++	bool ok = aw_i2c_start() && aw_send_byte(AW_ADDR << 1) && aw_send_byte(reg) &&
++	    aw_i2c_start() && aw_send_byte((AW_ADDR << 1) | 1);
++
++	if (ok) {
++		*value = aw_read_byte(false);
++	}
++	aw_i2c_stop();
++	return ok;
++}
++
++static bool
++aw_write_regs(uint8_t reg, const uint8_t *data, size_t count)
++{
++	bool ok = aw_i2c_start() && aw_send_byte(AW_ADDR << 1) && aw_send_byte(reg);
++
++	for (size_t i = 0; ok && i < count; i++) {
++		ok = aw_send_byte(data[i]);
++	}
++	aw_i2c_stop();
++	return ok;
++}
++
++static bool
++aw_write_reg(uint8_t reg, uint8_t value)
++{
++	return aw_write_regs(reg, &value, 1);
++}
++
++static bool
++aw_update_bits(uint8_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t old = 0;
++
++	if (!aw_read_reg(reg, &old)) {
++		return false;
++	}
++	return aw_write_reg(reg, (uint8_t)((old & ~mask) | (value & mask)));
++}
++
++static void
++aw_gpio_init(void)
++{
++	/* SDA/SCL as open-drain GPIO with pull-up; reset GPIO38 as output, low. */
++	const unsigned pins[2] = { AW_GPIO_SDA, AW_GPIO_SCL };
++
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t cfg = aw_rd(pins[i], 0);
++
++		aw_cfg[i] = cfg;
++		aw_wr(pins[i], 0, (cfg & ~AW_TLMM_FUNC_MASK) | 0x3u | AW_TLMM_OUTPUT);
++		aw_io[i] = aw_rd(pins[i], 4);
++		aw_wr(pins[i], 4, 0x2u);
++	}
++	{
++		uint32_t cfg = aw_rd(AW_GPIO_RESET, 0);
++
++		aw_wr(AW_GPIO_RESET, 0, (cfg & ~AW_TLMM_FUNC_MASK) | 0x3u | AW_TLMM_OUTPUT);
++	}
++	aw_wr(AW_GPIO_RESET, 4, 0x2u);           /* high */
++	delay_for_interval(1500, NSEC_PER_USEC);
++	aw_wr(AW_GPIO_RESET, 4, 0x0u);           /* low: release? see mainline: 1 -> 0 */
++	delay_for_interval(8000, NSEC_PER_USEC);
++}
++
++static bool
++aw_hw_init(void)
++{
++	static const uint8_t bst[3] = { 0x30, 0xeb, 0xd4 };
++
++	if (!aw_update_bits(AW_REG_PWMDBG, 0x60, 0x40)) return false;   /* [6:5] = 2: 24 kHz */
++	if (!aw_update_bits(AW_REG_PWMPRC, 0x80, 0x00)) return false;
++	if (!aw_update_bits(AW_REG_PRLVL, 0x80, 0x00)) return false;
++	if (!aw_update_bits(AW_REG_ADCTEST, 0x40, 0x40)) return false;  /* VBAT_HW */
++	if (!aw_write_regs(AW_REG_BSTDBG1, bst, sizeof(bst))) return false;
++	if (!aw_update_bits(AW_REG_ANADBG, 0x0c, 0x0c)) return false;   /* [3:2] = 3 */
++	if (!aw_write_reg(AW_REG_RSPARE, 0x68)) return false;
++	if (!aw_update_bits(AW_REG_BSTAUTO, 0x04, 0x00)) return false;
++	return true;
++}
++
++/* 128-point full-cycle sine (0..254) in the format the RAM loop plays. */
++static void
++aw_waveform(uint8_t wave[128])
++{
++	static const int16_t sin_q[33] = {
++		0, 12, 25, 37, 49, 60, 71, 81, 90, 98, 106, 112, 117, 121, 124, 126,
++		127, 126, 124, 121, 117, 112, 106, 98, 90, 81, 71, 60, 49, 37, 25, 12, 0
++	};
++
++	for (unsigned i = 0; i < 128; i++) {
++		int v = i <= 32 ? sin_q[i] : i <= 64 ? sin_q[64 - i] :
++		    i <= 96 ? -sin_q[i - 64] : -sin_q[128 - i];
++
++		wave[i] = (uint8_t)(127 + v);
++	}
++}
++
++static bool
++aw_ram_init(void)
++{
++	uint8_t buf[5 + 128];
++	uint8_t wave[128];
++
++	buf[0] = 0x01;                          /* version */
++	buf[1] = 0x08;
++	buf[2] = 0x05;                          /* start 0x0805 */
++	buf[3] = 0x08;
++	buf[4] = 0x84;                          /* end 0x0884 */
++	aw_waveform(wave);
++	memcpy(buf + 5, wave, sizeof(wave));
++
++	if (!aw_update_bits(AW_REG_SYSCTRL, 0x20, 0x20)) return false;   /* RAMINIT */
++	if (!aw_write_reg(AW_REG_BASEADDRH, 0x08) || !aw_write_reg(AW_REG_BASEADDRL, 0x00)) return false;
++	if (!aw_write_reg(AW_REG_RAMADDRH, 0x08) || !aw_write_reg(AW_REG_RAMADDRL, 0x00)) return false;
++	if (!aw_write_regs(AW_REG_RAMDATA, buf, sizeof(buf))) return false;
++	return aw_update_bits(AW_REG_SYSCTRL, 0x20, 0x00);
++}
++
++static void
++aw_stop(void)
++{
++	(void)aw_write_reg(AW_REG_GO, 0x00);
++	for (unsigned i = 0; i < 100; i++) {
++		uint8_t s = 0;
++
++		if (aw_read_reg(AW_REG_GLBSTATE, &s) && (s & 0x0f) == 0) {
++			break;
++		}
++		delay_for_interval(2500, NSEC_PER_USEC);
++	}
++	(void)aw_update_bits(AW_REG_SYSCTRL, 0x01, 0x01);       /* WORK_MODE_STANDBY */
++}
++
++static void
++aw_play(uint8_t gain)
++{
++	uint8_t sysctrl = 0;
++
++	aw_stop();
++	(void)aw_write_reg(AW_REG_WAVSEQ1, 0x01);
++	(void)aw_write_reg(AW_REG_WAVSEQ2, 0x00);
++	(void)aw_update_bits(AW_REG_WAVLOOP1, 0xf0, 0xf0);      /* sequence 1 loops forever */
++	(void)aw_write_reg(AW_REG_DATDBG, gain > 0x80 ? 0x80 : gain);
++	if (aw_read_reg(AW_REG_SYSCTRL, &sysctrl)) {
++		sysctrl = (uint8_t)((sysctrl & ~(0x0cu | 0x02u | 0x01u)) | 0x02u);   /* RAM play? no: RAM=0, boost=1 */
++		(void)aw_write_reg(AW_REG_SYSCTRL, sysctrl);
++	}
++	(void)aw_update_bits(AW_REG_GO, 0x01, 0x01);
++	aw_gain = gain;
++}
++
++static int
++aw_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t cmd = 0;
++
++	(void)dev;
++	if (uio_resid(uio) < 1) {
++		return 0;
++	}
++	if (uiomove((caddr_t)&cmd, 1, uio) != 0) {
++		return EIO;
++	}
++	if (cmd == 0) {
++		aw_stop();
++		aw_gain = 0;
++	} else {
++		aw_play(cmd);
++	}
++	printf("aw8697: /dev/onyx-haptic %s (gain=%u)\n", cmd ? "play" : "stop", aw_gain);
++	return 0;
++}
++
++static int
++aw_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static const struct cdevsw aw_cdevsw = {
++	.d_open = aw_open, .d_close = aw_open, .d_read = eno_rdwrt, .d_write = aw_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++aw8697_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint8_t id = 0;
++
++	aw_tlmm = ml_io_map(AW_TLMM_BASE, 0x100000);
++	if (aw_tlmm == 0) {
++		printf("aw8697: tlmm map failed\n");
++		return;
++	}
++	aw_gpio_init();
++	if (!aw_read_reg(AW_REG_ID, &id)) {
++		printf("aw8697: no ACK at 0x%02x on GPIO%u/%u\n", AW_ADDR, AW_GPIO_SDA, AW_GPIO_SCL);
++		return;
++	}
++	printf("aw8697: chip id %#x (expect %#x)\n", id, AW_CHIPID);
++	if (id != AW_CHIPID) {
++		return;
++	}
++	(void)aw_write_reg(AW_REG_ID, AW_ID_SOFTRST);
++	delay_for_interval(3000, NSEC_PER_USEC);
++	(void)aw_read_reg(AW_REG_ID, &id);
++	(void)aw_update_bits(AW_REG_DBGCTRL, 0x04, 0x04);
++	(void)aw_write_reg(AW_REG_SYSINTM, 0xb9);
++	aw_stop();
++	if (!aw_hw_init()) {
++		printf("aw8697: hw_init failed\n");
++	}
++	if (!aw_ram_init()) {
++		printf("aw8697: ram_init failed\n");
++	}
++	aw_major = (uint8_t)cdevsw_add(-1, &aw_cdevsw);
++	if (aw_major != 0xff && devfs_make_node(makedev(aw_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "onyx-haptic") != NULL) {
++		printf("aw8697: /dev/onyx-haptic ready (write gain 1..128, 0=stop)\n");
++	} else {
++		printf("aw8697: /dev/onyx-haptic cannot be made\n");
++	}
++}
++
++void
++annibale_aw8697_init(void)
++{
++	uint32_t enabled = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("aw_haptic", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	if (kernel_thread_start(aw8697_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/xnu/files/bsd/sys/annibale_audio.h b/xnu/files/bsd/sys/annibale_audio.h
+index 76e7c1e..5da5545 100644
+--- a/xnu/files/bsd/sys/annibale_audio.h
++++ b/xnu/files/bsd/sys/annibale_audio.h
+@@ -57,6 +57,7 @@ void annibale_buttons_init(void);       /* boot-arg buttons=1: annibale's keys,
+ void annibale_reboot_probe(void);       /* Explicit LK target preparation; enabled path returns to the loader. */
+ void annibale_pon_log(void);            /* the PMK8550's power-on log, printed once at boot; boot-arg pon_log=0 skips it (annibale_pon_log.inc) */
+ void annibale_battery_init(void);       /* boot-arg battery=1: annibale's BQ27Z561 battery gauge (bsd/dev/annibale_battery.c) */
++void annibale_aw8697_init(void);        /* boot-arg aw_haptic=1: onyx AW8697 LRA haptic on SE5 I2C (bsd/dev/annibale_aw8697.c) */
+ void annibale_torch_init(void);         /* boot-arg torch_secs=N: annibale's flashlight, the PMIC's flash module (bsd/dev/annibale_torch.c) */
+ void annibale_torch_quiesce(void);      /* its light off: at the run's end and on a panic's way out */
+ bool annibale_torch_low_on(uint32_t milliamps);   /* the camera's (task L1b): the torch lit, up to the device tree's maximum */
+diff --git a/xnu26/patches/04-bsd%conf%files.patch b/xnu26/patches/04-bsd%conf%files.patch
+index a624c25..fecd837 100644
+--- a/xnu26/patches/04-bsd%conf%files.patch
++++ b/xnu26/patches/04-bsd%conf%files.patch
+@@ -54,6 +54,7 @@ index 60d8aa6..f8d3038 100644
+ +bsd/dev/mhi/mhi_pcie_wlfw.c		standard
+ +bsd/dev/mhi/mhi_boot.c		standard
+ +bsd/dev/annibale/annibale_battery.c		standard
+++bsd/dev/annibale/annibale_aw8697.c		standard
+ +bsd/dev/annibale/annibale_cpufreq.c		standard
+ +bsd/dev/annibale/annibale_buttons.c		standard
+ +bsd/dev/annibale/annibale_bt_uart.c		standard
+-- 
+2.50.1 (Apple Git-155)
+

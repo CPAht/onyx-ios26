@@ -1,0 +1,156 @@
+From c6560dd72e15f36816d86aa466871196028cb258 Mon Sep 17 00:00:00 2001
+From: onyx-bringup <onyx@local>
+Date: Mon, 28 Dec 2026 20:42:59 +0800
+Subject: [PATCH 28/36] onyx: B3 stage2 AW8697 /dev/annibale-haptic 48kHz
+ stream contract
+
+---
+ xnu/files/bsd/dev/annibale/annibale_aw8697.c | 105 ++++++++++++++++++-
+ 1 file changed, 101 insertions(+), 4 deletions(-)
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_aw8697.c b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+index 7a4a1cd..55b9945 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_aw8697.c
++++ b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+@@ -331,12 +331,66 @@ aw_play(uint8_t gain)
+ 	aw_gain = gain;
+ }
+ 
++/*
++ * /dev/annibale-haptic (minor 0) carries K90's iOS actuator contract: one channel of 48 kHz
++ * 16-bit little-endian samples (audio_plugin_actuator.inc writes up to 4096 frames per call).
++ * Each serve tick takes the peak since the last tick as the RAM loop gain; 60 ms without a
++ * non-silent sample stops the motor. /dev/onyx-haptic (minor 1) keeps the bring-up byte command.
++ */
++static uint32_t aw_stream_peak, aw_stream_frames;
++static uint64_t aw_stream_last;
++static bool aw_playing;
++static uint32_t aw_last_gain;
++
++static int
++aw_pcm_write(struct uio *uio)
++{
++	int16_t buf[256];
++
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t want = uio_resid(uio);
++		uint32_t peak = 0;
++
++		if (want > (user_ssize_t)sizeof(buf)) {
++			want = sizeof(buf);
++		}
++		want &= ~(user_ssize_t)1;
++		if (uiomove((caddr_t)buf, (int)want, uio) != 0) {
++			return EIO;
++		}
++		for (user_ssize_t i = 0; i < want / 2; i++) {
++			int v = buf[i] < 0 ? -buf[i] : buf[i];
++
++			if ((uint32_t)v > peak) {
++				peak = (uint32_t)v;
++			}
++		}
++		uint32_t cur = __atomic_load_n(&aw_stream_peak, __ATOMIC_RELAXED);
++
++		while (peak > cur && !__atomic_compare_exchange_n(&aw_stream_peak, &cur, peak, 1,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++		}
++		__atomic_add_fetch(&aw_stream_frames, (uint32_t)(want / 2), __ATOMIC_RELAXED);
++		if (peak >= 24) {
++			__atomic_store_n(&aw_stream_last, mach_absolute_time(), __ATOMIC_RELAXED);
++		}
++	}
++	if (uio_resid(uio) == 1) {
++		char c = 0;
++
++		(void)uiomove(&c, 1, uio);
++	}
++	return 0;
++}
++
+ static int
+ aw_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+ 	uint8_t cmd = 0;
+ 
+-	(void)dev;
++	if (minor(dev) != 1) {
++		return aw_pcm_write(uio);
++	}
+ 	if (uio_resid(uio) < 1) {
+ 		return 0;
+ 	}
+@@ -346,13 +400,50 @@ aw_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (cmd == 0) {
+ 		aw_stop();
+ 		aw_gain = 0;
++		aw_playing = false;
+ 	} else {
+ 		aw_play(cmd);
++		aw_playing = true;
++		aw_last_gain = cmd;
+ 	}
+ 	printf("aw8697: /dev/onyx-haptic %s (gain=%u)\n", cmd ? "play" : "stop", aw_gain);
+ 	return 0;
+ }
+ 
++static void
++aw_serve_tick(void)
++{
++	uint32_t peak = __atomic_exchange_n(&aw_stream_peak, 0, __ATOMIC_RELAXED);
++	uint32_t frames = __atomic_exchange_n(&aw_stream_frames, 0, __ATOMIC_RELAXED);
++	uint64_t last = __atomic_load_n(&aw_stream_last, __ATOMIC_RELAXED);
++	uint64_t idle_ns = UINT64_MAX;
++	uint32_t gain;
++
++	if (last != 0) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - last, &idle_ns);
++	}
++	gain = peak >> 8;
++	if (gain > 0x80) {
++		gain = 0x80;
++	}
++	if (frames > 0 && gain >= 1 && idle_ns < 60 * NSEC_PER_MSEC) {
++		if (!aw_playing) {
++			aw_play((uint8_t)gain);
++			aw_playing = true;
++			aw_last_gain = gain;
++			printf("aw8697: stream play gain=%u\n", gain);
++		} else if (gain != aw_last_gain) {
++			(void)aw_write_reg(AW_REG_DATDBG, (uint8_t)gain);
++			aw_last_gain = gain;
++		}
++	} else if (aw_playing && idle_ns >= 60 * NSEC_PER_MSEC) {
++		aw_stop();
++		aw_playing = false;
++		aw_last_gain = 0;
++		printf("aw8697: stream stop\n");
++	}
++}
++
+ static int
+ aw_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+@@ -397,10 +488,16 @@ aw8697_thread(__unused void *parameter, __unused wait_result_t result)
+ 		printf("aw8697: ram_init failed\n");
+ 	}
+ 	aw_major = (uint8_t)cdevsw_add(-1, &aw_cdevsw);
+-	if (aw_major != 0xff && devfs_make_node(makedev(aw_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "onyx-haptic") != NULL) {
+-		printf("aw8697: /dev/onyx-haptic ready (write gain 1..128, 0=stop)\n");
++	if (aw_major != 0xff &&
++	    devfs_make_node(makedev(aw_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-haptic") != NULL &&
++	    devfs_make_node(makedev(aw_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "onyx-haptic") != NULL) {
++		printf("aw8697: /dev/annibale-haptic (48 kHz PCM) and /dev/onyx-haptic (gain byte) ready\n");
+ 	} else {
+-		printf("aw8697: /dev/onyx-haptic cannot be made\n");
++		printf("aw8697: haptic device nodes cannot be made\n");
++	}
++	for (;;) {
++		aw_serve_tick();
++		delay_for_interval(4, NSEC_PER_MSEC);
+ 	}
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

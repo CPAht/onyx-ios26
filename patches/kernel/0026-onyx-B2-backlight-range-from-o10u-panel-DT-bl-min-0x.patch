@@ -1,0 +1,82 @@
+From 12e9646ca4e0d9bc194752626859ff8e5a57bfdc Mon Sep 17 00:00:00 2001
+From: onyx-bringup <onyx@local>
+Date: Mon, 28 Dec 2026 20:26:00 +0800
+Subject: [PATCH 26/36] onyx: B2 backlight range from o10u panel DT (bl-min
+ 0x0f, bl-max 0x3fff, init 0x4cc)
+
+---
+ .../iokit/Kernel/MiniAppleARMBacklight.cpp     |  4 ++--
+ xnu/files/iokit/Kernel/MiniFramebufferDCS.inc  | 18 ++++++++++--------
+ 2 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp b/xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp
+index c330b66..8a930f7 100644
+--- a/xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp
++++ b/xnu/files/iokit/Kernel/MiniAppleARMBacklight.cpp
+@@ -43,8 +43,8 @@
+  * (inferred). The two are mapped onto each other linearly. Both start at their maximum, as the picture
+  * does: not darkened.
+  */
+-#define kBLValueMin             5u
+-#define kBLValueMax             0x1a5eu
++#define kBLValueMin             0x0fu           /* onyx: qcom,mdss-dsi-bl-min-level (K90 was 5) */
++#define kBLValueMax             0x3fffu         /* onyx: qcom,mdss-dsi-bl-max-level / mi,max-brightness-clone (K90 was 0x1a5e) */
+ #define kBLMilliNitsMin         5000u
+ #define kBLMilliNitsMax         400000u
+ #define kBLLevelFull            1024u
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferDCS.inc b/xnu/files/iokit/Kernel/MiniFramebufferDCS.inc
+index 70391f6..3ae3df1 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferDCS.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferDCS.inc
+@@ -1,12 +1,14 @@
+ /*
+  * The panel's own brightness, DCS 0x51 over DSI0, for the brightness iOS asks for
+- * (MiniAppleARMBacklight.cpp turns IOMFBBrightnessLevel into a panel value of 5 to 0x1a5e).
++ * (MiniAppleARMBacklight.cpp turns IOMFBBrightnessLevel into a panel value of DCS_PANEL_MIN to
++ * DCS_PANEL_MAX; onyx panel "xiaomi o10u 42 02 0a": 0x0f to 0x3fff, qcom,mdss-dsi-bl-min-level /
++ * qcom,mdss-dsi-bl-max-level, both inverted-dbv like K90).
+  *
+  * Boot-arg fb_dcs, DCS_DEFAULT without it:
+  *   1  read only: DSI0's registers as the loader left them, and INTF1's frame count over 100 ms
+  *   2  1, then two DCS reads, 0x0A (power mode) and 0x52 (brightness); the panel's state is not changed
+- *   3  2, then one write 51 03 5A, read back after 100 ms; when the panel already read 0x35a, also
+- *      0x200 and 0x35a again, so that the read-back tells a write that took effect from one that did not
++ *   3  2, then one write 51 + DCS_TEST_LEVEL, read back after 100 ms; when the panel already read it, also
++ *      DCS_TEST_OTHER and DCS_TEST_LEVEL again, so that the read-back tells a write that took effect from one that did not
+  *   4  2, then every value iOS asks for: at most one write per refresh (120 Hz), the last value always
+  *      written; the first DCS_CHECKS times the requests stop for 300 ms the panel is read back
+  * The first thing that is not as expected (DSI0 laid out otherwise, the controller busy or erroring,
+@@ -94,9 +96,9 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
+ #define DSI_390_FIFO_CLEAR      0x2u
+ #define DSI_INTF_FRAME_COUNT    0xac
+ 
+-#define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
+-#define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
+-#define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
++#define DCS_PANEL_MIN           0x0fu           /* onyx: qcom,mdss-dsi-bl-min-level (K90 was 5) */
++#define DCS_PANEL_MAX           0x3fffu         /* onyx: qcom,mdss-dsi-bl-max-level / mi,max-brightness-clone (K90 was 0x1a5e; fac-max 0x2aae is the high-brightness threshold) */
++#define DCS_TEST_LEVEL          0x4ccu          /* onyx: qcom,mdss-brightness-init-level (K90 was 0x35a) */
+ #define DCS_TEST_OTHER          0x200u
+ #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
+ #define DCS_IDLE_POLLS          200u            /* x 100 us */
+@@ -447,7 +449,7 @@ dcs_test(void)
+ 	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
+ 	if (gDcs >= 4) {
+ 		uint32_t saved_v = DCS_PANEL_MAX;
+-		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
++		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < DCS_PANEL_MIN || saved_v > DCS_PANEL_MAX) {
+ 			saved_v = DCS_PANEL_MAX;
+ 		}
+ 		dcs_write(saved_v, true);
+@@ -500,7 +502,7 @@ dcs_check(thread_call_param_t, thread_call_param_t)
+ }
+ 
+ /*
+- * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's 5 to 0x1a5e) for the panel.
++ * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's DCS_PANEL_MIN to DCS_PANEL_MAX) for the panel.
+  * True when the panel takes the brightness (fb_dcs=4, the start's checks running or passed): then the
+  * mixers leave the picture whole.
+  */
+-- 
+2.50.1 (Apple Git-155)
+

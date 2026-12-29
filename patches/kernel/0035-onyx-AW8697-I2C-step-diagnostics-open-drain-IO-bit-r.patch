@@ -1,0 +1,172 @@
+From 8236a73ffe7af45f42b60f051058902a8485a41e Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Tue, 29 Dec 2026 07:55:10 +0800
+Subject: [PATCH 35/36] onyx: AW8697 I2C step diagnostics, open-drain IO bit,
+ reset polarity and 5us timing
+
+---
+ xnu/files/bsd/dev/annibale/annibale_aw8697.c | 89 ++++++++++++++++----
+ 1 file changed, 74 insertions(+), 15 deletions(-)
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_aw8697.c b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+index 55b9945..c6930e4 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_aw8697.c
++++ b/xnu/files/bsd/dev/annibale/annibale_aw8697.c
+@@ -72,6 +72,9 @@ static vm_offset_t aw_tlmm;
+ static uint32_t aw_cfg[2], aw_io[2];
+ static uint8_t aw_major = 0xff;
+ static uint8_t aw_gain;
++/* Diagnostics: exact failing I2C step/byte (kind: 1 start scl, 2 start sda low, 3 NACK, 4 send scl). */
++static uint8_t aw_i2c_fail_kind;
++static uint8_t aw_i2c_fail_byte;
+ 
+ static uint32_t
+ aw_rd(unsigned pin, unsigned offset)
+@@ -86,20 +89,31 @@ aw_wr(unsigned pin, unsigned offset, uint32_t value)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* I2C standard-mode tLOW >= 4.7 us, tHD;STA >= 4 us: the working bit-bang in
++ * annibale_battery.c:234 uses 5 us; 2 us was too short for AW8697 to sample SCL. */
+ static void
+ aw_bus_delay(void)
+ {
+-	delay_for_interval(2, NSEC_PER_USEC);
++	delay_for_interval(5, NSEC_PER_USEC);
+ }
+ 
+-/* Open-drain: drive low with OUTPUT, release with the pin as input (as annibale_battery.c does). */
++/* Open-drain: drive low with OUTPUT, release with the pin as input (as annibale_battery.c does).
++ * IO bit 1 (0x2) must be cleared before enabling OUTPUT, otherwise the pin drives high and no
++ * START/clock low ever reaches the bus -- diag32 saw io12=io13=0x3 and NACK on addr_w 0xb4. */
+ static void
+ aw_line(unsigned pin, bool high)
+ {
+-	if ((aw_rd(pin, 0) & AW_TLMM_FUNC_MASK) != 0) {
+-		aw_wr(pin, 0, (aw_rd(pin, 0) & ~AW_TLMM_FUNC_MASK));
++	uint32_t cfg = aw_rd(pin, 0);
++
++	if ((cfg & AW_TLMM_FUNC_MASK) != 0) {
++		cfg &= ~AW_TLMM_FUNC_MASK;
++	}
++	if (high) {
++		aw_wr(pin, 0, cfg & ~AW_TLMM_OUTPUT);
++	} else {
++		aw_wr(pin, 4, 0u);
++		aw_wr(pin, 0, cfg | AW_TLMM_OUTPUT);
+ 	}
+-	aw_wr(pin, 0, high ? (aw_rd(pin, 0) & ~AW_TLMM_OUTPUT) : (aw_rd(pin, 0) | AW_TLMM_OUTPUT));
+ 	aw_bus_delay();
+ }
+ 
+@@ -120,7 +134,12 @@ static bool
+ aw_i2c_start(void)
+ {
+ 	aw_line(AW_GPIO_SDA, true);
+-	if (!aw_sclk_high() || !(aw_rd(AW_GPIO_SDA, 4) & 1)) {
++	if (!aw_sclk_high()) {
++		aw_i2c_fail_kind = 1;
++		return false;
++	}
++	if (!(aw_rd(AW_GPIO_SDA, 4) & 1)) {
++		aw_i2c_fail_kind = 2;
+ 		return false;
+ 	}
+ 	aw_line(AW_GPIO_SDA, false);
+@@ -140,9 +159,13 @@ aw_i2c_stop(void)
+ static bool
+ aw_send_byte(uint8_t value)
+ {
++	uint8_t sent = value;
++
+ 	for (unsigned bit = 0; bit < 8; bit++) {
+ 		aw_line(AW_GPIO_SDA, (value & 0x80) != 0);
+ 		if (!aw_sclk_high()) {
++			aw_i2c_fail_kind = 4;
++			aw_i2c_fail_byte = sent;
+ 			return false;
+ 		}
+ 		aw_line(AW_GPIO_SCL, false);
+@@ -150,10 +173,16 @@ aw_send_byte(uint8_t value)
+ 	}
+ 	aw_line(AW_GPIO_SDA, true);
+ 	if (!aw_sclk_high()) {
++		aw_i2c_fail_kind = 4;
++		aw_i2c_fail_byte = sent;
+ 		return false;
+ 	}
+ 	bool ack = !(aw_rd(AW_GPIO_SDA, 4) & 1);
+ 	aw_line(AW_GPIO_SCL, false);
++	if (!ack) {
++		aw_i2c_fail_kind = 3;
++		aw_i2c_fail_byte = sent;
++	}
+ 	return ack;
+ }
+ 
+@@ -180,12 +209,31 @@ aw_read_byte(bool ack)
+ static bool
+ aw_read_reg(uint8_t reg, uint8_t *value)
+ {
+-	bool ok = aw_i2c_start() && aw_send_byte(AW_ADDR << 1) && aw_send_byte(reg) &&
+-	    aw_i2c_start() && aw_send_byte((AW_ADDR << 1) | 1);
+-
+-	if (ok) {
+-		*value = aw_read_byte(false);
+-	}
++	bool ok = false;
++	const char *step = "start1";
++
++	aw_i2c_fail_kind = 0;
++	aw_i2c_fail_byte = 0;
++	if (!aw_i2c_start()) goto fail;
++	step = "addr_w";
++	if (!aw_send_byte(AW_ADDR << 1)) goto fail;
++	step = "reg";
++	if (!aw_send_byte(reg)) goto fail;
++	step = "start2";
++	if (!aw_i2c_start()) goto fail;
++	step = "addr_r";
++	if (!aw_send_byte((AW_ADDR << 1) | 1)) goto fail;
++	*value = aw_read_byte(false);
++	ok = true;
++	goto out;
++fail:
++	printf("aw8697: i2c fail step=%s addr=%#02x reg=%#02x byte=%#02x kind=%u "
++	    "sda_in=%u scl_in=%u cfg12=%#x cfg13=%#x io12=%#x io13=%#x io38=%#x\n",
++	    step, AW_ADDR, reg, aw_i2c_fail_byte, (unsigned)aw_i2c_fail_kind,
++	    (unsigned)(aw_rd(AW_GPIO_SDA, 4) & 1u), (unsigned)(aw_rd(AW_GPIO_SCL, 4) & 1u),
++	    aw_rd(AW_GPIO_SDA, 0), aw_rd(AW_GPIO_SCL, 0),
++	    aw_rd(AW_GPIO_SDA, 4), aw_rd(AW_GPIO_SCL, 4), aw_rd(AW_GPIO_RESET, 4));
++out:
+ 	aw_i2c_stop();
+ 	return ok;
+ }
+@@ -238,10 +286,21 @@ aw_gpio_init(void)
+ 
+ 		aw_wr(AW_GPIO_RESET, 0, (cfg & ~AW_TLMM_FUNC_MASK) | 0x3u | AW_TLMM_OUTPUT);
+ 	}
+-	aw_wr(AW_GPIO_RESET, 4, 0x2u);           /* high */
+-	delay_for_interval(1500, NSEC_PER_USEC);
+-	aw_wr(AW_GPIO_RESET, 4, 0x0u);           /* low: release? see mainline: 1 -> 0 */
++	printf("aw8697: tlmm before reset sda12 cfg=%#x io=%#x scl13 cfg=%#x io=%#x "
++	    "reset38 cfg=%#x io=%#x\n",
++	    aw_rd(AW_GPIO_SDA, 0), aw_rd(AW_GPIO_SDA, 4),
++	    aw_rd(AW_GPIO_SCL, 0), aw_rd(AW_GPIO_SCL, 4),
++	    aw_rd(AW_GPIO_RESET, 0), aw_rd(AW_GPIO_RESET, 4));
++	/* DTS: pinctrl-0 0x709 awinic_reset_reset = output-low, pinctrl-1 0x70a
++	 * awinic_reset_active = output-high. Assert low, then release to high. */
++	aw_wr(AW_GPIO_RESET, 4, 0x0u);           /* assert reset (low) */
+ 	delay_for_interval(8000, NSEC_PER_USEC);
++	aw_wr(AW_GPIO_RESET, 4, 0x2u);           /* release reset (high) */
++	delay_for_interval(1500, NSEC_PER_USEC);
++	printf("aw8697: tlmm after reset (low 8000us, high 1500us) "
++	    "sda12_in=%u scl13_in=%u reset38 cfg=%#x io=%#x\n",
++	    (unsigned)(aw_rd(AW_GPIO_SDA, 4) & 1u), (unsigned)(aw_rd(AW_GPIO_SCL, 4) & 1u),
++	    aw_rd(AW_GPIO_RESET, 0), aw_rd(AW_GPIO_RESET, 4));
+ }
+ 
+ static bool
+-- 
+2.50.1 (Apple Git-155)
+

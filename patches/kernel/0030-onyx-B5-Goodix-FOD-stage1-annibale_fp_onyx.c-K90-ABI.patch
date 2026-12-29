@@ -1,0 +1,723 @@
+From 8c07e8754867340e412ecde9d743f671dcf444ed Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 21:30:53 +0800
+Subject: [PATCH 30/36] onyx: B5 Goodix FOD stage1 annibale_fp_onyx.c (K90 ABI
+ reverse-engineered, GPIO130/131, AOI, WAIT_FINGER)
+
+---
+ xnu/files/bsd/dev/annibale/annibale_fp_onyx.c | 621 ++++++++++++++++++
+ xnu/files/bsd/dev/annibale/annibale_input.c   |   1 +
+ xnu/files/bsd/dev/annibale/annibale_nvt.c     |   5 +
+ xnu/files/bsd/sys/annibale_input.h            |   9 +
+ xnu26/patches/04-bsd%conf%files.patch         |   1 +
+ 5 files changed, 637 insertions(+)
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c b/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
+new file mode 100644
+index 0000000..b82c775
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
+@@ -0,0 +1,621 @@
++/*
++ * onyx (Redmi Turbo 4 Pro / POCO F7, SM8735) under-display fingerprint driver.
++ *
++ * ABI provenance (NOT guessed): reverse-engineered from the K90 v0.3.9 shipping kernel
++ * (payload/kernel.bin, Mach-O arm64) and root/bin/fptool (Mach-O arm64e):
++ *   - _annibale_fp_init: boot-arg "mesa", annibale_platform_is_annibale(), cdevsw_add,
++ *     devfs_make_node(..., 0600, "annibale-fp").
++ *   - _fp_cdevsw: d_open=_fp_open, d_close=_fp_close, d_read=d_write=enodev,
++ *     d_ioctl=_fp_ioctl.
++ *   - _fp_ioctl: ioctl numbers 0x40604600..0xc004460c (table below), entitlement
++ *     "com.apple.private.applemesa.allow" and executable path "/usr/libexec/biometrickitd".
++ *   - fptool: GET_STATUS (0x40604601, 0x60 bytes) and PROBE (0x40304602, 0x30 bytes)
++ *     field offsets, WAIT_FINGER (0xc004460c, 4-byte timeout ms).
++ *   - K90 _fp_aoi_x0/y0/x1/y1 = 479/1817/675/1999 (different panel from onyx).
++ *
++ * onyx hardware truth (read-only from Android):
++ *   - evidence/Turbo4Pro/dtb/live-merged.dts:
++ *       xiaomi_fingerprint { compatible = "xiaomi,xiaomi-fp";
++ *         xiaomi,gpio_irq = <0x37 0x83 0x00>;   -> TLMM GPIO131 IRQ
++ *         xiaomi,vendor_names = "O10U_n2_113_311";
++ *         fp_3v3_vreg-supply; netlink-event = <25>;
++ *         pinctrl reset_high/reset_low on GPIO130; irq_default on GPIO131; status = "ok"; }
++ *   - /dev/xiaomi-fp (487,0), /dev/mifp_id (487,1), /dev/ir_spi (10,269);
++ *     /odm/lib64/hw/fingerprint.goodix_fod.so + libgf_hal.so (QSEECom_start_app,
++ *     GF_CMD_*, gf_hal_set_hbm_cyan_status), NVT-ts fod_press_status / Touch_Fod_Enable.
++ *   - evidence/Turbo4Pro/fingerprint/aoi-calibration/aoi-result.json:
++ *     panel 1280x2772 (ABS_MT_POSITION / 100), center (646.5, 2513),
++ *     ellipse ((x-646.5)/100)^2 + ((y-2513)/118)^2 <= 1,
++ *     rect [546,2395,747,2631], LHBM hint circle (647, 2513) radius 130.
++ *
++ * Publication boundary: this driver owns the onyx GPIO/FOD/AOI/ABI layer and real
++ * touch-gated WAIT_FINGER, NOT the Goodix QTEE TA (enroll/match/list/delete/keymaster).
++ * TA-dependent ioctls return EOPNOTSUPP and log "TA_BRIDGE_PENDING"; GET_STATUS and
++ * PROBE report fw_open=km_ready=gk_ready=fpapp_ok=0 until the TA is actually ported.
++ * Boot-arg mesa_onyx=1 (kept separate from K90's "mesa" to avoid cross-platform collisions).
++ */
++
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/annibale_input.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/vnode.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void loader_log_line(const char *line);
++extern bool disable_serial_output;
++extern bool disable_kprintf_output;
++extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
++
++SYSCTL_DECL(_kern_annibale);
++
++/* ---- onyx hardware constants -------------------------------------------------------------- */
++
++#define FP_TLMM_PHYS            0x0f100000UL
++#define FP_TLMM_SIZE            0x00010000u
++#define FP_RESET_GPIO           130u            /* pinctrl fingerprint_reset_high/low */
++#define FP_IRQ_GPIO             131u            /* xiaomi,gpio_irq = <0x37 0x83 0x00> */
++#define FP_NETLINK_EVENT        25u             /* netlink-event = <0x19> */
++#define FP_VENDOR_NAME          "O10U_n2_113_311"
++#define FP_ENTITLEMENT          "com.apple.private.applemesa.allow"
++#define FP_BIOMETRICKITD        "/usr/libexec/biometrickitd"
++
++/* AOI truth from aoi-result.json, in the same 1280x2772 screen pixel space as onyx_touch_report. */
++#define FP_AOI_CX               646.5
++#define FP_AOI_CY               2513.0
++#define FP_AOI_RX               100.0
++#define FP_AOI_RY               118.0
++#define FP_RECT_X0              546u
++#define FP_RECT_Y0              2395u
++#define FP_RECT_X1              747u
++#define FP_RECT_Y1              2631u
++#define FP_LHBM_CX              647u
++#define FP_LHBM_CY              2513u
++#define FP_LHBM_RADIUS          130u
++
++/* K90 ioctl ABI, exact values from _fp_ioctl disassembly (direction|size<<16|'F'<<8|n). */
++#define ANNIBALE_FP_GET_STATUS  0x40604601u     /* 0x60 out, also 0x40604600 */
++#define ANNIBALE_FP_PROBE       0x40304602u     /* 0x30 out */
++#define ANNIBALE_FP_LIST        0x41c04604u     /* 0x1c0 out */
++#define ANNIBALE_FP_ENROLL_BEGIN 0xc05c4605u    /* 0x5c inout */
++#define ANNIBALE_FP_ENROLL_STEP 0xc0204606u     /* 0x20 inout */
++#define ANNIBALE_FP_MATCH       0xc0c04607u     /* 0xc0 inout */
++#define ANNIBALE_FP_REVOKE      0x2000460bu     /* 0x00 in, also 0x20004608 (fptool ORs #3) */
++#define ANNIBALE_FP_DELETE      0xc0204609u     /* 0x20 inout */
++#define ANNIBALE_FP_SET_PANEL   0x8004460au     /* 0x04 in */
++#define ANNIBALE_FP_WAIT_FINGER 0xc004460cu     /* 0x04 inout, timeout ms */
++#define ANNIBALE_FP_TOKEN_TEST  0x40284603u     /* 0x28 out (0x41c04603 variant) */
++#define ANNIBALE_FP_CMD_05_20   0xc0204605u     /* K90 internal step */
++#define ANNIBALE_FP_CMD_04_5C   0xc05c4604u     /* K90 internal begin */
++
++/* GET_STATUS (0x40604601) layout, offsets from fptool's printf argument loads. */
++struct onyx_fp_status {
++	uint32_t version;               /* +0x00 */
++	uint32_t powered;               /* +0x04 */
++	uint32_t fw_open;               /* +0x08 */
++	uint32_t km_ready;              /* +0x0c */
++	uint32_t gk_ready;              /* +0x10 */
++	uint32_t panel_on;              /* +0x14 */
++	uint32_t identities;            /* +0x18 */
++	uint32_t active_op;             /* +0x1c */
++	int32_t  last_ta;               /* +0x20 */
++	int32_t  last_errno;            /* +0x24 */
++	uint8_t  reserved[0x20];        /* +0x28..0x47 */
++	uint64_t chip_id;               /* +0x48 */
++	uint64_t gk_sid;                /* +0x50 */
++	uint64_t authenticator_id;      /* +0x58 */
++};
++
++/* PROBE (0x40304602) layout, offsets from fptool's probe printf argument loads. */
++struct onyx_fp_probe {
++	uint64_t fpapp_chip_id;         /* +0x00 */
++	uint64_t authenticator_id;      /* +0x08 */
++	uint32_t fpapp_ok;              /* +0x10 */
++	int32_t  open_fw;               /* +0x14 */
++	int32_t  bge;                   /* +0x18 */
++	int32_t  enc_key;               /* +0x1c */
++	int32_t  storage;               /* +0x20 */
++	int32_t  retrieve;              /* +0x24 */
++	uint32_t ta_fingers;            /* +0x28 */
++	uint32_t synced_identities;     /* +0x2c */
++};
++
++/* ---- state -------------------------------------------------------------------------------- */
++
++static lck_grp_t *fp_lck_grp;
++static lck_mtx_t *fp_lck;
++static vm_offset_t fp_tlmm_base;
++static bool fp_ready;
++static uint32_t fp_log_enabled;
++static uint32_t fp_lock_target;
++static uint32_t fp_panel_on;
++static uint32_t fp_fod_down;
++static uint32_t fp_fod_px, fp_fod_py;
++static uint32_t fp_fod_seq;
++static uint64_t fp_fod_down_ms, fp_fod_up_ms;
++static uint32_t fp_wait_gen;
++
++static int fp_say(const char *format, ...) __printflike(1, 2);
++
++static int
++fp_say(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	if (!ml_get_interrupts_enabled() ||
++	    disable_serial_output || disable_kprintf_output) {
++		loader_log_line(line);
++	} else {
++		printf("%s", line);
++	}
++	return length;
++}
++
++static inline uint32_t
++fp_reg_rd(vm_offset_t base, uint32_t offset)
++{
++	uint32_t v = *(volatile uint32_t *)(base + offset);
++	__builtin_arm_dsb(0xf);
++	return v;
++}
++
++static inline void
++fp_reg_wr(vm_offset_t base, uint32_t offset, uint32_t val)
++{
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(base + offset) = val;
++	__builtin_arm_dsb(0xf);
++}
++
++/* SM8735 TLMM: CFG at pin*0x1000, GPIO_IN_OUT at +0x4 (same rule as B3/B4 drivers). */
++static void
++fp_gpio_cfg(uint32_t pin, bool out_en, bool out_high, uint32_t pull)
++{
++	uint32_t cfg_off = pin * 0x1000u;
++	uint32_t cur, val;
++
++	if (fp_tlmm_base == 0 || pin >= 220u) {
++		return;
++	}
++	cur = fp_reg_rd(fp_tlmm_base, cfg_off);
++	val = (cur & ~0x3ffu) | (pull & 0x3u) | (out_en ? (1u << 9) : 0u);
++	if (cur & (1u << 11)) {
++		val |= (1u << 12);       /* eGPIO AP ownership */
++	}
++	fp_reg_wr(fp_tlmm_base, cfg_off, val);
++	if (out_en) {
++		fp_reg_wr(fp_tlmm_base, cfg_off + 0x4u, out_high ? 0x2u : 0x0u);
++	}
++}
++
++static bool
++fp_gpio_irq_level(void)
++{
++	if (fp_tlmm_base == 0) {
++		return false;
++	}
++	return (fp_reg_rd(fp_tlmm_base, FP_IRQ_GPIO * 0x1000u + 0x4u) & 0x1u) != 0;
++}
++
++static bool
++fp_aoi_hit(uint32_t x, uint32_t y)
++{
++	double dx = ((double)x - FP_AOI_CX) / FP_AOI_RX;
++	double dy = ((double)y - FP_AOI_CY) / FP_AOI_RY;
++
++	return (dx * dx + dy * dy) <= 1.0;
++}
++
++static uint64_t
++fp_now_ms(void)
++{
++	clock_sec_t sec;
++	clock_usec_t usec;
++
++	clock_get_calendar_microtime(&sec, &usec);
++	return ((uint64_t)sec * 1000ull) + (uint64_t)(usec / 1000);
++}
++
++/* ---- public hooks -------------------------------------------------------------------------- */
++
++/*
++ * Called from onyx_touch_report() in annibale_nvt.c with raw 1280x2772 screen pixels,
++ * before normalization to the 65535 IOHID coordinate space.
++ */
++void
++annibale_fp_notify_touch(uint32_t x, uint32_t y, bool down)
++{
++	bool hit;
++
++	if (!fp_ready || fp_lck == NULL) {
++		return;
++	}
++	hit = fp_aoi_hit(x, y);
++	lck_mtx_lock(fp_lck);
++	if (down && hit) {
++		fp_fod_px = x;
++		fp_fod_py = y;
++		if (!fp_fod_down) {
++			fp_fod_down = 1;
++			fp_fod_seq++;
++			fp_fod_down_ms = fp_now_ms();
++			fp_wait_gen++;
++			wakeup(&fp_wait_gen);
++			if (fp_log_enabled) {
++				fp_say("fp-onyx: FOD down (%u,%u) seq=%u irq=%d\n",
++				    x, y, fp_fod_seq, fp_gpio_irq_level());
++			}
++		}
++	} else if (!down && fp_fod_down &&
++	    (int)x >= (int)fp_fod_px - 80 && (int)x <= (int)fp_fod_px + 80 &&
++	    (int)y >= (int)fp_fod_py - 80 && (int)y <= (int)fp_fod_py + 80) {
++		fp_fod_down = 0;
++		fp_fod_up_ms = fp_now_ms();
++		fp_wait_gen++;
++		wakeup(&fp_wait_gen);
++		if (fp_log_enabled) {
++			fp_say("fp-onyx: FOD up held=%llu ms\n",
++			    (unsigned long long)(fp_fod_up_ms - fp_fod_down_ms));
++		}
++	}
++	lck_mtx_unlock(fp_lck);
++}
++
++void
++annibale_fp_panel(bool on)
++{
++	if (!fp_ready || fp_lck == NULL) {
++		return;
++	}
++	lck_mtx_lock(fp_lck);
++	fp_panel_on = on ? 1u : 0u;
++	lck_mtx_unlock(fp_lck);
++	/* LHBM hint is only published; backlight range is owned by B2 MiniAppleARMBacklight. */
++	if (fp_log_enabled) {
++		fp_say("fp-onyx: LHBM %s center=(%u,%u) radius=%u\n",
++		    on ? "on" : "off", FP_LHBM_CX, FP_LHBM_CY, FP_LHBM_RADIUS);
++	}
++}
++
++uint32_t
++annibale_fp_lock_target(void)
++{
++	return fp_lock_target;
++}
++
++bool
++annibale_fp_wake_enabled(void)
++{
++	return fp_ready && fp_fod_down != 0;
++}
++
++void
++annibale_fp_quiesce(void)
++{
++	if (fp_lck != NULL) {
++		lck_mtx_lock(fp_lck);
++		fp_fod_down = 0;
++		fp_wait_gen++;
++		wakeup(&fp_wait_gen);
++		lck_mtx_unlock(fp_lck);
++	}
++}
++
++void
++annibale_fp_stop(void)
++{
++	annibale_fp_quiesce();
++	annibale_fp_panel(false);
++}
++
++uint64_t
++annibale_fp_current_bio_hash(void)
++{
++	/* No enrolled TA templates on onyx yet: hash is intentionally zero. */
++	return 0;
++}
++
++void
++annibale_fp_prime_bio_hash(uint64_t hash)
++{
++	if (fp_log_enabled) {
++		fp_say("fp-onyx: prime_bio_hash 0x%llx ignored (TA bridge pending)\n",
++		    (unsigned long long)hash);
++	}
++}
++
++/* ---- sysctl ------------------------------------------------------------------------------- */
++
++static int
++sysctl_fp_log(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	int value, error;
++
++	lck_mtx_lock(fp_lck);
++	value = (int)fp_log_enabled;
++	lck_mtx_unlock(fp_lck);
++	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
++	if (error != 0 || req->newptr == 0) {
++		return error;
++	}
++	lck_mtx_lock(fp_lck);
++	fp_log_enabled = value ? 1u : 0u;
++	lck_mtx_unlock(fp_lck);
++	return 0;
++}
++
++static int
++sysctl_fp_lock_target(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	int value, error;
++
++	lck_mtx_lock(fp_lck);
++	value = (int)fp_lock_target;
++	lck_mtx_unlock(fp_lck);
++	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
++	if (error != 0 || req->newptr == 0) {
++		return error;
++	}
++	if (value < 0 || value > 2) {
++		return EINVAL;
++	}
++	lck_mtx_lock(fp_lck);
++	fp_lock_target = (uint32_t)value;
++	lck_mtx_unlock(fp_lck);
++	return 0;
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, fp_log,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_fp_log, "I", "onyx FOD diagnostic log");
++SYSCTL_PROC(_kern_annibale, OID_AUTO, fp_lock_target,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_fp_lock_target, "I", "onyx FOD lock target");
++
++/* ---- /dev/annibale-fp --------------------------------------------------------------------- */
++
++static uint32_t fp_allow_all;
++
++static int
++fp_authorized(struct proc *p)
++{
++	char path[MAXPATHLEN];
++	int len = sizeof(path);
++	struct vnode *vp;
++	int error;
++
++	if (fp_allow_all != 0) {
++		return 1;
++	}
++	if (IOCurrentTaskHasEntitlement(FP_ENTITLEMENT)) {
++		return 1;
++	}
++	if (p == NULL) {
++		return 0;
++	}
++	vp = proc_getexecutablevnode(p);
++	if (vp == NULL) {
++		return 0;
++	}
++	error = vn_getpath(vp, path, &len);
++	vnode_put(vp);
++	if (error != 0) {
++		return 0;
++	}
++	return strcmp(path, FP_BIOMETRICKITD) == 0 ? 1 : 0;
++}
++
++static int
++fp_open(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev; (void)flags; (void)devtype;
++
++	if (!fp_ready || !fp_authorized(p)) {
++		return EPERM;
++	}
++	return 0;
++}
++
++static int
++fp_close(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev; (void)flags; (void)devtype; (void)p;
++	return 0;
++}
++
++/* XNU d_ioctl hands the caller's mapped argument buffer directly in `data` (same
++ * convention as K90 _fp_ioctl and annibale_sensors.c; no uiomove/copyin in either). */
++static int
++fp_get_status(caddr_t data)
++{
++	struct onyx_fp_status st;
++
++	memset(&st, 0, sizeof(st));
++	lck_mtx_lock(fp_lck);
++	st.version = 1u;
++	st.powered = fp_gpio_irq_level() ? 1u : 0u;   /* IRQ level is a real GPIO readout */
++	st.fw_open = 0;                               /* Goodix TA not ported */
++	st.km_ready = 0;
++	st.gk_ready = 0;
++	st.panel_on = fp_panel_on;
++	st.identities = 0;
++	st.active_op = 0;
++	st.last_ta = -1;
++	st.last_errno = EOPNOTSUPP;
++	st.chip_id = 0;
++	st.gk_sid = 0;
++	st.authenticator_id = 0;
++	lck_mtx_unlock(fp_lck);
++
++	*((struct onyx_fp_status *)(void *)data) = st;
++	return 0;
++}
++
++static int
++fp_probe(caddr_t data)
++{
++	struct onyx_fp_probe pr;
++
++	memset(&pr, 0, sizeof(pr));
++	/* All readiness flags stay zero: QSEECom Goodix TA is not yet ported to iOS. */
++	*((struct onyx_fp_probe *)(void *)data) = pr;
++	if (fp_log_enabled) {
++		fp_say("fp-onyx: PROBE queried (TA_BRIDGE_PENDING)\n");
++	}
++	return 0;
++}
++
++static int
++fp_wait_finger(caddr_t data)
++{
++	int32_t timeout_ms = *(int32_t *)(void *)data;
++	int32_t detected = 0;
++	uint32_t gen;
++	uint64_t deadline;
++
++	if (timeout_ms <= 0 || timeout_ms > 120000) {
++		timeout_ms = 10000;
++	}
++	lck_mtx_lock(fp_lck);
++	gen = fp_wait_gen;
++	if (fp_fod_down != 0) {
++		detected = 1;
++	} else {
++		deadline = mach_absolute_time() + (uint64_t)timeout_ms * 1000000ull;
++		while (gen == fp_wait_gen && mach_absolute_time() < deadline) {
++			lck_mtx_sleep(fp_lck, LCK_SLEEP_DEFAULT, (event_t)&fp_wait_gen,
++			    THREAD_UNINT);
++		}
++		detected = fp_fod_down ? 1 : 0;
++	}
++	lck_mtx_unlock(fp_lck);
++
++	if (detected == 0) {
++		return ETIMEDOUT;
++	}
++	/* K90 WAIT_FINGER returns the detected state in the same 4-byte buffer. */
++	*(int32_t *)(void *)data = detected;
++	return 0;
++}
++
++static int
++fp_set_panel(caddr_t data)
++{
++	uint32_t on = *(uint32_t *)(void *)data;
++
++	annibale_fp_panel(on != 0);
++	return 0;
++}
++
++static int
++fp_ta_pending(uint32_t cmd)
++{
++	fp_say("fp-onyx: TA_BRIDGE_PENDING cmd=0x%08x (Goodix QSEECom TA not ported)\n", cmd);
++	return EOPNOTSUPP;
++}
++
++static int
++fp_ioctl(dev_t dev, unsigned long cmd, caddr_t data, int fflag, struct proc *p)
++{
++	(void)dev; (void)fflag; (void)p;
++
++	switch (cmd) {
++	case 0x40604600u:
++	case ANNIBALE_FP_GET_STATUS:
++		return fp_get_status(data);
++	case ANNIBALE_FP_PROBE:
++		return fp_probe(data);
++	case ANNIBALE_FP_WAIT_FINGER:
++		return fp_wait_finger(data);
++	case ANNIBALE_FP_SET_PANEL:
++		return fp_set_panel(data);
++	case 0x20004608u:
++	case ANNIBALE_FP_REVOKE:
++		annibale_fp_quiesce();
++		if (fp_log_enabled) {
++			fp_say("fp-onyx: drop-unlock / revoke (TA_BRIDGE_PENDING)\n");
++		}
++		return 0;
++	case ANNIBALE_FP_LIST:
++	case ANNIBALE_FP_TOKEN_TEST:
++	case ANNIBALE_FP_ENROLL_BEGIN:
++	case ANNIBALE_FP_ENROLL_STEP:
++	case ANNIBALE_FP_MATCH:
++	case ANNIBALE_FP_DELETE:
++	case ANNIBALE_FP_CMD_05_20:
++	case ANNIBALE_FP_CMD_04_5C:
++	case 0x41c04603u:
++		return fp_ta_pending((uint32_t)cmd);
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw fp_cdevsw = {
++	.d_open = fp_open, .d_close = fp_close, .d_read = eno_rdwrt, .d_write = eno_rdwrt,
++	.d_ioctl = fp_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++/* ---- init --------------------------------------------------------------------------------- */
++
++void
++annibale_fp_onyx_init(void)
++{
++	uint32_t enable = 0;
++	int major;
++
++	if (!annibale_platform_is_onyx() || fp_ready) {
++		return;
++	}
++	(void)PE_parse_boot_argn("mesa_onyx", &enable, sizeof(enable));
++	if (enable == 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("fp_onyx_log", &fp_log_enabled, sizeof(fp_log_enabled));
++	(void)PE_parse_boot_argn("fp_onyx_allow_all", &fp_allow_all, sizeof(fp_allow_all));
++
++	fp_lck_grp = lck_grp_alloc_init("annibale-fp-onyx", LCK_GRP_ATTR_NULL);
++	fp_lck = lck_mtx_alloc_init(fp_lck_grp, LCK_ATTR_NULL);
++	fp_tlmm_base = ml_io_map(FP_TLMM_PHYS, FP_TLMM_SIZE);
++	if (fp_tlmm_base == 0) {
++		fp_say("fp-onyx: TLMM map failed\n");
++		return;
++	}
++
++	/* DTB reset_high/output-high, irq_default/input with pull-down. */
++	fp_gpio_cfg(FP_RESET_GPIO, true, true, 0);
++	fp_gpio_cfg(FP_IRQ_GPIO, false, false, 1);
++
++	major = cdevsw_add(-1, &fp_cdevsw);
++	if (major < 0 ||
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600,
++	        "annibale-fp") == NULL) {
++		fp_say("fp-onyx: /dev/annibale-fp cannot be made (major=%d)\n", major);
++		return;
++	}
++	fp_ready = true;
++	fp_say("fp-onyx: /dev/annibale-fp ready (0600, vendor=%s, reset=GPIO%u irq=GPIO%u "
++	    "netlink=%u, AOI=(%.1f,%.1f) rx=%.0f ry=%.0f rect=[%u,%u,%u,%u] LHBM r=%u; "
++	    "TA_BRIDGE_PENDING)\n",
++	    FP_VENDOR_NAME, FP_RESET_GPIO, FP_IRQ_GPIO, FP_NETLINK_EVENT,
++	    FP_AOI_CX, FP_AOI_CY, FP_AOI_RX, FP_AOI_RY,
++	    FP_RECT_X0, FP_RECT_Y0, FP_RECT_X1, FP_RECT_Y1, FP_LHBM_RADIUS);
++}
+diff --git a/xnu/files/bsd/dev/annibale/annibale_input.c b/xnu/files/bsd/dev/annibale/annibale_input.c
+index b9ca0b2..9ab6424 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_input.c
++++ b/xnu/files/bsd/dev/annibale/annibale_input.c
+@@ -488,6 +488,7 @@ annibale_input_init(void)
+ 	annibale_virtio_input_init();
+ 	annibale_goodix_init();
+ 	annibale_nvt_init();           /* onyx Novatek NT38771, boot-arg touchscreen=3 */
++	annibale_fp_onyx_init();       /* onyx Goodix FOD /dev/annibale-fp, boot-arg mesa_onyx=1 */
+ 	annibale_ufs_init();
+ 	annibale_net_init();
+ 	annibale_bt_probe_init();
+diff --git a/xnu/files/bsd/dev/annibale/annibale_nvt.c b/xnu/files/bsd/dev/annibale/annibale_nvt.c
+index c3e0745..760a800 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_nvt.c
++++ b/xnu/files/bsd/dev/annibale/annibale_nvt.c
+@@ -376,6 +376,7 @@ static struct {
+ 	uint8_t miss;
+ 	uint32_t x, y;
+ 	uint32_t fx, fy;
++	uint32_t raw_x, raw_y;          /* 1280x2772 panel pixels for the FOD AOI check */
+ } onyx_contact[ONYX_NVT_MAX_TOUCHES];
+ 
+ static bool (*onyx_spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
+@@ -2007,6 +2008,7 @@ onyx_touch_report(const uint8_t *report, uint64_t before, uint64_t looked, uint6
+ 			    slot, id, event, x, y);
+ 		}
+ 		(*touches_seen)++;
++		annibale_fp_notify_touch(x, y, true);   /* panel-pixel AOI hit check */
+ 		x = x * 65535 / (onyx_max_x - 1);
+ 		y = y * 65535 / (onyx_max_y - 1);
+ 		onyx_contact[id].seen = true;
+@@ -2018,10 +2020,13 @@ onyx_touch_report(const uint8_t *report, uint64_t before, uint64_t looked, uint6
+ 		onyx_contact[id].down = true;
+ 		onyx_contact[id].x = x;
+ 		onyx_contact[id].y = y;
++		onyx_contact[id].raw_x = ((uint32_t)p[1] << 4) | (p[3] >> 4);
++		onyx_contact[id].raw_y = ((uint32_t)p[2] << 4) | (p[3] & 0xf);
+ 	}
+ 	for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+ 		if (onyx_contact[id].down && !onyx_contact[id].seen) {
+ 			onyx_contact[id].down = false;
++			annibale_fp_notify_touch(onyx_contact[id].raw_x, onyx_contact[id].raw_y, false);
+ 			annibale_touch_post(ANNIBALE_TOUCH_UP, id, onyx_contact[id].x, onyx_contact[id].y);
+ 		}
+ 	}
+diff --git a/xnu/files/bsd/sys/annibale_input.h b/xnu/files/bsd/sys/annibale_input.h
+index e541c4c..f8c8c74 100644
+--- a/xnu/files/bsd/sys/annibale_input.h
++++ b/xnu/files/bsd/sys/annibale_input.h
+@@ -64,6 +64,15 @@ void annibale_usb_debug_init_early(void); /* qcom-usb-debug: the USB CDC console
+ void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+ void annibale_nvt_init(void);            /* boot-arg touchscreen=3: onyx Novatek NT38771 touch screen */
++void annibale_fp_onyx_init(void);        /* boot-arg mesa_onyx=1: onyx Goodix FOD /dev/annibale-fp */
++void annibale_fp_notify_touch(uint32_t x, uint32_t y, bool down); /* raw 1280x2772 pixels */
++void annibale_fp_panel(bool on);
++void annibale_fp_quiesce(void);
++void annibale_fp_stop(void);
++uint32_t annibale_fp_lock_target(void);
++bool annibale_fp_wake_enabled(void);
++uint64_t annibale_fp_current_bio_hash(void);
++void annibale_fp_prime_bio_hash(uint64_t hash);
+ void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
+diff --git a/xnu26/patches/04-bsd%conf%files.patch b/xnu26/patches/04-bsd%conf%files.patch
+index ec2c996..5f20930 100644
+--- a/xnu26/patches/04-bsd%conf%files.patch
++++ b/xnu26/patches/04-bsd%conf%files.patch
+@@ -73,6 +73,7 @@ index 60d8aa6..f8d3038 100644
+ +bsd/dev/annibale/annibale_iris_hfi.c	standard
+ +bsd/dev/annibale/annibale_sensors.c	standard
+ +bsd/dev/annibale/annibale_sensors_onyx.c	standard
+++bsd/dev/annibale/annibale_fp_onyx.c	standard
+ +bsd/dev/annibale/annibale_ipa.c		standard
+ +bsd/dev/annibale/annibale_qtee.c	standard
+ +bsd/dev/annibale/annibale_modem.c	standard
+-- 
+2.50.1 (Apple Git-155)
+

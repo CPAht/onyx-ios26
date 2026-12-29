@@ -1,0 +1,97 @@
+From db37cd4fd410f0cbda41d16d000ef0d8031554ba Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 21:34:58 +0800
+Subject: [PATCH 31/36] onyx: B6 BT UART pin truth GPIO40-43 (vs K90 24-27),
+ platform-selected on SE14 0x898000
+
+---
+ xnu/files/bsd/dev/annibale/annibale_bt_uart.c | 32 +++++++++++++++----
+ 1 file changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_bt_uart.c b/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
+index 4c4c79c..d945641 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
++++ b/xnu/files/bsd/dev/annibale/annibale_bt_uart.c
+@@ -8,6 +8,7 @@
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+ #include <machine/machine_routines.h>
++#include <sys/annibale_input.h>
+ #include <sys/sysctl.h>
+ 
+ #include "annibale_bt_private.h"
+@@ -40,9 +41,15 @@ static const uint32_t s6_parent_hz[8] = { 19200000, 600000000, 0, 0, 0, 0, 30000
+ /* ---- pins ------------------------------------------------------------------------------------------ */
+ 
+ #define TLMM_PHYS               0x0f100000UL
+-#define PIN_FIRST               24
++/* K90 (annibale): GPIO24 CTS, 25 RFR, 26 TX, 27 RX.
++ * onyx (SM8735):   DTB qupv3_se14_4uart_pins at 5727 = GPIO40 CTS (bias-disable),
++ *                  41 RTS (pull-down), 42 TX (pull-up), 43 RX (pull-down),
++ *                  function qup2_se6_l0 on the same SE14 (0x898000) / wrapper 2 engine 6. */
++#define PIN_FIRST_K90           24u
++#define PIN_FIRST_ONYX          40u
++static uint32_t bt_pin_first = PIN_FIRST_K90;
+ #define PIN_COUNT               4
+-#define PIN_CTL(p)              (base + 0x1000UL * ((p) - PIN_FIRST))
++#define PIN_CTL(p)              (base + 0x1000UL * ((p) - bt_pin_first))
+ #define PIN_FUNC1               (1u << 2)
+ #define PIN_PULL_DOWN           1u
+ #define PIN_PULL_UP             3u
+@@ -242,6 +249,12 @@ clock_rate(void)
+ 	return true;
+ }
+ 
++static void
++bt_select_pins(void)
++{
++	bt_pin_first = annibale_platform_is_onyx() ? PIN_FIRST_ONYX : PIN_FIRST_K90;
++}
++
+ static void
+ pins(vm_offset_t base, bool uart)
+ {
+@@ -250,30 +263,35 @@ pins(vm_offset_t base, bool uart)
+ 	uint32_t before[PIN_COUNT];
+ 
+ 	for (unsigned i = 0; i < PIN_COUNT; i++) {
+-		vm_offset_t ctl = PIN_CTL(PIN_FIRST + i);
++		vm_offset_t ctl = PIN_CTL(bt_pin_first + i);
+ 
+ 		before[i] = rd(ctl);
+ 		uint32_t mode = uart ? PIN_FUNC1 | active[i] : parked[i];
+ 		wr(ctl, mode | ((before[i] & PIN_EGPIO) ? PIN_EGPIO_OURS : 0));
+ 	}
+-	bt_say("bt: pins: GPIO24-27 %#x %#x %#x %#x -> %#x %#x %#x %#x\n", before[0], before[1], before[2], before[3],
+-	    rd(PIN_CTL(24)), rd(PIN_CTL(25)), rd(PIN_CTL(26)), rd(PIN_CTL(27)));
++	bt_say("bt: pins: GPIO%u..%u %#x %#x %#x %#x -> %#x %#x %#x %#x\n",
++	    bt_pin_first, bt_pin_first + PIN_COUNT - 1,
++	    before[0], before[1], before[2], before[3],
++	    rd(PIN_CTL(bt_pin_first)), rd(PIN_CTL(bt_pin_first + 1)),
++	    rd(PIN_CTL(bt_pin_first + 2)), rd(PIN_CTL(bt_pin_first + 3)));
+ }
+ 
+ void
+ annibale_bt_uart_park(vm_offset_t tlmm_base)
+ {
+-	pins(tlmm_base + 0x1000UL * PIN_FIRST, false);
++	bt_select_pins();
++	pins(tlmm_base + 0x1000UL * bt_pin_first, false);
+ }
+ 
+ bool
+ annibale_bt_uart_open(void)
+ {
++	bt_select_pins();
+ 	uint32_t fw;
+ 	int i;
+ 
+ 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+-	tlmm = ml_io_map(TLMM_PHYS + 0x1000UL * PIN_FIRST, 0x1000UL * PIN_COUNT);
++	tlmm = ml_io_map(TLMM_PHYS + 0x1000UL * bt_pin_first, 0x1000UL * PIN_COUNT);
+ 	se = ml_io_map(SE14_PHYS, SE14_SIZE);
+ 	if (gcc == 0 || tlmm == 0 || se == 0) {
+ 		bt_say("bt: stop: mapping GCC, TLMM or SE14 failed\n");
+-- 
+2.50.1 (Apple Git-155)
+

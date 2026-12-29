@@ -1,0 +1,29 @@
+From 1f2e5c86eb5915de87e30bcdfd582dfba4c6c4b4 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Tue, 29 Dec 2026 07:34:57 +0800
+Subject: [PATCH 34/36] onyx: start AW8697 probe after USB CDC console init
+
+---
+ xnu/files/bsd/dev/annibale/annibale_audio.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_audio.c b/xnu/files/bsd/dev/annibale/annibale_audio.c
+index fa53996..8816e15 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_audio.c
++++ b/xnu/files/bsd/dev/annibale/annibale_audio.c
+@@ -534,11 +534,11 @@ annibale_audio_init(void)
+ 	audio_recording_init();
+ 	annibale_virtio_sound_init();
+ 	annibale_haptic_init();
+-	annibale_aw8697_init();
+ 	annibale_sensors_onyx_init();   /* boot-arg sensors_onyx=1: onyx sensor island */
+ 	annibale_buttons_init();
+ 	annibale_battery_init();
+ 	annibale_usb_debug_init();        /* boot-arg qcom-usb-debug=1: USB CDC console (usbcdc/) */
++	annibale_aw8697_init();         /* boot-arg aw_haptic=1: after USB CDC so its probe lines can be captured */
+ 	annibale_auto_reboot_arm();
+ 	annibale_torch_init();
+ 	extern void annibale_adsp_init(void);
+-- 
+2.50.1 (Apple Git-155)
+

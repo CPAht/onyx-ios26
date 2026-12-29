@@ -1,0 +1,1075 @@
+From b9e2ed20a14a802c56c850794325489aa92b3aa1 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 21:17:25 +0800
+Subject: [PATCH 29/36] onyx: B4 sensor island driver annibale_sensors_onyx.c
+ (4 chips, SE probe, official datasheet registers, factory cal)
+
+---
+ xnu/files/bsd/dev/annibale/annibale_audio.c   |   1 +
+ xnu/files/bsd/dev/annibale/annibale_sensors.c | 121 ++-
+ .../bsd/dev/annibale/annibale_sensors_onyx.c  | 824 ++++++++++++++++++
+ xnu/files/bsd/sys/annibale_audio.h            |   1 +
+ xnu26/patches/04-bsd%conf%files.patch         |   1 +
+ 5 files changed, 918 insertions(+), 30 deletions(-)
+ create mode 100644 xnu/files/bsd/dev/annibale/annibale_sensors_onyx.c
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_audio.c b/xnu/files/bsd/dev/annibale/annibale_audio.c
+index e96d398..fa53996 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_audio.c
++++ b/xnu/files/bsd/dev/annibale/annibale_audio.c
+@@ -535,6 +535,7 @@ annibale_audio_init(void)
+ 	annibale_virtio_sound_init();
+ 	annibale_haptic_init();
+ 	annibale_aw8697_init();
++	annibale_sensors_onyx_init();   /* boot-arg sensors_onyx=1: onyx sensor island */
+ 	annibale_buttons_init();
+ 	annibale_battery_init();
+ 	annibale_usb_debug_init();        /* boot-arg qcom-usb-debug=1: USB CDC console (usbcdc/) */
+diff --git a/xnu/files/bsd/dev/annibale/annibale_sensors.c b/xnu/files/bsd/dev/annibale/annibale_sensors.c
+index 866a566..e95de50 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_sensors.c
++++ b/xnu/files/bsd/dev/annibale/annibale_sensors.c
+@@ -47,6 +47,13 @@
+ 
+ extern int annibale_spu_set_virtual_id(uint64_t value);
+ extern int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
++/* onyx (SM8735) sensor island hardware path; ABI stays in this file. */
++extern void annibale_sensors_onyx_start(void);
++extern void annibale_sensors_onyx_poll(void);
++extern int annibale_sensors_onyx_accel_xyz(int32_t xyz[3], uint64_t * received_at);
++extern int annibale_sensors_onyx_gyro_xyz(int32_t xyz[3], uint64_t * received_at);
++extern int annibale_sensors_onyx_mag_xyz(int32_t xyz[3], uint64_t * received_at);
++extern int annibale_sensors_onyx_motion_ioctl(u_long cmd, void *data);
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+@@ -103,6 +110,7 @@ static LCK_MTX_DECLARE(sensors_lck, &sensors_lck_grp);
+ 
+ static vm_offset_t gcc_base, tlmm_base;
+ static bool initialized;
++static bool onyx_sensors_mode;  /* boot-arg sensors_onyx=1: onyx island, no K90 GPIO access */
+ static int hw_i2c_mode;
+ static uint32_t accel_diag_enabled, gyro_diag_enabled, mag_diag_enabled;
+ static int probe_mode;
+@@ -430,6 +438,9 @@ annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at)
+ 	if (xyz == NULL || received_at == NULL) {
+ 		return EINVAL;
+ 	}
++	if (onyx_sensors_mode) {
++		return annibale_sensors_onyx_accel_xyz(xyz, received_at);
++	}
+ 	lck_mtx_lock(&sensors_lck);
+ 	if (!ssc_srv_up || !ssc_accel.suid.valid || ssc_accel.sample.received_at == 0) {
+ 		lck_mtx_unlock(&sensors_lck);
+@@ -447,6 +458,9 @@ annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at)
+ 	if (xyz == NULL || received_at == NULL) {
+ 		return EINVAL;
+ 	}
++	if (onyx_sensors_mode) {
++		return annibale_sensors_onyx_mag_xyz(xyz, received_at);
++	}
+ 	lck_mtx_lock(&sensors_lck);
+ 	if (!ssc_srv_up || !ssc_mag.suid.valid || ssc_mag.sample.received_at == 0) {
+ 		lck_mtx_unlock(&sensors_lck);
+@@ -653,6 +667,21 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ static int
+ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+ {
++	if (onyx_sensors_mode) {
++		switch (cmd) {
++		case ANNIBALE_SENSORS_GET_ACCEL_V1:
++		case ANNIBALE_SENSORS_GET_ACCEL_V2:
++		case ANNIBALE_SENSORS_GET_GYRO_V1:
++		case ANNIBALE_SENSORS_GET_GYRO_V2:
++		case ANNIBALE_SENSORS_GET_MAG_V1:
++		case ANNIBALE_SENSORS_GET_MAG_V2:
++			if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
++			return annibale_sensors_onyx_motion_ioctl(cmd, data);
++		default:
++			break;
++		}
++	}
++
+ 	switch (cmd) {
+ 	case ANNIBALE_SENSORS_GET_ACCEL_V1:
+ 	case ANNIBALE_SENSORS_GET_ACCEL_V2:
+@@ -818,6 +847,13 @@ parse_rails_boot_arg(void)
+ static void
+ sensors_thread(__unused void *parameter, __unused wait_result_t result)
+ {
++	if (onyx_sensors_mode) {
++		annibale_sensors_onyx_start();
++		for (;;) {
++			annibale_sensors_onyx_poll();
++			delay_for_interval(250, NSEC_PER_MSEC);
++		}
++	}
+ 	tlmm_base = ml_io_map(TLMM_BASE_PHYS, TLMM_MAP_SIZE);
+ 	if (hw_i2c_mode > 0 || probe_mode > 0 || scan_group_count != 0) {
+ 		gcc_base = ml_io_map(GCC_BASE_PHYS, GCC_MAP_SIZE);
+@@ -856,45 +892,69 @@ void
+ annibale_sensors_init(void)
+ {
+ 	thread_t thread;
+-	uint32_t boot_lux = 0, boot_prox = 0;
++	uint32_t boot_lux = 0, boot_prox = 0, onyx_requested = 0;
+ 	int major;
+ 
+-	if (!annibale_platform_is_annibale() || initialized) {
++	PE_parse_boot_argn("sensors_onyx", &onyx_requested, sizeof(onyx_requested));
++	onyx_sensors_mode = (onyx_requested == 1u);
++	if (initialized || (!onyx_sensors_mode && !annibale_platform_is_annibale())) {
+ 		return;
+ 	}
+ 	initialized = true;
+ 
+ 	lck_mtx_lock(&sensors_lck);
+-	if (PE_parse_boot_argn("als_lux", &boot_lux, sizeof(boot_lux)) && boot_lux <= 100000) {
+-		sensor_state.sample.als_lux = boot_lux;
+-		sensor_state.sample.clear_raw = boot_lux * 4;
+-		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+-		record_environment_locked(ENV_ALS, false);
+-	}
+-	if (PE_parse_boot_argn("prox_near", &boot_prox, sizeof(boot_prox))) {
+-		sensor_state.sample.prox_near = boot_prox ? 1 : 0;
+-		sensor_state.sample.prox_distance_mm = boot_prox ? 0 : 50;
+-		sensor_state.sample.prox_raw = boot_prox ? (ANNIBALE_GLS6151_PROX_NEAR + 200) : ANNIBALE_GLS6151_PROX_OFFSET;
+-		record_environment_locked(ENV_PROX, false);
+-		/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
++	if (!onyx_sensors_mode) {
++		if (PE_parse_boot_argn("als_lux", &boot_lux, sizeof(boot_lux)) && boot_lux <= 100000) {
++			sensor_state.sample.als_lux = boot_lux;
++			sensor_state.sample.clear_raw = boot_lux * 4;
++			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
++			record_environment_locked(ENV_ALS, false);
++		}
++		if (PE_parse_boot_argn("prox_near", &boot_prox, sizeof(boot_prox))) {
++			sensor_state.sample.prox_near = boot_prox ? 1 : 0;
++			sensor_state.sample.prox_distance_mm = boot_prox ? 0 : 50;
++			sensor_state.sample.prox_raw = boot_prox ? (ANNIBALE_GLS6151_PROX_NEAR + 200) : ANNIBALE_GLS6151_PROX_OFFSET;
++			record_environment_locked(ENV_PROX, false);
++			/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
++		}
++	} else {
++		/* onyx: K90 gls6151 thresholds do not apply; ALS/prox are injection-driven until
++		 * the tsl2522_fb DAF raw->lux correlation is verified on-device. */
++		sensor_state.prox_crosstalk = 0;
++		sensor_state.prox_near_thresh = 0;
++		sensor_state.prox_far_thresh = 0;
++		sensor_state.als_scale_milli = 991;     /* tsl2522_fb fac_cal.scale 0.991277 */
++		if (PE_parse_boot_argn("als_lux", &boot_lux, sizeof(boot_lux)) && boot_lux <= 100000) {
++			sensor_state.sample.als_lux = boot_lux;
++			sensor_state.sample.clear_raw = boot_lux * 4;
++			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
++			record_environment_locked(ENV_ALS, false);
++		}
++		if (PE_parse_boot_argn("prox_near", &boot_prox, sizeof(boot_prox))) {
++			sensor_state.sample.prox_near = boot_prox ? 1 : 0;
++			sensor_state.sample.prox_distance_mm = boot_prox ? 0 : 50;
++			record_environment_locked(ENV_PROX, false);
++		}
+ 	}
+ 	lck_mtx_unlock(&sensors_lck);
+-	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
+-	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
+-	PE_parse_boot_argn("sensors_mag_diag", &mag_diag_enabled, sizeof(mag_diag_enabled));
+-	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
+-	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
+-	parse_scan_boot_arg();
+-	parse_rails_boot_arg();
+-	/* The scan replaces the hardware paths for the boot: its pin-localization verdict decides
+-	 * where the driver points next, and the gpio16/17 bitbang of the retired assignment must not
+-	 * run in a scan round (it breaks the WCN7850 WLAN enable, see the scan's header comment). */
+-	if (scan_group_count != 0) {
+-		if (hw_i2c_mode > 0 || probe_mode > 0) {
+-			say("sensors: sensors_scan present, sensors_hw_i2c/sensors_probe disengaged\n");
++	if (!onyx_sensors_mode) {
++		PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
++		PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
++		PE_parse_boot_argn("sensors_mag_diag", &mag_diag_enabled, sizeof(mag_diag_enabled));
++		PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
++		PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
++		parse_scan_boot_arg();
++		parse_rails_boot_arg();
++		/* The scan replaces the hardware paths for the boot: its pin-localization verdict decides
++		 * where the driver points next, and the gpio16/17 bitbang of the retired assignment must not
++		 * run in a scan round (it breaks the WCN7850 WLAN enable, see the scan's header comment). */
++		if (scan_group_count != 0) {
++			if (hw_i2c_mode > 0 || probe_mode > 0) {
++				say("sensors: sensors_scan present, sensors_hw_i2c/sensors_probe disengaged\n");
++			}
++			hw_i2c_mode = 0;
++			probe_mode = 0;
+ 		}
+-		hw_i2c_mode = 0;
+-		probe_mode = 0;
+ 	}
+ 	sensor_state.sample.timestamp = mach_absolute_time();
+ 
+@@ -904,7 +964,8 @@ annibale_sensors_init(void)
+ 		say("sensors: /dev/annibale-sensors cannot be made\n");
+ 		return;
+ 	}
+-	say("sensors: /dev/annibale-sensors ready (kern.annibale.als_lux=%u, kern.annibale.prox_near=%u)\n",
++	say("sensors: /dev/annibale-sensors ready (%s; kern.annibale.als_lux=%u, kern.annibale.prox_near=%u)\n",
++	    onyx_sensors_mode ? "onyx island" : "annibale K90",
+ 	    sensor_state.sample.als_lux, sensor_state.sample.prox_near);
+ 
+ 	if (kernel_thread_start(sensors_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/xnu/files/bsd/dev/annibale/annibale_sensors_onyx.c b/xnu/files/bsd/dev/annibale/annibale_sensors_onyx.c
+new file mode 100644
+index 0000000..7bb31d8
+--- /dev/null
++++ b/xnu/files/bsd/dev/annibale/annibale_sensors_onyx.c
+@@ -0,0 +1,824 @@
++/*
++ * onyx (Redmi Turbo 4 Pro / POCO F7, SM8735) sensor island driver.
++ *
++ * Hardware truth: docs/analysis/2026-12-28-b4-sensors-onyx-truth.md in onyx-ios26,
++ * derived read-only from /mnt/vendor/persist/sensors/registry/registry (191 files),
++ * /odm/etc/sensors/config (65 files), dumpsys sensorservice, and the ADSP firmware
++ * bus strings in adsp.b24. Only four physical chips are active on this SKU:
++ *
++ *   lsm6dsv     IMU (accel+gyro)  SPI bus_instance=3, CS0,          IRQ GPIO136
++ *   qmc630x     magnetometer      I2C bus_instance=2, slave 0x2C,   IRQ GPIO119
++ *   tsl2522_fb  front ALS+Prox    I2C bus_instance=4, slave 0x39,   IRQ GPIO154
++ *   sip1328     rear ALS+flicker  I2C bus_instance=8, slave 0x5B,   IRQ GPIO35
++ *
++ * bus_type: 0=I2C, 1=SPI, 3=I3C (ADSP firmware string). bus_instance is the SSC/QSH
++ * QUP instance number, NOT AP SE+1 (SE+1 would collide with AP-owned SE3 and SE7).
++ * The mapping from bus_instance to physical SE pins is therefore PROBED at boot, never
++ * guessed: five AP-DT-disabled candidate SEs are scanned by bitbang ACK / WHO_AM_I, and
++ * the verdict is printed to the console so it can be recorded in the truth document.
++ *
++ * Datasheets archived under evidence/Turbo4Pro/sensors/datasheets/:
++ *   - ST LSM6DSV DS13476 Rev 5: WHO_AM_I 0x0F=0x70, CTRL1 0x10, CTRL2 0x11,
++ *     CTRL3 0x12 (BDU 0x40, IF_INC 0x04), CTRL6 0x15 (FS_G), CTRL8 0x17 (FS_XL),
++ *     STATUS 0x1E, OUTX_L_G 0x22, OUTX_L_A 0x28, SPI mode 3.
++ *   - QST QMC6308 Datasheet Rev F: Chip ID 0x00=0x80, data 0x01..0x06,
++ *     STATUS 0x09 (DRDY bit0, read clears), CTRL1 0x0A, CTRL2 0x0B.
++ *   - ams OSRAM TSL2522 DS001058 v6-00: ID 0x92=0x5C, ENABLE 0x80 (PON bit0, AEN bit1),
++ *     MEAS_MODE0 0x81, STATUS 0x93, ALS_STATUS 0x94, ALS_DATA0/1 0x95..0x98,
++ *     STATUS2 0x9D (ALS_DATA_VALID bit6), CONTROL 0xB1 (SOFT_RESET bit3).
++ *   - SIP1328 has no public register map: ACK presence only, no register traffic.
++ *
++ * Publication boundary: no fabricated values. ALS lux from TSL2522/DGF correlation is
++ * not asserted as HW_I2C until the on-device raw->lux conversion is verified; the
++ * /dev/annibale-sensors injection path (als_lux= boot-arg, sysctl, writes) remains
++ * available for input26-service bring-up. Motion channels (accel/gyro/mag) are published
++ * with real register readouts and the factory calibration from persist/sensors.
++ *
++ * This file owns the onyx hardware only. /dev/annibale-sensors, sysctl
++ * kern.annibale.als_lux / prox_near, and the ANNIBALE_SENSORS_* ioctl ABI are provided
++ * by annibale_sensors.c, so input26-service needs no changes. Boot-arg sensors_onyx=1.
++ */
++
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/annibale_audio.h>
++#include <sys/annibale_input.h>
++#include <sys/annibale_sensors.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/systm.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void loader_log_line(const char *line);
++extern bool disable_serial_output;
++extern bool disable_kprintf_output;
++
++void annibale_sensors_onyx_start(void);
++void annibale_sensors_onyx_poll(void);
++int annibale_sensors_onyx_accel_xyz(int32_t xyz[3], uint64_t * received_at);
++int annibale_sensors_onyx_gyro_xyz(int32_t xyz[3], uint64_t * received_at);
++int annibale_sensors_onyx_mag_xyz(int32_t xyz[3], uint64_t * received_at);
++int annibale_sensors_onyx_motion_ioctl(u_long cmd, void *data);
++
++#define ONYX_TLMM_BASE_PHYS     0x0f100000UL
++#define ONYX_TLMM_MAP_SIZE      0x00100000UL
++#define ONYX_GPIO_INVALID       0xffffu
++
++/* Open-drain bitbang I2C primitives (sns_tlmm_config_pin / od_i2c_* / tlmm_base). */
++static vm_offset_t tlmm_base;
++#include "annibale_sensors_i2c.inc"
++
++/* ---- Candidate SE pool (AP DT: i2c and spi both disabled) -------------------------- */
++
++struct onyx_se_candidate {
++	const char *name;
++	uint32_t se;
++	uint32_t sda_gpio;              /* also SPI MISO */
++	uint32_t scl_gpio;              /* also SPI MOSI */
++	uint32_t spi_clk_gpio;
++	uint32_t spi_cs_gpio;
++};
++
++static const struct onyx_se_candidate onyx_se_pool[] = {
++	{ "SE1",  1u,  4u,   5u,   6u,   7u },
++	{ "SE2",  2u,  8u,   9u,  10u,  11u },
++	{ "SE9",  9u, 179u, 180u, ONYX_GPIO_INVALID, ONYX_GPIO_INVALID },
++	{ "SE12", 12u, 32u,  33u,  34u,  35u },
++	{ "SE13", 13u, 20u,  21u,  22u,  23u },
++};
++#define ONYX_SE_COUNT   (sizeof(onyx_se_pool) / sizeof(onyx_se_pool[0]))
++
++/* SE12 SPI CS is GPIO35, which is sip1328's DRI IRQ: exclude it from SPI candidates. */
++#define ONYX_IMU_SPI_EXCLUDE_SE  12u
++
++#define ONYX_QMC_ADDR   0x2cu
++#define ONYX_TSL_ADDR   0x39u
++#define ONYX_SIP_ADDR   0x5bu
++#define ONYX_SAR_ADDR   0x12u           /* aw963xx in config, not active on this SKU */
++
++/* Chip IDs verified from official datasheets. */
++#define ONYX_LSM_WHO_AM_I_REG    0x0fu
++#define ONYX_LSM_WHO_AM_I        0x70u   /* LSM6DSV (DS13476) */
++#define ONYX_LSM_16BX_WHO_AM_I   0x71u   /* LSM6DSV16BX alternate, logged distinctly */
++#define ONYX_QMC_ID_REG          0x00u
++#define ONYX_QMC_ID              0x80u   /* QMC6308 Rev F */
++#define ONYX_TSL_ID_REG          0x92u
++#define ONYX_TSL_ID              0x5cu   /* TSL25223 (DS001058) */
++
++/* LSM6DSV registers and documented settings (DS13476 Rev 5). */
++#define ONYX_LSM_CTRL1           0x10u
++#define ONYX_LSM_CTRL2           0x11u
++#define ONYX_LSM_CTRL3           0x12u
++#define ONYX_LSM_CTRL6           0x15u
++#define ONYX_LSM_CTRL8           0x17u
++#define ONYX_LSM_STATUS          0x1eu
++#define ONYX_LSM_OUT_G           0x22u
++#define ONYX_LSM_OUT_A           0x28u
++#define ONYX_LSM_CTRL3_SET       (0x40u | 0x04u)  /* BDU + IF_INC, reset bits 0 */
++#define ONYX_LSM_ODR_120HZ       0x06u            /* accel and gyro 120 Hz, within 20..500 */
++#define ONYX_LSM_FS_G_1000DPS    0x03u            /* CTRL6[3:0]=0011 -> 35 mdps/LSB */
++#define ONYX_LSM_FS_XL_4G        0x01u            /* CTRL8[1:0]=01   -> 0.122 mg/LSB */
++
++/* QMC6308 registers and documented settings (Rev F §7.1 / §9). */
++#define ONYX_QMC_DATA_X_L        0x01u
++#define ONYX_QMC_STATUS          0x09u
++#define ONYX_QMC_CTRL1           0x0au
++#define ONYX_QMC_CTRL2           0x0bu
++#define ONYX_QMC_CTRL1_NORMAL    0xcdu            /* OSR2=8 OSR1=8 ODR=200Hz Normal */
++#define ONYX_QMC_CTRL2_30G       0x00u            /* Set/Reset on, ±30 G */
++#define ONYX_QMC_DRDY            (1u << 0)
++
++/* TSL2522 registers (DS001058 v6-00 §10). */
++#define ONYX_TSL_ENABLE          0x80u
++#define ONYX_TSL_ENABLE_PON_AEN  0x03u
++#define ONYX_TSL_STATUS          0x93u
++#define ONYX_TSL_ALS_STATUS      0x94u
++#define ONYX_TSL_ALS_DATA0       0x95u
++#define ONYX_TSL_STATUS2         0x9du
++#define ONYX_TSL_ALS_VALID       (1u << 6)
++#define ONYX_TSL_CONTROL         0xb1u
++#define ONYX_TSL_SOFT_RESET      (1u << 3)
++
++/* ---- Factory calibration from persist/sensors/registry ------------------------------ */
++
++/* lsm6dsv fac_cal.bias: accel m/s^2, gyro rad/s; corr_mat = identity.
++ * Converted to mm/s^2 and mrad/s for the ANNIBALE_SENSORS_* ABI. */
++static const int32_t onyx_accel_bias_milli[3] = { -108, -193, -25 };
++static const int32_t onyx_gyro_bias_milli[3]  = { 2, -3, -5 };
++
++/* qmc630x fac_cal.corr_mat (fixed point 1e6), bias = (0,0,0). */
++static const int64_t onyx_mag_corr_mat[3][3] = {
++	{  997858LL,  33932LL, -53680LL },
++	{   31764LL, 963268LL,  -6398LL },
++	{   45232LL,  -6694LL, 1012640LL },
++};
++
++/* tsl2522_fb fac_cal.scale=0.991277 -> 991 milli; custom_cal coefficients (Xiaomi DAF),
++ * recorded here for the userland DAF stage; not used to fabricate kernel lux. */
++#define ONYX_TSL_ALS_SCALE_MILLI   991u
++#define ONYX_TSL_COEF_0_A          1231190LL       /* 1.23119  x 1e6 */
++#define ONYX_TSL_COEF_1_A          0LL
++#define ONYX_TSL_DGF_A             67409LL         /* 67.409   x 1e3 */
++#define ONYX_TSL_COEF_0_B          1162000LL       /* 1.162    x 1e6 */
++#define ONYX_TSL_COEF_1_B          -291000LL       /* -0.291   x 1e6 */
++#define ONYX_TSL_DGF_B             58103LL         /* 58.103   x 1e3 */
++#define ONYX_TSL_IR_THR_MILLI      702u            /* 0.702 */
++
++/* sip1328 fac_cal.scale=1.03627 -> 1036 milli; coefficient[0..7] from registry. */
++#define ONYX_SIP_ALS_SCALE_MILLI   1036u
++static const int32_t onyx_sip_coeff_milli[8] = {
++	52697, 41313, 38386, 38386, 18672, 2815, 2815, 0
++};
++
++/* IRQs from registry dri_irq_num (TLMM GPIO). */
++#define ONYX_IRQ_LSM_GPIO   136u
++#define ONYX_IRQ_QMC_GPIO   119u
++#define ONYX_IRQ_TSL_GPIO   154u
++#define ONYX_IRQ_SIP_GPIO    35u
++
++/* ---- Probe results and live motion caches ------------------------------------------ */
++
++static LCK_GRP_DECLARE(onyx_sns_lck_grp, "onyx-sensors");
++static LCK_MTX_DECLARE(onyx_sns_lck, &onyx_sns_lck_grp);
++
++struct onyx_bus_binding {
++	bool found;
++	uint32_t se;
++	const struct onyx_se_candidate *cand;
++};
++
++static struct onyx_bus_binding onyx_qmc_bus;      /* I2C, bus_instance 2 */
++static struct onyx_bus_binding onyx_tsl_bus;      /* I2C, bus_instance 4 */
++static struct onyx_bus_binding onyx_sip_bus;      /* I2C, bus_instance 8 */
++static struct onyx_bus_binding onyx_lsm_bus;      /* SPI, bus_instance 3 */
++
++static bool onyx_qmc_online, onyx_lsm_online, onyx_tsl_online;
++static uint32_t onyx_force_probe;       /* sensors_onyx_force_probe=1 overrides the TLMM func guard */
++static uint32_t onyx_tsl_clear_raw, onyx_tsl_ir_raw;
++static uint64_t onyx_tsl_raw_at;
++
++struct onyx_motion_cache {
++	int32_t xyz[3];
++	uint64_t received_at;
++	uint32_t sequence;
++};
++static struct onyx_motion_cache onyx_accel, onyx_gyro, onyx_mag;
++
++static int onyx_say(const char *format, ...) __printflike(1, 2);
++
++static int
++onyx_say(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	if (!ml_get_interrupts_enabled() ||
++	    disable_serial_output || disable_kprintf_output) {
++		loader_log_line(line);
++	} else {
++		printf("%s", line);
++	}
++	return length;
++}
++
++/* ---- SPI bitbang (LSM6DSV mode 3: idle high, shift on falling, sample on rising) ---- */
++
++static uint32_t
++onyx_pin_cfg(uint32_t pin)
++{
++	if (tlmm_base == 0 || pin >= 220) {
++		return 0;
++	}
++	return sns_reg_rd(tlmm_base, pin * 0x1000u);
++}
++
++static uint32_t
++onyx_pin_func(uint32_t pin)
++{
++	return (onyx_pin_cfg(pin) >> 2) & 0xfu;
++}
++
++static void
++onyx_gpio_out(uint32_t pin, bool high)
++{
++	sns_tlmm_config_pin(pin, 0, 1, 4, true, high);
++}
++
++static void
++onyx_gpio_in(uint32_t pin)
++{
++	sns_tlmm_config_pin(pin, 0, 1, 4, false, false);
++}
++
++static void
++onyx_spi_cs(uint32_t pin, bool assert_low)
++{
++	onyx_gpio_out(pin, !assert_low);
++	delay_for_interval(2, NSEC_PER_USEC);
++}
++
++static void
++onyx_spi_clk(uint32_t pin, bool high)
++{
++	onyx_gpio_out(pin, high);
++	delay_for_interval(2, NSEC_PER_USEC);
++}
++
++static uint8_t
++onyx_spi_xfer8(uint32_t clk_pin, uint32_t mosi_pin, uint32_t miso_pin, uint8_t tx)
++{
++	uint8_t rx = 0;
++
++	for (int bit = 7; bit >= 0; bit--) {
++		onyx_spi_clk(clk_pin, false);
++		onyx_gpio_out(mosi_pin, ((tx >> bit) & 1u) != 0);
++		onyx_spi_clk(clk_pin, true);
++		if (sns_tlmm_get_in(miso_pin)) {
++			rx |= (uint8_t)(1u << bit);
++		}
++	}
++	return rx;
++}
++
++static uint8_t
++onyx_spi_read_reg(const struct onyx_se_candidate *c, uint8_t reg)
++{
++	uint8_t value;
++
++	onyx_spi_clk(c->spi_clk_gpio, true);
++	onyx_spi_cs(c->spi_cs_gpio, true);
++	(void)onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio,
++	    (uint8_t)(0x80u | reg));
++	value = onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio, 0x00u);
++	onyx_spi_cs(c->spi_cs_gpio, false);
++	onyx_gpio_in(c->sda_gpio);
++	onyx_gpio_in(c->scl_gpio);
++	onyx_gpio_in(c->spi_clk_gpio);
++	onyx_gpio_in(c->spi_cs_gpio);
++	return value;
++}
++
++static void
++onyx_spi_write_reg(const struct onyx_se_candidate *c, uint8_t reg, uint8_t value)
++{
++	onyx_spi_clk(c->spi_clk_gpio, true);
++	onyx_spi_cs(c->spi_cs_gpio, true);
++	(void)onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio, reg);
++	(void)onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio, value);
++	onyx_spi_cs(c->spi_cs_gpio, false);
++	onyx_gpio_in(c->sda_gpio);
++	onyx_gpio_in(c->scl_gpio);
++	onyx_gpio_in(c->spi_clk_gpio);
++	onyx_gpio_in(c->spi_cs_gpio);
++}
++
++/* Read len bytes starting at reg with IF_INC (first byte is [0x80 | reg], then dummy bytes). */
++static bool
++onyx_spi_read_burst(const struct onyx_se_candidate *c, uint8_t reg, uint8_t *out, uint32_t len)
++{
++	if (len == 0 || len > 12) {
++		return false;
++	}
++	onyx_spi_clk(c->spi_clk_gpio, true);
++	onyx_spi_cs(c->spi_cs_gpio, true);
++	(void)onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio,
++	    (uint8_t)(0x80u | reg));
++	for (uint32_t i = 0; i < len; i++) {
++		out[i] = onyx_spi_xfer8(c->spi_clk_gpio, c->scl_gpio, c->sda_gpio, 0x00u);
++	}
++	onyx_spi_cs(c->spi_cs_gpio, false);
++	onyx_gpio_in(c->sda_gpio);
++	onyx_gpio_in(c->scl_gpio);
++	onyx_gpio_in(c->spi_clk_gpio);
++	onyx_gpio_in(c->spi_cs_gpio);
++	return true;
++}
++
++/* ---- Candidate pin ownership check (no guessed GCC clock offsets) ------------------- */
++
++static bool
++onyx_se_pins_free(const struct onyx_se_candidate *c, bool want_spi)
++{
++	uint32_t pins[4] = { c->sda_gpio, c->scl_gpio, c->spi_clk_gpio, c->spi_cs_gpio };
++	uint32_t count = want_spi ? 4u : 2u;
++
++	for (uint32_t i = 0; i < count; i++) {
++		if (pins[i] == ONYX_GPIO_INVALID || pins[i] >= 220u) {
++			return false;
++		}
++		/* Non-zero function means an active block (QUP/SPMI/etc.) owns the pin. */
++		if (onyx_pin_func(pins[i]) != 0u && onyx_force_probe != 1u) {
++			onyx_say("onyx-sensors: %s GPIO%u func=%u owned, skipping "
++			    "(sensors_onyx_force_probe=1 to override)\n",
++			    c->name, pins[i], onyx_pin_func(pins[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++onyx_release_i2c_pins(const struct onyx_se_candidate *c)
++{
++	onyx_gpio_in(c->sda_gpio);
++	onyx_gpio_in(c->scl_gpio);
++}
++
++static bool
++onyx_i2c_read_reg(const struct onyx_se_candidate *c, uint8_t slave, uint8_t reg,
++    uint8_t *out, uint32_t len)
++{
++	uint8_t addr = reg;
++
++	return od_i2c_read_regs(c->sda_gpio, c->scl_gpio, slave, &addr, 1, out, len);
++}
++
++static bool
++onyx_i2c_write_reg(const struct onyx_se_candidate *c, uint8_t slave,
++    uint8_t reg, uint8_t value)
++{
++	uint8_t bytes[2] = { reg, value };
++
++	return od_i2c_write_bytes(c->sda_gpio, c->scl_gpio, slave, bytes, 2u);
++}
++
++static void
++onyx_bus_bind(struct onyx_bus_binding *binding, const struct onyx_se_candidate *c)
++{
++	if (binding->found) {
++		return;
++	}
++	binding->found = true;
++	binding->se = c->se;
++	binding->cand = c;
++}
++
++/* ---- Boot probe: resolve bus_instance -> physical SE, zero guesswork ---------------- */
++
++static void
++onyx_probe_buses(void)
++{
++	static const uint8_t i2c_addrs[] = { ONYX_QMC_ADDR, ONYX_TSL_ADDR, ONYX_SIP_ADDR, ONYX_SAR_ADDR };
++
++	onyx_say("onyx-sensors: probe start (5 disabled SE candidates, no bus_instance guess)\n");
++
++	for (uint32_t i = 0; i < ONYX_SE_COUNT; i++) {
++		const struct onyx_se_candidate *c = &onyx_se_pool[i];
++
++		if (!onyx_se_pins_free(c, false)) {
++			continue;
++		}
++		for (uint32_t a = 0; a < sizeof(i2c_addrs); a++) {
++			uint8_t addr = i2c_addrs[a];
++			uint8_t id = 0;
++
++			if (!od_i2c_ack_probe(c->sda_gpio, c->scl_gpio, addr)) {
++				continue;
++			}
++			onyx_say("onyx-sensors: I2C %s (GPIO%u/%u) ACK 0x%02x\n",
++			    c->name, c->sda_gpio, c->scl_gpio, addr);
++			if (addr == ONYX_QMC_ADDR &&
++			    onyx_i2c_read_reg(c, addr, ONYX_QMC_ID_REG, &id, 1)) {
++				onyx_say("onyx-sensors:   qmc630x ChipID(0x00)=0x%02x expect 0x%02x\n",
++				    id, ONYX_QMC_ID);
++				if (id == ONYX_QMC_ID) {
++					onyx_bus_bind(&onyx_qmc_bus, c);
++				}
++			} else if (addr == ONYX_TSL_ADDR &&
++			    onyx_i2c_read_reg(c, addr, ONYX_TSL_ID_REG, &id, 1)) {
++				onyx_say("onyx-sensors:   tsl2522 ID(0x92)=0x%02x expect 0x%02x\n",
++				    id, ONYX_TSL_ID);
++				if (id == ONYX_TSL_ID) {
++					onyx_bus_bind(&onyx_tsl_bus, c);
++				}
++			} else if (addr == ONYX_SIP_ADDR) {
++				/* No public register map: ACK is the only evidence. */
++				onyx_bus_bind(&onyx_sip_bus, c);
++			}
++		}
++		onyx_release_i2c_pins(c);
++	}
++
++	for (uint32_t i = 0; i < ONYX_SE_COUNT; i++) {
++		const struct onyx_se_candidate *c = &onyx_se_pool[i];
++		uint8_t who;
++
++		if (c->se == ONYX_IMU_SPI_EXCLUDE_SE ||
++		    !onyx_se_pins_free(c, true)) {
++			continue;
++		}
++		who = onyx_spi_read_reg(c, ONYX_LSM_WHO_AM_I_REG);
++		if (who == ONYX_LSM_WHO_AM_I || who == ONYX_LSM_16BX_WHO_AM_I) {
++			onyx_say("onyx-sensors: SPI %s (CS GPIO%u) WHO_AM_I(0x0f)=0x%02x (%s)\n",
++			    c->name, c->spi_cs_gpio, who,
++			    who == ONYX_LSM_WHO_AM_I ? "LSM6DSV" : "LSM6DSV16BX");
++			onyx_bus_bind(&onyx_lsm_bus, c);
++		}
++	}
++
++	onyx_say("onyx-sensors: bus map bus3(lsm6dsv)=%s bus2(qmc630x)=%s "
++	    "bus4(tsl2522)=%s bus8(sip1328)=%s; IRQs 136/119/154/35\n",
++	    onyx_lsm_bus.found ? onyx_lsm_bus.cand->name : "UNRESOLVED",
++	    onyx_qmc_bus.found ? onyx_qmc_bus.cand->name : "UNRESOLVED",
++	    onyx_tsl_bus.found ? onyx_tsl_bus.cand->name : "UNRESOLVED",
++	    onyx_sip_bus.found ? onyx_sip_bus.cand->name : "UNRESOLVED");
++}
++
++/* ---- Chip bring-up ----------------------------------------------------------------- */
++
++static void
++onyx_lsm_bring_up(void)
++{
++	const struct onyx_se_candidate *c = onyx_lsm_bus.cand;
++
++	if (!onyx_lsm_bus.found) {
++		return;
++	}
++	onyx_spi_write_reg(c, ONYX_LSM_CTRL3, ONYX_LSM_CTRL3_SET);
++	delay_for_interval(1, NSEC_PER_MSEC);
++	onyx_spi_write_reg(c, ONYX_LSM_CTRL6, ONYX_LSM_FS_G_1000DPS);
++	onyx_spi_write_reg(c, ONYX_LSM_CTRL8, ONYX_LSM_FS_XL_4G);
++	onyx_spi_write_reg(c, ONYX_LSM_CTRL1, ONYX_LSM_ODR_120HZ);
++	onyx_spi_write_reg(c, ONYX_LSM_CTRL2, ONYX_LSM_ODR_120HZ);
++	onyx_lsm_online = true;
++	onyx_say("onyx-sensors: lsm6dsv up on %s (120Hz, XL +/-4g, G +/-1000dps, BDU|IF_INC)\n",
++	    c->name);
++}
++
++static void
++onyx_qmc_bring_up(void)
++{
++	const struct onyx_se_candidate *c = onyx_qmc_bus.cand;
++	uint8_t id = 0;
++
++	if (!onyx_qmc_bus.found) {
++		return;
++	}
++	if (!onyx_i2c_read_reg(c, ONYX_QMC_ADDR, ONYX_QMC_ID_REG, &id, 1) ||
++	    id != ONYX_QMC_ID) {
++		onyx_say("onyx-sensors: qmc630x ID mismatch 0x%02x\n", id);
++		return;
++	}
++	/* Soft reset (0xB0=0x80 then 0x00), then Normal mode 200Hz from datasheet §7.1. */
++	(void)onyx_i2c_write_reg(c, ONYX_QMC_ADDR, ONYX_QMC_CTRL2, 0x80u);
++	delay_for_interval(1, NSEC_PER_MSEC);
++	(void)onyx_i2c_write_reg(c, ONYX_QMC_ADDR, ONYX_QMC_CTRL2, ONYX_QMC_CTRL2_30G);
++	delay_for_interval(10, NSEC_PER_MSEC);
++	(void)onyx_i2c_write_reg(c, ONYX_QMC_ADDR, ONYX_QMC_CTRL1, ONYX_QMC_CTRL1_NORMAL);
++	onyx_qmc_online = true;
++	onyx_say("onyx-sensors: qmc630x up on %s (0x2C, Normal 200Hz, +/-30G)\n", c->name);
++}
++
++static void
++onyx_tsl_bring_up(void)
++{
++	const struct onyx_se_candidate *c = onyx_tsl_bus.cand;
++	uint8_t id = 0;
++
++	if (!onyx_tsl_bus.found) {
++		return;
++	}
++	if (!onyx_i2c_read_reg(c, ONYX_TSL_ADDR, ONYX_TSL_ID_REG, &id, 1) ||
++	    id != ONYX_TSL_ID) {
++		onyx_say("onyx-sensors: tsl2522 ID mismatch 0x%02x\n", id);
++		return;
++	}
++	/* Datasheet: set PON=1 after all other registers are initialized. */
++	(void)onyx_i2c_write_reg(c, ONYX_TSL_ADDR, ONYX_TSL_ENABLE, ONYX_TSL_ENABLE_PON_AEN);
++	onyx_tsl_online = true;
++	onyx_say("onyx-sensors: tsl2522 ID=0x5c on %s (0x39, PON|AEN); "
++	    "ALS lux DAF pending on-device correlation, raw data logged\n", c->name);
++}
++
++/* ---- Integer conversions (no floating point in kernel) ------------------------------ */
++
++static int32_t
++onyx_scale_i64(int64_t v, int64_t num, int64_t den)
++{
++	int64_t scaled = v * num;
++
++	if (scaled >= 0) {
++		scaled += den / 2;
++	} else {
++		scaled -= den / 2;
++	}
++	scaled /= den;
++	if (scaled > INT32_MAX) return INT32_MAX;
++	if (scaled < INT32_MIN) return INT32_MIN;
++	return (int32_t)scaled;
++}
++
++static int16_t
++onyx_le16(const uint8_t *p)
++{
++	return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static void
++onyx_publish_motion(struct onyx_motion_cache *cache, const int32_t xyz[3])
++{
++	lck_mtx_lock(&onyx_sns_lck);
++	memcpy(cache->xyz, xyz, sizeof(cache->xyz));
++	cache->received_at = mach_absolute_time();
++	cache->sequence++;
++	lck_mtx_unlock(&onyx_sns_lck);
++}
++
++/* ---- Poll loop -------------------------------------------------------------------- */
++
++static void
++onyx_poll_lsm(void)
++{
++	const struct onyx_se_candidate *c = onyx_lsm_bus.cand;
++	uint8_t status, gyro[6], accel[6];
++	int32_t g_raw[3], a_raw[3], a_milli[3], g_milli[3];
++
++	if (!onyx_lsm_online) {
++		return;
++	}
++	status = onyx_spi_read_reg(c, ONYX_LSM_STATUS);
++	if ((status & 0x03u) != 0x03u) {
++		return;
++	}
++	if (!onyx_spi_read_burst(c, ONYX_LSM_OUT_G, gyro, sizeof(gyro)) ||
++	    !onyx_spi_read_burst(c, ONYX_LSM_OUT_A, accel, sizeof(accel))) {
++		return;
++	}
++	for (uint32_t i = 0; i < 3u; i++) {
++		g_raw[i] = onyx_le16(&gyro[i * 2u]);
++		a_raw[i] = onyx_le16(&accel[i * 2u]);
++	}
++	/* Registry orient: x=+y, y=-x, z=+z (device frame). */
++	int32_t a_orient[3] = { a_raw[1], -a_raw[0], a_raw[2] };
++	int32_t g_orient[3] = { g_raw[1], -g_raw[0], g_raw[2] };
++
++	/* +/-4g: 0.122 mg/LSB = 1.1964113 mm/s^2/LSB; +/-1000dps: 35 mdps/LSB = 0.610865 mrad/s/LSB. */
++	for (uint32_t i = 0; i < 3u; i++) {
++		a_milli[i] = onyx_scale_i64((int64_t)a_orient[i], 11964113LL, 10000000LL) -
++		    onyx_accel_bias_milli[i];
++		g_milli[i] = onyx_scale_i64((int64_t)g_orient[i], 610865LL, 1000000LL) -
++		    onyx_gyro_bias_milli[i];
++	}
++	onyx_publish_motion(&onyx_accel, a_milli);
++	onyx_publish_motion(&onyx_gyro, g_milli);
++}
++
++static void
++onyx_poll_qmc(void)
++{
++	const struct onyx_se_candidate *c = onyx_qmc_bus.cand;
++	uint8_t status, raw[6];
++	int32_t r[3], corr[3];
++
++	if (!onyx_qmc_online) {
++		return;
++	}
++	if (!onyx_i2c_read_reg(c, ONYX_QMC_ADDR, ONYX_QMC_STATUS, &status, 1) ||
++	    (status & ONYX_QMC_DRDY) == 0) {
++		return;              /* reading STATUS clears DRDY */
++	}
++	if (!onyx_i2c_read_reg(c, ONYX_QMC_ADDR, ONYX_QMC_DATA_X_L, raw, sizeof(raw))) {
++		return;
++	}
++	for (uint32_t i = 0; i < 3u; i++) {
++		r[i] = onyx_le16(&raw[i * 2u]);
++	}
++	/* +/-30 G -> 3000 uT full scale: 91552.7 nT/LSB (915527/10000000 uT/LSB x 1000). */
++	for (uint32_t i = 0; i < 3u; i++) {
++		int64_t ut_nano = onyx_scale_i64((int64_t)r[i], 915527LL, 10000LL);
++		corr[i] = 0;
++		for (uint32_t j = 0; j < 3u; j++) {
++			corr[i] += (int32_t)((ut_nano * onyx_mag_corr_mat[i][j]) / 1000000LL);
++		}
++	}
++	onyx_publish_motion(&onyx_mag, corr);
++}
++
++static void
++onyx_poll_tsl(void)
++{
++	const struct onyx_se_candidate *c = onyx_tsl_bus.cand;
++	uint8_t status2, als_status, data[4];
++
++	if (!onyx_tsl_online) {
++		return;
++	}
++	if (!onyx_i2c_read_reg(c, ONYX_TSL_ADDR, ONYX_TSL_STATUS2, &status2, 1) ||
++	    (status2 & ONYX_TSL_ALS_VALID) == 0) {
++		return;
++	}
++	/* Datasheet §10.2.17: ALS_STATUS must be read before ALS_DATA registers. */
++	if (!onyx_i2c_read_reg(c, ONYX_TSL_ADDR, ONYX_TSL_ALS_STATUS, &als_status, 1) ||
++	    !onyx_i2c_read_reg(c, ONYX_TSL_ADDR, ONYX_TSL_ALS_DATA0, data, sizeof(data))) {
++		return;
++	}
++	uint32_t ch0 = (uint32_t)data[0] | ((uint32_t)data[1] << 8);
++	uint32_t ch1 = (uint32_t)data[2] | ((uint32_t)data[3] << 8);
++	/* MEAS_MODE0 reset ALS_SCALE=4 -> scaled by 16 when ALS_STATUS bit2/1 is 0. */
++	if ((als_status & (1u << 2)) == 0) ch0 = MIN(ch0 * 16u, 0xfffeu);
++	if ((als_status & (1u << 1)) == 0) ch1 = MIN(ch1 * 16u, 0xfffeu);
++
++	lck_mtx_lock(&onyx_sns_lck);
++	onyx_tsl_clear_raw = ch0;
++	onyx_tsl_ir_raw = ch1;
++	onyx_tsl_raw_at = mach_absolute_time();
++	lck_mtx_unlock(&onyx_sns_lck);
++}
++
++void
++annibale_sensors_onyx_poll(void)
++{
++	onyx_poll_lsm();
++	onyx_poll_qmc();
++	onyx_poll_tsl();
++}
++
++void
++annibale_sensors_onyx_start(void)
++{
++	tlmm_base = ml_io_map(ONYX_TLMM_BASE_PHYS, ONYX_TLMM_MAP_SIZE);
++	if (tlmm_base == 0) {
++		onyx_say("onyx-sensors: TLMM map failed\n");
++		return;
++	}
++	PE_parse_boot_argn("sensors_onyx_force_probe", &onyx_force_probe,
++	    sizeof(onyx_force_probe));
++	onyx_probe_buses();
++	onyx_lsm_bring_up();
++	onyx_qmc_bring_up();
++	onyx_tsl_bring_up();
++	onyx_say("onyx-sensors: ready (lsm=%d qmc=%d tsl=%d sip=%d; "
++	    "als_scale=%u sip_scale=%u sip_coef0=%d; IRQ 136/119/154/35)\n",
++	    onyx_lsm_online, onyx_qmc_online, onyx_tsl_online, onyx_sip_bus.found,
++	    ONYX_TSL_ALS_SCALE_MILLI, ONYX_SIP_ALS_SCALE_MILLI,
++	    onyx_sip_coeff_milli[0]);
++}
++
++/* ---- ABI bridge consumed by annibale_sensors.c ------------------------------------ */
++
++static int
++onyx_snapshot_motion(const struct onyx_motion_cache *cache, void *data, bool timed)
++{
++	lck_mtx_lock(&onyx_sns_lck);
++	if (cache->received_at == 0) {
++		lck_mtx_unlock(&onyx_sns_lck);
++		return EAGAIN;
++	}
++	if (timed) {
++		struct annibale_motion_snapshot_v2 *out = data;
++		memset(out, 0, sizeof(*out));
++		out->sample.received_at = cache->received_at;
++		out->sample.sequence = cache->sequence;
++		memcpy(out->sample.sensor_xyz_milli, cache->xyz, sizeof(cache->xyz));
++		out->flags = 0;
++	} else {
++		annibale_motion_snapshot_v1 *out = data;
++		out->received_at = cache->received_at;
++		out->sequence = cache->sequence;
++		memcpy(out->sensor_xyz_milli, cache->xyz, sizeof(cache->xyz));
++	}
++	lck_mtx_unlock(&onyx_sns_lck);
++	return 0;
++}
++
++int
++annibale_sensors_onyx_accel_xyz(int32_t xyz[3], uint64_t *received_at)
++{
++	if (xyz == NULL || received_at == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&onyx_sns_lck);
++	if (onyx_accel.received_at == 0) {
++		lck_mtx_unlock(&onyx_sns_lck);
++		return EAGAIN;
++	}
++	memcpy(xyz, onyx_accel.xyz, sizeof(onyx_accel.xyz));
++	*received_at = onyx_accel.received_at;
++	lck_mtx_unlock(&onyx_sns_lck);
++	return 0;
++}
++
++int
++annibale_sensors_onyx_gyro_xyz(int32_t xyz[3], uint64_t *received_at)
++{
++	if (xyz == NULL || received_at == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&onyx_sns_lck);
++	if (onyx_gyro.received_at == 0) {
++		lck_mtx_unlock(&onyx_sns_lck);
++		return EAGAIN;
++	}
++	memcpy(xyz, onyx_gyro.xyz, sizeof(onyx_gyro.xyz));
++	*received_at = onyx_gyro.received_at;
++	lck_mtx_unlock(&onyx_sns_lck);
++	return 0;
++}
++
++int
++annibale_sensors_onyx_mag_xyz(int32_t xyz[3], uint64_t *received_at)
++{
++	if (xyz == NULL || received_at == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&onyx_sns_lck);
++	if (onyx_mag.received_at == 0) {
++		lck_mtx_unlock(&onyx_sns_lck);
++		return EAGAIN;
++	}
++	memcpy(xyz, onyx_mag.xyz, sizeof(onyx_mag.xyz));
++	*received_at = onyx_mag.received_at;
++	lck_mtx_unlock(&onyx_sns_lck);
++	return 0;
++}
++
++int
++annibale_sensors_onyx_motion_ioctl(u_long cmd, void *data)
++{
++	bool timed = (cmd == ANNIBALE_SENSORS_GET_ACCEL_V2 ||
++	    cmd == ANNIBALE_SENSORS_GET_GYRO_V2 ||
++	    cmd == ANNIBALE_SENSORS_GET_MAG_V2);
++	const struct onyx_motion_cache *cache;
++
++	switch (cmd) {
++	case ANNIBALE_SENSORS_GET_ACCEL_V1:
++	case ANNIBALE_SENSORS_GET_ACCEL_V2:
++		cache = &onyx_accel;
++		break;
++	case ANNIBALE_SENSORS_GET_GYRO_V1:
++	case ANNIBALE_SENSORS_GET_GYRO_V2:
++		cache = &onyx_gyro;
++		break;
++	case ANNIBALE_SENSORS_GET_MAG_V1:
++	case ANNIBALE_SENSORS_GET_MAG_V2:
++		cache = &onyx_mag;
++		break;
++	default:
++		return ENOTTY;
++	}
++	return onyx_snapshot_motion(cache, data, timed);
++}
++
++/* Boot-arg gate called from annibale_audio_init(); K90 platform is untouched. */
++void
++annibale_sensors_onyx_init(void)
++{
++	uint32_t enabled = 0;
++
++	if (!PE_parse_boot_argn("sensors_onyx", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	if (!annibale_platform_is_onyx()) {
++		return;
++	}
++	annibale_sensors_init();
++}
+diff --git a/xnu/files/bsd/sys/annibale_audio.h b/xnu/files/bsd/sys/annibale_audio.h
+index 5da5545..254d808 100644
+--- a/xnu/files/bsd/sys/annibale_audio.h
++++ b/xnu/files/bsd/sys/annibale_audio.h
+@@ -58,6 +58,7 @@ void annibale_reboot_probe(void);       /* Explicit LK target preparation; enabl
+ void annibale_pon_log(void);            /* the PMK8550's power-on log, printed once at boot; boot-arg pon_log=0 skips it (annibale_pon_log.inc) */
+ void annibale_battery_init(void);       /* boot-arg battery=1: annibale's BQ27Z561 battery gauge (bsd/dev/annibale_battery.c) */
+ void annibale_aw8697_init(void);        /* boot-arg aw_haptic=1: onyx AW8697 LRA haptic on SE5 I2C (bsd/dev/annibale_aw8697.c) */
++void annibale_sensors_onyx_init(void);  /* boot-arg sensors_onyx=1: onyx sensor island (bsd/dev/annibale/annibale_sensors_onyx.c) */
+ void annibale_torch_init(void);         /* boot-arg torch_secs=N: annibale's flashlight, the PMIC's flash module (bsd/dev/annibale_torch.c) */
+ void annibale_torch_quiesce(void);      /* its light off: at the run's end and on a panic's way out */
+ bool annibale_torch_low_on(uint32_t milliamps);   /* the camera's (task L1b): the torch lit, up to the device tree's maximum */
+diff --git a/xnu26/patches/04-bsd%conf%files.patch b/xnu26/patches/04-bsd%conf%files.patch
+index fecd837..ec2c996 100644
+--- a/xnu26/patches/04-bsd%conf%files.patch
++++ b/xnu26/patches/04-bsd%conf%files.patch
+@@ -72,6 +72,7 @@ index 60d8aa6..f8d3038 100644
+ +bsd/dev/annibale/annibale_iris_hw.c	standard
+ +bsd/dev/annibale/annibale_iris_hfi.c	standard
+ +bsd/dev/annibale/annibale_sensors.c	standard
+++bsd/dev/annibale/annibale_sensors_onyx.c	standard
+ +bsd/dev/annibale/annibale_ipa.c		standard
+ +bsd/dev/annibale/annibale_qtee.c	standard
+ +bsd/dev/annibale/annibale_modem.c	standard
+-- 
+2.50.1 (Apple Git-155)
+

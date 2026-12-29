@@ -1,0 +1,369 @@
+From 972c9ab62f6f0a10e319ab4e7cadd7cee66ba7a4 Mon Sep 17 00:00:00 2001
+From: 279 <ht@10.42.100.2>
+Date: Mon, 28 Dec 2026 21:44:44 +0800
+Subject: [PATCH 32/36] onyx: B5 align /dev/annibale-fp ABI to upstream
+ official annibale_fp.h (dbeeae4b), fix GET_STATUS layout
+
+---
+ xnu/files/bsd/dev/annibale/annibale_fp_onyx.c | 120 ++++++--------
+ xnu/files/bsd/sys/annibale_fp_abi.h           | 155 ++++++++++++++++++
+ 2 files changed, 205 insertions(+), 70 deletions(-)
+ create mode 100644 xnu/files/bsd/sys/annibale_fp_abi.h
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c b/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
+index b82c775..6c1c7db 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
++++ b/xnu/files/bsd/dev/annibale/annibale_fp_onyx.c
+@@ -1,8 +1,14 @@
+ /*
+  * onyx (Redmi Turbo 4 Pro / POCO F7, SM8735) under-display fingerprint driver.
+  *
+- * ABI provenance (NOT guessed): reverse-engineered from the K90 v0.3.9 shipping kernel
+- * (payload/kernel.bin, Mach-O arm64) and root/bin/fptool (Mach-O arm64e):
++ * ABI provenance (NOT guessed): dual-source cross-check of
++ *   (1) upstream K90 kernel source iola1999/hackios-xnu-kernel-redmi-k90-annibale
++ *       branch k90-port, commit dbeeae4b6981e9d9509f4f28db8fd88abe47f206:
++ *       xnu/files/bsd/sys/annibale_fp.h + annibale_fp.c / _hw.inc / _ids.inc / _km.inc;
++ *   (2) reverse engineering of the K90 v0.3.9 shipping kernel
++ *       (payload/kernel.bin, Mach-O arm64) and root/bin/fptool (Mach-O arm64e).
++ * All 12 ANNIBALE_FP_IOC_* numbers and the GET_STATUS (0x60) / PROBE (0x30)
++ * struct layouts now follow the upstream official header verbatim.
+  *   - _annibale_fp_init: boot-arg "mesa", annibale_platform_is_annibale(), cdevsw_add,
+  *     devfs_make_node(..., 0600, "annibale-fp").
+  *   - _fp_cdevsw: d_open=_fp_open, d_close=_fp_close, d_read=d_write=enodev,
+@@ -43,6 +49,7 @@
+ #include <machine/machine_routines.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <pexpert/pexpert.h>
++#include <sys/annibale_fp_abi.h>
+ #include <sys/annibale_input.h>
+ #include <sys/conf.h>
+ #include <sys/errno.h>
+@@ -83,52 +90,14 @@ SYSCTL_DECL(_kern_annibale);
+ #define FP_LHBM_CY              2513u
+ #define FP_LHBM_RADIUS          130u
+ 
+-/* K90 ioctl ABI, exact values from _fp_ioctl disassembly (direction|size<<16|'F'<<8|n). */
+-#define ANNIBALE_FP_GET_STATUS  0x40604601u     /* 0x60 out, also 0x40604600 */
+-#define ANNIBALE_FP_PROBE       0x40304602u     /* 0x30 out */
+-#define ANNIBALE_FP_LIST        0x41c04604u     /* 0x1c0 out */
+-#define ANNIBALE_FP_ENROLL_BEGIN 0xc05c4605u    /* 0x5c inout */
+-#define ANNIBALE_FP_ENROLL_STEP 0xc0204606u     /* 0x20 inout */
+-#define ANNIBALE_FP_MATCH       0xc0c04607u     /* 0xc0 inout */
+-#define ANNIBALE_FP_REVOKE      0x2000460bu     /* 0x00 in, also 0x20004608 (fptool ORs #3) */
+-#define ANNIBALE_FP_DELETE      0xc0204609u     /* 0x20 inout */
+-#define ANNIBALE_FP_SET_PANEL   0x8004460au     /* 0x04 in */
+-#define ANNIBALE_FP_WAIT_FINGER 0xc004460cu     /* 0x04 inout, timeout ms */
+-#define ANNIBALE_FP_TOKEN_TEST  0x40284603u     /* 0x28 out (0x41c04603 variant) */
+-#define ANNIBALE_FP_CMD_05_20   0xc0204605u     /* K90 internal step */
+-#define ANNIBALE_FP_CMD_04_5C   0xc05c4604u     /* K90 internal begin */
+-
+-/* GET_STATUS (0x40604601) layout, offsets from fptool's printf argument loads. */
+-struct onyx_fp_status {
+-	uint32_t version;               /* +0x00 */
+-	uint32_t powered;               /* +0x04 */
+-	uint32_t fw_open;               /* +0x08 */
+-	uint32_t km_ready;              /* +0x0c */
+-	uint32_t gk_ready;              /* +0x10 */
+-	uint32_t panel_on;              /* +0x14 */
+-	uint32_t identities;            /* +0x18 */
+-	uint32_t active_op;             /* +0x1c */
+-	int32_t  last_ta;               /* +0x20 */
+-	int32_t  last_errno;            /* +0x24 */
+-	uint8_t  reserved[0x20];        /* +0x28..0x47 */
+-	uint64_t chip_id;               /* +0x48 */
+-	uint64_t gk_sid;                /* +0x50 */
+-	uint64_t authenticator_id;      /* +0x58 */
+-};
+-
+-/* PROBE (0x40304602) layout, offsets from fptool's probe printf argument loads. */
+-struct onyx_fp_probe {
+-	uint64_t fpapp_chip_id;         /* +0x00 */
+-	uint64_t authenticator_id;      /* +0x08 */
+-	uint32_t fpapp_ok;              /* +0x10 */
+-	int32_t  open_fw;               /* +0x14 */
+-	int32_t  bge;                   /* +0x18 */
+-	int32_t  enc_key;               /* +0x1c */
+-	int32_t  storage;               /* +0x20 */
+-	int32_t  retrieve;              /* +0x24 */
+-	uint32_t ta_fingers;            /* +0x28 */
+-	uint32_t synced_identities;     /* +0x2c */
+-};
++/* ABI structs and all 12 ioctl numbers come from <sys/annibale_fp.h> (upstream K90
++ * official header, dual-checked against _fp_ioctl disassembly). fptool additionally
++ * ORs #3 on some commands; those legacy variants are accepted below for compatibility.
++ */
++#define ANNIBALE_FP_GET_STATUS_LEGACY   0x40604600u
++#define ANNIBALE_FP_CMD_05_20           0xc0204605u
++#define ANNIBALE_FP_CMD_04_5C           0xc05c4604u
++#define ANNIBALE_FP_TOKEN_TEST_LEGACY   0x41c04603u
+ 
+ /* ---- state -------------------------------------------------------------------------------- */
+ 
+@@ -445,37 +414,48 @@ fp_close(dev_t dev, int flags, int devtype, struct proc *p)
+ static int
+ fp_get_status(caddr_t data)
+ {
+-	struct onyx_fp_status st;
++	struct annibale_fp_status st;
+ 
+ 	memset(&st, 0, sizeof(st));
+ 	lck_mtx_lock(fp_lck);
+-	st.version = 1u;
++	st.version = ANNIBALE_FP_ABI_VERSION;
+ 	st.powered = fp_gpio_irq_level() ? 1u : 0u;   /* IRQ level is a real GPIO readout */
+ 	st.fw_open = 0;                               /* Goodix TA not ported */
+ 	st.km_ready = 0;
+ 	st.gk_ready = 0;
+ 	st.panel_on = fp_panel_on;
+-	st.identities = 0;
+-	st.active_op = 0;
+-	st.last_ta = -1;
++	st.fod_down = fp_fod_down ? 1u : 0u;
++	st.fod_px = fp_fod_px;
++	st.fod_py = fp_fod_py;
++	/* K90 header's gpio164/gpio85 slots carry onyx GPIO130 RESET / GPIO131 IRQ
++	 * CFG+IN_OUT readouts at the exact same offsets (no layout change). */
++	if (fp_tlmm_base != 0) {
++		st.gpio164_cfg = fp_reg_rd(fp_tlmm_base, FP_RESET_GPIO * 0x1000u);
++		st.gpio164_io  = fp_reg_rd(fp_tlmm_base, FP_RESET_GPIO * 0x1000u + 0x4u);
++		st.gpio85_cfg  = fp_reg_rd(fp_tlmm_base, FP_IRQ_GPIO * 0x1000u);
++		st.gpio85_io   = fp_reg_rd(fp_tlmm_base, FP_IRQ_GPIO * 0x1000u + 0x4u);
++	}
++	st.identity_count = 0;
++	st.active_op = ANNIBALE_FP_OP_IDLE;
++	st.last_ta_status = -1;
+ 	st.last_errno = EOPNOTSUPP;
+ 	st.chip_id = 0;
+ 	st.gk_sid = 0;
+ 	st.authenticator_id = 0;
+ 	lck_mtx_unlock(fp_lck);
+ 
+-	*((struct onyx_fp_status *)(void *)data) = st;
++	*((struct annibale_fp_status *)(void *)data) = st;
+ 	return 0;
+ }
+ 
+ static int
+ fp_probe(caddr_t data)
+ {
+-	struct onyx_fp_probe pr;
++	struct annibale_fp_probe_res pr;
+ 
+ 	memset(&pr, 0, sizeof(pr));
+ 	/* All readiness flags stay zero: QSEECom Goodix TA is not yet ported to iOS. */
+-	*((struct onyx_fp_probe *)(void *)data) = pr;
++	*((struct annibale_fp_probe_res *)(void *)data) = pr;
+ 	if (fp_log_enabled) {
+ 		fp_say("fp-onyx: PROBE queried (TA_BRIDGE_PENDING)\n");
+ 	}
+@@ -537,31 +517,31 @@ fp_ioctl(dev_t dev, unsigned long cmd, caddr_t data, int fflag, struct proc *p)
+ 	(void)dev; (void)fflag; (void)p;
+ 
+ 	switch (cmd) {
+-	case 0x40604600u:
+-	case ANNIBALE_FP_GET_STATUS:
++	case ANNIBALE_FP_GET_STATUS_LEGACY:
++	case ANNIBALE_FP_IOC_GET_STATUS:
+ 		return fp_get_status(data);
+-	case ANNIBALE_FP_PROBE:
++	case ANNIBALE_FP_IOC_PROBE:
+ 		return fp_probe(data);
+-	case ANNIBALE_FP_WAIT_FINGER:
++	case ANNIBALE_FP_IOC_WAIT_FINGER:
+ 		return fp_wait_finger(data);
+-	case ANNIBALE_FP_SET_PANEL:
++	case ANNIBALE_FP_IOC_DISPLAY_STATE:
+ 		return fp_set_panel(data);
+-	case 0x20004608u:
+-	case ANNIBALE_FP_REVOKE:
++	case ANNIBALE_FP_IOC_DROP_UNLOCK:
+ 		annibale_fp_quiesce();
+ 		if (fp_log_enabled) {
+ 			fp_say("fp-onyx: drop-unlock / revoke (TA_BRIDGE_PENDING)\n");
+ 		}
+ 		return 0;
+-	case ANNIBALE_FP_LIST:
+-	case ANNIBALE_FP_TOKEN_TEST:
+-	case ANNIBALE_FP_ENROLL_BEGIN:
+-	case ANNIBALE_FP_ENROLL_STEP:
+-	case ANNIBALE_FP_MATCH:
+-	case ANNIBALE_FP_DELETE:
++	case ANNIBALE_FP_IOC_CANCEL:
++	case ANNIBALE_FP_IOC_LIST:
++	case ANNIBALE_FP_IOC_TOKEN_TEST:
++	case ANNIBALE_FP_IOC_ENROLL_BEGIN:
++	case ANNIBALE_FP_IOC_ENROLL_STEP:
++	case ANNIBALE_FP_IOC_MATCH:
++	case ANNIBALE_FP_IOC_DELETE:
+ 	case ANNIBALE_FP_CMD_05_20:
+ 	case ANNIBALE_FP_CMD_04_5C:
+-	case 0x41c04603u:
++	case ANNIBALE_FP_TOKEN_TEST_LEGACY:
+ 		return fp_ta_pending((uint32_t)cmd);
+ 	default:
+ 		return ENOTTY;
+diff --git a/xnu/files/bsd/sys/annibale_fp_abi.h b/xnu/files/bsd/sys/annibale_fp_abi.h
+new file mode 100644
+index 0000000..67c79e9
+--- /dev/null
++++ b/xnu/files/bsd/sys/annibale_fp_abi.h
+@@ -0,0 +1,155 @@
++/*
++ * annibale_fp_abi.h - Qualcomm QFS4008 ultrasonic under-display fingerprint driver ABI
++ * for REDMI K90 (annibale, SM8750); ABI shared verbatim by onyx FOD driver.
++ * Provenance: iola1999/hackios-xnu-kernel-redmi-k90-annibale k90-port
++ * commit dbeeae4b6981e9d9509f4f28db8fd88abe47f206, xnu/files/bsd/sys/annibale_fp.h.
++ * Only ABI structs/enums/ioctl numbers are taken; K90 panel constants and KERNEL
++ * prototypes are omitted to avoid colliding with onyx internal touch hooks.
++ */
++
++#ifndef _SYS_ANNIBALE_FP_ABI_H_
++#define _SYS_ANNIBALE_FP_ABI_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/ioccom.h>
++
++#define ANNIBALE_FP_DEVICE              "/dev/annibale-fp"
++#define ANNIBALE_FP_ABI_VERSION         1u
++#define ANNIBALE_FP_MAX_IDENTITIES      5u
++#define ANNIBALE_FP_MAX_ACM_CTX         64u
++
++/* K90 panel constants, norm helpers and KERNEL prototypes are intentionally omitted
++ * for onyx: onyx uses its own calibrated AOI and 1280x2772 raw-pixel touch hook. */
++
++enum annibale_fp_op {
++	ANNIBALE_FP_OP_IDLE   = 0u,
++	ANNIBALE_FP_OP_ENROLL = 1u,
++	ANNIBALE_FP_OP_MATCH  = 2u,
++	ANNIBALE_FP_OP_DETECT = 3u,
++};
++
++struct annibale_fp_identity_rec {
++	uint32_t slot_id;       /* 1..5 -> fingerpr_ann finger_id string "1".."5" */
++	uint32_t uid;           /* iOS user ID (e.g. 501) */
++	uint8_t  uuid[16];      /* BiometricKitIdentity UUID */
++	char     name[64];      /* User-visible finger name */
++};
++
++struct annibale_fp_status {
++	uint32_t version;
++	uint32_t powered;
++	uint32_t fw_open;
++	uint32_t km_ready;
++	uint32_t gk_ready;
++	uint32_t panel_on;
++	uint32_t fod_down;
++	uint32_t fod_px;
++	uint32_t fod_py;
++	uint32_t gpio164_cfg;
++	uint32_t gpio164_io;
++	uint32_t gpio85_cfg;
++	uint32_t gpio85_io;
++	uint32_t identity_count;
++	uint32_t active_op;
++	int32_t  last_ta_status;
++	int32_t  last_errno;
++	uint32_t reserved;
++	uint64_t chip_id;
++	uint64_t gk_sid;
++	uint64_t authenticator_id;
++};
++
++struct annibale_fp_probe_res {
++	uint64_t fpapp_chip_id;
++	uint64_t authenticator_id;
++	uint32_t fpapp_ok;
++	int32_t  open_fw_status;
++	int32_t  bge_status;
++	int32_t  enc_key_status;
++	int32_t  storage_status;
++	int32_t  retrieve_status;
++	uint32_t ta_finger_count;
++	uint32_t synced_identities;
++};
++
++struct annibale_fp_token_test {
++	uint64_t challenge;
++	uint64_t gk_sid;
++	int32_t  hmac_share_status;
++	int32_t  enc_key_status;
++	int32_t  gk_status;
++	int32_t  gen_challenge_status;
++	int32_t  verify_auth_status;
++	int32_t  revoke_status;
++};
++
++struct annibale_fp_list {
++	uint32_t count;
++	uint32_t reserved;
++	struct annibale_fp_identity_rec items[ANNIBALE_FP_MAX_IDENTITIES];
++};
++
++struct annibale_fp_enroll_begin {
++	uint32_t uid;
++	uint8_t  uuid[16];
++	char     name[64];
++	uint32_t slot_id_out;
++	int32_t  ta_status;
++};
++
++struct annibale_fp_enroll_step {
++	uint32_t timeout_ms;
++	uint32_t wait_finger;
++	int32_t  ta_status;
++	int32_t  capture_code;
++	uint32_t steps_remaining;
++	uint32_t total_steps;
++	uint32_t done;
++	uint32_t committed;
++};
++
++struct annibale_fp_match_req {
++	uint32_t uid;                   /* 0xffffffffu = any user */
++	uint32_t timeout_ms;
++	uint32_t wait_finger;
++	uint32_t for_unlock;
++	uint32_t for_credential_set;
++	uint32_t acm_context_len;
++	uint8_t  acm_context[ANNIBALE_FP_MAX_ACM_CTX];
++	int32_t  ta_status;
++	int32_t  match_status;          /* 1 = match, -1 = no match, 0 = timeout/canceled */
++	uint32_t bio_unlock_armed;
++	uint32_t acm_granted;
++	struct annibale_fp_identity_rec matched;
++};
++
++enum annibale_fp_delete_mode {
++	ANNIBALE_FP_DELETE_BY_UUID = 0u,
++	ANNIBALE_FP_DELETE_BY_SLOT = 1u,
++	ANNIBALE_FP_DELETE_ALL_UID = 2u,
++	ANNIBALE_FP_DELETE_ALL     = 3u,
++};
++
++struct annibale_fp_delete_req {
++	uint32_t mode;
++	uint32_t slot_id;
++	uint32_t uid;
++	uint8_t  uuid[16];
++	int32_t  ta_status;
++};
++
++#define ANNIBALE_FP_IOC_GET_STATUS      _IOR('F', 1, struct annibale_fp_status)
++#define ANNIBALE_FP_IOC_PROBE           _IOR('F', 2, struct annibale_fp_probe_res)
++#define ANNIBALE_FP_IOC_TOKEN_TEST      _IOR('F', 3, struct annibale_fp_token_test)
++#define ANNIBALE_FP_IOC_LIST            _IOR('F', 4, struct annibale_fp_list)
++#define ANNIBALE_FP_IOC_ENROLL_BEGIN    _IOWR('F', 5, struct annibale_fp_enroll_begin)
++#define ANNIBALE_FP_IOC_ENROLL_STEP     _IOWR('F', 6, struct annibale_fp_enroll_step)
++#define ANNIBALE_FP_IOC_MATCH           _IOWR('F', 7, struct annibale_fp_match_req)
++#define ANNIBALE_FP_IOC_CANCEL          _IO('F', 8)
++#define ANNIBALE_FP_IOC_DELETE          _IOWR('F', 9, struct annibale_fp_delete_req)
++#define ANNIBALE_FP_IOC_DISPLAY_STATE   _IOW('F', 10, uint32_t)
++#define ANNIBALE_FP_IOC_DROP_UNLOCK     _IO('F', 11)
++#define ANNIBALE_FP_IOC_WAIT_FINGER     _IOWR('F', 12, uint32_t)
++
++#endif /* _SYS_ANNIBALE_FP_ABI_H_ */
+-- 
+2.50.1 (Apple Git-155)
+
