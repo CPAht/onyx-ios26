@@ -2,7 +2,7 @@
 
 适用：onyx，A 槽 Android 已 root，目标是把 iOS 放在 B 槽与 `darwin*` 分区上，开机菜单可选。
 
-> **当前状态：本手册的持久化部分尚未在 onyx 上完成验收。** 已验收的是分区创建（`darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB）与 RAM-only 引导。下面的写入步骤来自 K90 的成熟流程，**在 onyx 上执行前必须逐条核对分区号与槽位**。
+> **当前状态（2026-12-30）：B 槽持久引导已真机跑通。** v7-touch2 镜像写入 `boot_b` 并设置活动槽 `b` 后，真机出现双系统菜单并可进入 iOS；HyperOS 启动 8 秒后由 `tools/dual-boot/ios-hyper-service-onyx.sh` 自动切回 `b` 槽。分区创建（`darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB）已完成；下面的通用步骤仍须逐条核对分区号与槽位。
 
 ## 1. 前置
 
@@ -59,10 +59,8 @@ adb shell su -c 'dd if=/data/local/tmp/system26.apfs of=/dev/block/by-name/darwi
 | 分区表异常 | 用划分前的 `sgdisk -p` 输出重建，删掉 `darwin*` 三项即可恢复空间 |
 | 想彻底卸载 | 删除三个 `darwin*` 分区，恢复 B 槽 `boot`，Android 数据不受影响 |
 
-## 7. 尚未解决
+## 7. 当前状态与尚未解决
 
-- onyx 的 B 槽 `boot` 分区大小是否够放当前镜像（`diag17` 为 96 MiB 级）；
-- 开机菜单的 UI 与输入（触摸在 UEFI 下可用，但手势未验收）；
-- `darwin_var` 首次格式化的时机与 APFS 写入链路的真机验收。
-
-这些做完之前，日常验证仍然只用 RAM-only `fastboot boot`。
+- 已解决：B 槽 96 MiB `boot_b` 可写 v7-touch2 镜像并启动；开机菜单与按键/触摸输入已接入（菜单触摸点击未单独抓日志验收）；
+- 未解决：`darwin_var` 首次格式化的时机与 APFS 写入链路的真机验收；当前自动切回 B 槽依赖 Android 侧 root 脚本。
+- 详细记录见[持久双系统引导与无线/指纹现状](../progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)。

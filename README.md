@@ -10,25 +10,25 @@
 
 ![status](https://img.shields.io/badge/status-bring--up-orange) ![iOS](https://img.shields.io/badge/iOS-26.6.2%20(23G90)-lightgrey) ![kernel](https://img.shields.io/badge/XNU-12377.121.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[现状](#1-现状) · [支持状态](#2-支持状态) · [在别人的手机上复现](#3-在别人的手机上复现) · [常见问题](#4-常见问题) · [工作原理](#5-工作原理) · [开发与仓库](#6-开发与仓库) · [免责声明](#7-免责声明)
+[现状](#1-现状2026-12-30) · [支持状态](#2-支持状态) · [在别人的手机上复现](#3-在别人的手机上复现) · [常见问题](#4-常见问题) · [工作原理](#5-工作原理) · [开发与仓库](#6-开发与仓库) · [免责声明](#7-免责声明)
 
 </div>
 
-> **这一版还不是能日常用的系统。** 目前能做到：真机从 Android fastboot 临时引导进 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报；**第三方 App 可用性、持久启动、无线、音频、基带、相机、传感器仍未验收**。所有真机验证都是 **RAM-only `fastboot boot`**，不写分区，断电即回 Android。
+> **这一版还不是能日常用的系统。** 目前能做到：把 v7-touch2 镜像写入 B 槽 `boot_b`，真机出现双系统菜单并进入 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报、SIM 卡可在系统内显示；**Wi‑Fi 能开关但搜不到/连不上，蓝牙打不开，指纹只有取证与方案、尚未写适配代码；第三方 App 可用性、音频、相机、传感器仍未验收**。A 槽 Android 保持不动，iOS 走 B 槽；回滚可刷回 `boot_b-current-backup.img`。
 
-## 1. 现状（2026-12-29）
+## 1. 现状（2026-12-30）
 
-主线已按 **K90 v0.3.9 全源码逆向 / GP GPU 路线**推进，GPU 致命故障链 `unmap range` 已定位并修复，BootUI / Metal 判据连续通过：
+双系统引导链已打通，v7-touch2 真机可进 iOS；当前主线转向 Wi‑Fi / 蓝牙修复与 Goodix 光学指纹适配：
 
-- **GPU 零地址解映射致命链已切断**：`AnnibaleGPUMemory.inc` 的 `reap()` 把未映射 buffer 的 `address=0` 送入 `gpuReleaseMapping()`，经 `adreno8_bo_unmap()` 升级为 `bo_fail("unmap range")`，永久关闭 BO 准入。现加零地址守卫并让 `NO_RANGE` 细因 USBCDC 可见（内核 [补丁 `0036`](patches/kernel/0036-onyx-stop-zero-address-reap-unmap-from-killing-BO-st.patch)）；未改分配器与 TLB 策略。详见 [`docs/analysis/2026-12-29-gpu-unmap-range-rootcause.md`](docs/analysis/2026-12-29-gpu-unmap-range-rootcause.md)。
-- **`diag35` / `diag36g` 真机 PASS**：`check_capture.py` 零容忍项全 0、`wrc=0`（83 / 77 次）、`diag18 A825 TRUTH`、`Overlay didFinishFirstBoot=1`、`TouchEvents` 持续上报；唯一次 `NO_RANGE why=conflict`（PTE 冲突）且 `free=11877MB`，证伪「IOVA 碎片耗尽」。
-- **偶发 SMMU `fsr=0x8` 竞态未归因**：`diag26` 单独复跑 PASS，与 `unmap range`（`fault_bits=0`）是不同故障链，暂不猜测性改 TLB 策略。
-- **K90 路线外设已离线落地 11 个内核提交**：`0026`–`0035` 覆盖 B2 背光/手电真值、B3 AW8697、B4 传感器岛、B5 短焦指纹 ABI 与 TA 取证、B6 BT UART GPIO40–43、B7 基带 PAS 区；但 **B2/B3 无有效运行态验收**（AW8697 仍 `addr_w 0xb4` NACK，Android 侧 `5-005a` 正常），B4/B5/B7 的合并开关臂 `diag36` 系列 0 字节、未通过，已排除 cmdline 长度与打包因素，归因到 `sensors_onyx=1` / `mesa_onyx=1` / `modem=1` 开关本身。详见 [`docs/progress/2026-12-29-gpu-fix-api-github-merged-test.md`](docs/progress/2026-12-29-gpu-fix-api-github-merged-test.md)。
-- **取证与外脑闭环**：外部 API `gpt-6.1-sol` 只读分析 + GitHub 同思路项目调研（`iola1999/hackios-redmi-k90-annibale` G33 RCA、`Shad0w23333/Adreno830` `sync_after_map`、drm/msm TLB ops），全部落盘于 `docs/external-api/`；具体修改均由本地完成。
-- **历史根因链（2026-12-28）**：GPU RSC 基址野地址 → GMU 固件别名与 speed bin → A8XX 纹理/采样描述符布局 → LRZ base 寄存器 → 内核 16 KB 页与用户态 4 KB BO 对齐冲突（`diag17` 批量修复）；`diag18`–`diag23` 的故障链与控制通道见 [`docs/README.md`](docs/README.md)。
-- **验证闭环**：`tools/capture_boot.py` / `tools/check_capture.py`、`tools/sxnu_control.py`（USBCDC SXNU1 `STATUS`/`SHELL`/`REBOOT`）与 `tools/external_api_analyze.py`（只读外脑分析）。
+- **双系统引导可用**：`boot_b` 写入 v7-touch2 镜像（SHA-256 `4d4a82d0…`）并把活动槽设为 `b`，真机出现 Mi8 风格菜单（Android / iOS / 高级）并进入 iOS；修复了活动槽仍在 `_a`、loader 漏传 `PAYLOAD_BASE=0xA8000000` 导致 `no XNUP payload`、菜单触控校准只读 12 帧即放弃、点卡片直接启动等问题。HyperOS 启动 8 秒后由 root 脚本自动把活动槽切回 `b`，见 [`tools/dual-boot/ios-hyper-service-onyx.sh`](tools/dual-boot/ios-hyper-service-onyx.sh)。
+- **内核已链接 Wi‑Fi `wlfw.o`**：`wlfw_ath11k.h` 从 ath11k 的 QMI 消息表生成，连同 `lx` / `ath12k` 目标文件编入 12-30 14:47 的内核；但只证明编译打包成功，**Wi‑Fi 仍未通过真机验收**。
+- **Wi‑Fi 现状**：开关可开/关、`en0` 存在，但搜不到网络、连不上；旧日志只有 `wifi: the radio is being brought up` 和 `apple80211 ... error 6 / REFUSED 102`，且旧日志来自 v7 之前的启动，需加 `wifi_loud=1` 取本次 `IOSHLOG2` 才能定位 `whole_thread` 卡点。
+- **蓝牙现状**：系统里打不开；旧日志停在 `sending /fw/ornbtfw10.tlv ... 506 segments` 后，静态定位到 `receive_event()` 的 deadline 漏洞和 download mode 3 末段等待语义问题，修复代码尚未落地。
+- **SIM 已显示**（用户反馈）；通话/数据/短信未验收。
+- **指纹取证完成，适配未开始**：onyx 是 Goodix 光学 FOD（GPIO130 复位、GPIO131 中断、L16B 3.3 V），HAL 为 `mfp-daemon` + `libgf_hal.so`，TA 为 `fpapp` + `gfonyx`（QTEE）；KeyMint TA 在 `keymaster_a.img`。K90 的 QFS4008 超声代码不能照搬，只能复用 QTEE / KeyMint / 持久化架构。详见[只读取证](docs/analysis/2026-12-30-onyx-goodix-fod-forensics.md)与[实施计划](docs/plan/2026-12-30-onyx-fingerprint-keymint-plan.md)。
+- **GPU 与显示基线**：零地址解映射修复后 `diag35` / `diag36g` PASS（`BO_FAIL=0`、`wrc=0`）；当前 v7 镜像沿用该基线。完整记录见[持久双系统引导与无线/指纹现状](docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)。
 
-一句话：**GPU 零地址解映射致命链已修并在 `diag35`/`diag36g` 两轮上机 PASS；当前主线是 B2/B3 供电与 I²C 现场取证，以及把 B4/B5/B7 开关逐项单变量解耦后再做合并验收。**
+一句话：**现在能从双系统菜单持久进 iOS，但无线（Wi‑Fi/蓝牙）还没修好，指纹只有取证和方案；下一步先取 v7 新日志修 Wi‑Fi/蓝牙，再按 QTEE → Goodix HAL → KeyMint 顺序落实指纹。**
 
 ## 2. 支持状态
 
@@ -42,7 +42,7 @@
 | ✅ | 系统版本 | 用户态来自 iPhone18,2 的 iOS 26.6.2（23G90）Restore IPSW，内核为 XNU 12377.121.6 |
 | 🟡 | 根文件系统 | APFS 系统卷只读挂载、SpringBoard 可执行；synthetic 目录别名已修（`diag13`）；`/private/var` 可写链路未验收 |
 | 🟡 | 分区 | `darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB 已建，[双系统部署](docs/plan/dual-boot-setup.md) 仍只做了 RAM-only 验证 |
-| ❌ | 持久启动 | B 槽持久启动与开机菜单切换未完成；当前每次都要连电脑 |
+| 🟡 | 持久启动 / 双系统菜单 | v7-touch2 已写入 `boot_b`，真机菜单可选 Android/iOS 并进入 iOS；HyperOS 启动后自动切回 `b` 槽；菜单触摸点击尚未单独抓日志验收 |
 | 🟡 | 应用运行 | 纹理分配失败已在 `diag19`/`diag20` 清零；第三方 App 实开与稳定性未验收 |
 
 ### 显示、图形与交互
@@ -59,12 +59,12 @@
 
 | 状态 | 项目 | 说明 |
 | :---: | --- | --- |
-| ❌ | Wi-Fi（WCN7750） | 未移植；`ath12k` 不支持 WCN7750，需另取板级/固件方案 |
-| 🟡 | 蓝牙 | B6 UART 引脚真值 GPIO40–43（K90 为 24–27）已入补丁，未验收 |
-| 🟡 | 蜂窝 / 基带 | B7 PAS 内存区与只读调查模式已入补丁；`modem=1` 臂 0 字节，未验收 |
+| 🟡 | Wi-Fi | 内核已编入 `wlfw.o`；系统里开关可开/关、`en0` 存在，但搜不到网络、连不上，未修复；需取 v7 新 `IOSHLOG2` |
+| 🟡 | 蓝牙 | 系统里打不开；旧日志停在发送 `ornbtfw10.tlv` 506 段之后；`receive_event` deadline 与 mode 3 末段等待问题已定位，修复未落地 |
+| 🟡 | 蜂窝 / 基带 | SIM 已能在系统内显示（用户反馈）；通话/数据/短信未验收 |
 | 🟡 | 相机 | B8 QTI Chromatix/sensormodule 寄存器真值已取证，驱动未移植 |
 | 🟡 | 传感器（IMU / ALS / 接近） | B4 四芯片驱动 `annibale_sensors_onyx.c` 已编译落地；`sensors_onyx=1` 臂 0 字节，未验收 |
-| 🟡 | 指纹（短焦） | B5 `/dev/annibale-fp` ABI 对齐上游官方头、QTEE UID 122 / `gfonyx` 取证完成；`mesa_onyx=1` 臂 0 字节，未验收 |
+| 🟡 | 指纹（Goodix 光学 FOD） | Android 侧只读取证与 onyx KeyMint/HAL 方案完成；QTEE 基础层、`/dev/xiaomi-fp` 等价驱动与 Goodix HAL 尚未写码，未验收 |
 | 🟡 | USB | USBCDC 调试串口与 SXNU1 控制通道可用（`qcom-usb-debug=1` / `qcom-usb-control=1`）；`usbmux` 与原生 USB 设备模式未做 |
 
 ## 3. 在别人的手机上复现
@@ -86,8 +86,8 @@
 
 ## 4. 常见问题
 
-- **现在能当主力机用吗？** 不能。桌面能看，应用打不开，无线和音频都没有。
-- **会不会把 Android 弄坏？** 当前所有验证都是 RAM-only，`fastboot boot` 只把镜像加载进内存，重启即回 Android；分区写入只在[双系统手册](docs/plan/dual-boot-setup.md)的显式步骤里发生，且只动 `darwin*` 分区。
+- **现在能当主力机用吗？** 不能。能进桌面、SIM 能显示，但应用仍打不开，Wi‑Fi 搜不到网络、蓝牙打不开，音频、相机、指纹都还没好。
+- **会不会把 Android 弄坏？** 当前 v7 镜像只写入 B 槽 `boot_b`，A 槽 Android 未改动；开机菜单选 Android 会进入原系统，HyperOS 启动后脚本自动切回 B 槽。回滚用 `boot_b-current-backup.img` 刷回 B 槽即可；分区写入只动 `darwin*` 与 `boot_b`。
 - **为什么仓库里没有 IPSW、固件和成品镜像？** 不分发 Apple 系统文件与厂商固件；仓库只放脚本、补丁、日志结论与校验值。
 - **为什么每个版本号都叫 `diagN`？** 这是 bring-up 阶段的诊断轮次编号，`diag12pad` 是第一个能稳定进桌面的基线，之后每个 `diagN` 只改一件事并留日志。
 - **K90 已经能日常用了，为什么 onyx 这么慢？** K90（SM8750 / Adreno 830）有完整的上游移植和两年积累；onyx 是 SM8735 / Adreno 825（A8XX 描述符代际不同），GPU 描述符布局、内核页大小、GMU 固件都要重新对。差异清单见[K90 逆向分析](docs/analysis/2026-12-28-k90-v039-codebase-review.md)。
@@ -103,7 +103,7 @@
 从源码构建内核、用户态和引导镜像需要 macOS + Xcode 命令行工具，步骤见[开发指南](docs/development.md)。改驱动前先读[排查与协作手册](docs/plan/debugging-and-collaboration.md)和[真机调试手册](docs/plan/device-test-playbook.md)。
 
 - **文档入口**：[docs/README.md](docs/README.md)，集中索引进度、待办、路线图、架构与专题分析。
-- **`tools/`**：`repack_boot.py`（重打 boot 镜像）、`capture_boot.py`（自动刷机抓日志）、`apfs_inject.py`（把新的 dylib 原位注入 APFS 系统卷）、`build-nativemetal.sh`（构建 Metal 驱动）、`survey/`（从 Android 侧采集硬件真值）。
+- **`tools/`**：`repack_boot.py`（重打 boot 镜像）、`capture_boot.py`（自动刷机抓日志）、`apfs_inject.py`（把新的 dylib 原位注入 APFS 系统卷）、`build-nativemetal.sh`（构建 Metal 驱动）、`survey/`（从 Android 侧采集硬件真值）、`dual-boot/ios-hyper-service-onyx.sh`（HyperOS 启动后自动切回 B 槽）。
 - **`patches/`**：内核与 UEFI 补丁。`patches/legacy-uefi/` 是早期 RAM-only 阶段的 UEFI/内核补丁，`patches/kernel/` 是当前 `onyx-port` 相对 K90 基线的 35 个补丁（编号 `0001`–`0024`、`0026`–`0036`，含 2026-12-29 的 B2–B7 与 GPU 修复；`0025` 在 `patches/usbcdc/`），`patches/usbcdc/` 为 USBCDC 控制通道补丁。
 
 | 仓库 / 上游 | 内容 | 分支 |

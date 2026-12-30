@@ -9,6 +9,29 @@
 
 ## 2. 版本
 
+### v0.4.0-v7-touch2（2026-12-30，**已真机进系统；Wi‑Fi/蓝牙/指纹未完成**）
+
+**改动**
+
+- 双系统持久引导：`boot_b` 写入 v7-touch2 镜像并设置活动槽 `b`；HyperOS 启动后由 `tools/dual-boot/ios-hyper-service-onyx.sh` 自动切回 `b` 槽（8 MiB 处校验 `IOSHBOOT` 标记，可用 `/data/adb/ios-hyper.off` 关闭）。
+- loader：补回 `LOADER_CFLAGS="-DPAYLOAD_BASE=0xA8000000ULL"`（默认 `0xF0000000` 会导致 `XNULOADER v3 | UEFI recovery / no XNUP payload`）；重编 v7-touch2 loader 并用 `mkpayload.py --menu 0f100000:101:8 --autoboot boot_b` 打包。
+- 菜单触控：`menu_touch.c` 校准从只读 12 帧改为最长等 1.5 s、跳过手指帧并在菜单循环每 20 ms 重试；`autoboot.c` 改为 Mi8 风格菜单，点卡片只选中、点启动按钮才启动。
+- 内核离线构建：`wlfw_ath11k.h` 生成并编入 `wlfw.o`；`lx`/`ath12k` 目标文件构建完成；`root26-darwin.apfs` 重建。
+- 指纹：完成 Android 侧只读取证与 onyx KeyMint/HAL 方案；**未写适配代码**。
+
+**产物**
+
+| 产物 | sha256 |
+|---|---|
+| `boot-ios-avb.img`（v7-touch2，已刷 `boot_b`） | `4d4a82d0b7101fa4af7b116496879576c5f7f96b4199ab3c5505f48816b3c042` |
+| `loader-menu-mi8-v7-touch2.bin` | `0fbf56f848be51345660fb87f0759eebed180584cc15dd9e722721cd38c1fe95` |
+| `ios-hyper-service-onyx.sh` | `9b38a4e8a1713b045545b5941c9e8925a08cb375ba5d5e7ec4089680acc4d795` |
+| `mach.development.bcm2837`（12-30 14:47，含 `wlfw.o`） | `19189a85e9d63d4914bff32958ede9000f2965487610e5a422739a790868ae8a` |
+| `root26-darwin.apfs`（12-30 16:02） | `3a550c7c3bf8f3f74f7361c2f48e4d996ca5392234c719e2d804162825d8edaf` |
+| 刷 v7 前 `boot_b` 备份 | `9db60e3e0520283701349c32acca7ec851615515ba15f337940f830a183c57a5` |
+
+**真机结论**：用户实拍确认双系统菜单显示，并确认可以进入 iOS；SIM 卡可显示。Wi‑Fi 开关可开/关但搜不到网络/连不上；蓝牙打不开；指纹尚未适配。详见[持久双系统与无线/指纹现状](docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)。
+
 ### v0.3.1-diag35 / diag36g（2026-12-29，**已验证 PASS**）
 
 **改动**（内核 `b2fd8d6`，[补丁 `0036`](patches/kernel/0036-onyx-stop-zero-address-reap-unmap-from-killing-BO-st.patch)）

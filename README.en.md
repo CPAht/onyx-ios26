@@ -10,24 +10,25 @@ Porting [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel) (XNU + unmodi
 
 ![status](https://img.shields.io/badge/status-bring--up-orange) ![iOS](https://img.shields.io/badge/iOS-26.6.2%20(23G90)-lightgrey) ![kernel](https://img.shields.io/badge/XNU-12377.121.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Status](#1-status) · [Support matrix](#2-support-matrix) · [Reproduce on your device](#3-reproduce-on-your-device) · [FAQ](#4-faq) · [How it works](#5-how-it-works) · [Development](#6-development) · [Disclaimer](#7-disclaimer)
+[Status](#1-status-2026-12-30) · [Support matrix](#2-support-matrix) · [Reproduce on your device](#3-reproduce-on-your-device) · [FAQ](#4-faq) · [How it works](#5-how-it-works) · [Development](#6-development) · [Disclaimer](#7-disclaimer)
 
 </div>
 
-> **This is not a daily-driver yet.** What works today: booting iOS 26 on the real device through Android fastboot, SpringBoard running, home screen icons and wallpaper rendered, and every Metal command buffer completing. **Opening an app still gives a white card and a hang**, the BootUI overlay has not been dismissed, and Wi-Fi, audio, baseband, camera and sensors are not ported. All device testing is **RAM-only `fastboot boot`** — nothing is written to partitions, and a reboot returns to Android.
+> **This is not a daily-driver yet.** What works today: the v7-touch2 image is written to slot-B `boot_b`, the phone shows the dual-boot menu and boots iOS 26, SpringBoard runs, icons and wallpaper render, the BootUI overlay dismisses normally, Metal command buffers complete, touch events keep reporting, and the SIM card is shown in the system. **Wi‑Fi toggles on/off but finds no networks and cannot connect, Bluetooth cannot be turned on, and fingerprint has only been forensically captured and planned — no adaptation code yet.** App usability, audio, camera and sensors are still unverified. Slot-A Android is untouched and iOS lives in slot B; rollback is restoring `boot_b-current-backup.img`.
 
-## 1. Status
+## 1. Status (2026-12-30)
 
-As of 2026-12-28 the `diag17` image is built but **not yet tested on device** (the phone was not attached at the time).
+The dual-boot boot chain is now working on the real device (v7-touch2 boots into iOS); focus has moved to Wi‑Fi / Bluetooth fixes and Goodix optical fingerprint adaptation:
 
-- **Reaches the home screen**: `launchd` → `SpringBoard`, icons / Dock / wallpaper rendered.
-- **First Metal frames work**: on `diag16` every fence from pid 35 / 27 / 228 returned `wrc=0`, with no runtime SMMU fault and no `wait_timeout`; SpringBoard's real draws completed frame after frame.
-- **Five root causes closed**: GPU RSC base address, GMU firmware alias and speed bin, A8XX texture/sampler descriptor layout, LRZ base register, and the kernel 16 KB page vs. userspace 4 KB BO alignment conflict.
-- **`diag17` batch fix**: every BO size/IOVA alignment path in `backend-xnu-adreno` now uses the runtime kernel page size (16 KB on onyx) instead of a hard-coded 4 KB, and the `DRAW-SKIP` debug gate (only the first draw per command buffer) is removed. Compile, sign, APFS injection and image packing all verified offline.
-- **K90 v0.3.9 reverse engineering**: [`docs/analysis/2026-12-28-k90-v039-codebase-review.md`](docs/analysis/2026-12-28-k90-v039-codebase-review.md) walks all six K90 repositories and produces a three-tier portability matrix (usable as-is / usable after replacing hardware truth / not usable).
-- **Test loop**: one command runs `adb reboot bootloader` → `fastboot boot` → capture of the USBCDC kernel log.
+- **Dual-boot menu works**: v7-touch2 (SHA-256 `4d4a82d0…`) was written to `boot_b` and slot `b` made active; the phone shows a Mi8-style menu (Android / iOS / Advanced) and boots iOS. Fixes include: active slot still on `_a`, the loader missing `PAYLOAD_BASE=0xA8000000` (causing `no XNUP payload`), menu touch calibration giving up after reading 12 frames, and tapping a card launching directly. After HyperOS boots, a root script re-arms slot `b` 8 seconds later; see [`tools/dual-boot/ios-hyper-service-onyx.sh`](tools/dual-boot/ios-hyper-service-onyx.sh).
+- **Kernel now links Wi‑Fi `wlfw.o`**: `wlfw_ath11k.h` generated from ath11k's QMI message tables, and `lx` / `ath12k` objects are built into the 12-30 14:47 kernel. Build success only — **Wi‑Fi is not verified on device yet**.
+- **Wi‑Fi status**: the toggle works and `en0` exists, but no networks appear and connections fail; the old log only shows `wifi: the radio is being brought up` and `apple80211 ... error 6 / REFUSED 102`. That log is from a boot before v7, so a fresh `IOSHLOG2` with `wifi_loud=1` is needed to locate the stuck step in `whole_thread`.
+- **Bluetooth status**: cannot be enabled in the system; the old log stops after `sending /fw/ornbtfw10.tlv ... 506 segments`. Static review found a deadline bug in `receive_event()` and the download-mode-3 last-segment wait semantics; no fix has been committed yet.
+- **SIM is shown** (user feedback); calls/data/SMS are unverified.
+- **Fingerprint forensics done, adaptation not started**: onyx uses Goodix optical FOD (GPIO130 reset, GPIO131 IRQ, L16B 3.3 V), HAL `mfp-daemon` + `libgf_hal.so`, TA `fpapp` + `gfonyx` (QTEE); the KeyMint TA is in `keymaster_a.img`. K90's QFS4008 ultrasonic code cannot be copied; only the QTEE / KeyMint / persistence architecture is reusable. See [forensics](docs/analysis/2026-12-30-onyx-goodix-fod-forensics.md) and [plan](docs/plan/2026-12-30-onyx-fingerprint-keymint-plan.md).
+- **GPU/display baseline**: after the zero-address unmap fix, `diag35` / `diag36g` PASS (`BO_FAIL=0`, `wrc=0`); v7 keeps this baseline. Full record: [persistent dual-boot, v7 and peripheral status](docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md).
 
-In one sentence: **what is left for "apps open" is the texture path and dismissing BootUI, not a GPU bring-up from scratch.**
+In one sentence: **the dual-boot menu can now persistently boot iOS, but wireless (Wi‑Fi/Bluetooth) is not fixed and fingerprint is still forensics/plan; next is fresh v7 logs for Wi‑Fi/BT, then QTEE → Goodix HAL → KeyMint for fingerprint.**
 
 ## 2. Support matrix
 
@@ -39,14 +40,18 @@ In one sentence: **what is left for "apps open" is the texture path and dismissi
 | ✅ | OS version | userland from the iPhone18,2 iOS 26.6.2 (23G90) restore image; kernel XNU 12377.121.6 |
 | 🟡 | Root filesystem | read-only APFS system volume mounts and SpringBoard runs; `/private/var` write path unverified |
 | 🟡 | Partitions | `darwin` 16 GiB / `darwin_var` 240 GiB / `darwin_nvram` 32 MiB created, only RAM-only tested |
-| ❌ | Persistent boot | slot-B boot and a boot menu are not done |
+| 🟡 | Persistent boot / dual-boot menu | v7-touch2 written to `boot_b`, menu boots Android/iOS on device; root script re-arms slot `b` after HyperOS; menu touch taps not separately logged yet |
 | ❌ | Running apps | app launch shows a white card then hangs |
 | 🟡 | Display | panel lit, desktop visible, 120 Hz mode; BootUI overlay still present |
 | 🟡 | GPU (Adreno 825) | fences all complete; texture BO_MAP rejected by the kernel with `kIOReturnBadArgument`, fixed in `diag17`, not yet tested |
 | 🟡 | Touch | works in BootUI and for taps; multi-touch / gestures unverified |
 | ❌ | Brightness / True Tone / torch | not ported |
 | ❌ | Audio and haptics | not ported |
-| ❌ | Wi-Fi (WCN7750), Bluetooth, cellular, camera, sensors | not ported |
+| 🟡 | Wi-Fi | `wlfw.o` linked into kernel; toggle works and `en0` exists, but no scan results / no connection — not fixed; needs fresh v7 `IOSHLOG2` |
+| 🟡 | Bluetooth | cannot be enabled; old log stops after `ornbtfw10.tlv` 506 segments; `receive_event` deadline and mode-3 last-segment wait issues located, fix not landed |
+| 🟡 | Cellular / baseband | SIM shown in the system (user feedback); calls/data/SMS unverified |
+| 🟡 | Fingerprint (Goodix optical FOD) | Android read-only forensics and onyx KeyMint/HAL plan done; QTEE base, `/dev/xiaomi-fp` equivalent and Goodix HAL not coded yet |
+| 🟡 | Camera, sensors | hardware truth captured / partial drivers, unverified |
 | 🟡 | USB | USBCDC debug serial works (`qcom-usb-debug=1`); `usbmux` and native USB device mode are not implemented |
 
 ## 3. Reproduce on your device
@@ -59,8 +64,8 @@ Same model (`onyx` / POCO F7) can reuse the chain directly; other models require
 
 ## 4. FAQ
 
-- **Is it usable?** No. The desktop renders, apps do not open, there is no Wi-Fi or audio.
-- **Can it brick Android?** Current testing is RAM-only; `fastboot boot` loads the image into memory and a reboot returns to Android. Partition writes happen only in the explicit dual-boot steps, and only on `darwin*` partitions.
+- **Is it usable?** No. It reaches the desktop and shows the SIM, but apps do not open, Wi‑Fi finds no networks, Bluetooth cannot be enabled, and audio, camera and fingerprint are not ready.
+- **Can it brick Android?** v7 is written only to slot-B `boot_b`; slot-A Android is untouched. Choosing Android in the menu boots the original system, and after HyperOS boots a script re-arms slot B. Restore `boot_b-current-backup.img` to roll back; partition writes touch only `darwin*` and `boot_b`.
 - **Why no IPSW, firmware or ready-made images?** Apple system files and vendor firmware are not redistributed; the repository carries scripts, patches, log findings and checksums only.
 - **Why `diagN`?** Those are bring-up diagnostic rounds. `diag12pad` is the first baseline that reaches the desktop; every later `diagN` changes one thing and keeps its log.
 - **Why is K90 so much further along?** K90 (SM8750 / Adreno 830) has a mature upstream port and two years of work. onyx is SM8735 / Adreno 825 — a different A8XX descriptor generation — so descriptor layout, kernel page size and GMU firmware all had to be re-derived.
@@ -76,7 +81,7 @@ The vendor LK bootloader is untouched and Android stays in slot A. The target sh
 Building the kernel, userland and boot image needs macOS with Xcode command line tools; see the [development guide](docs/development.md).
 
 - **Docs index**: [docs/README.md](docs/README.md).
-- **`tools/`**: `repack_boot.py`, `capture_boot.py`, `apfs_inject.py`, `build-nativemetal.sh`, `survey/`.
+- **`tools/`**: `repack_boot.py`, `capture_boot.py`, `apfs_inject.py`, `build-nativemetal.sh`, `survey/`, `dual-boot/ios-hyper-service-onyx.sh`.
 - **`patches/`**: `legacy-uefi/` for the early RAM-only UEFI/kernel patches, `kernel/` for the 23-commit `onyx-port` series relative to the K90 baseline.
 
 | Repository | Content | Branch |
