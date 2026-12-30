@@ -81,7 +81,17 @@ def main():
         if a.ramdisk and name == b'ramdisk':
             data = open(a.ramdisk, 'rb').read()
         if a.cmdline_file and name == b'cmdline':
-            data = open(a.cmdline_file, 'rb').read().rstrip(b'\0')
+            # The HackiOS loader (hakios-upstream arch/arm64/boot/src/payload.c
+            # payload_text()) requires the cmdline entry to hold a NUL inside its
+            # size -- otherwise it reports "payload entry 'cmdline' has no end to
+            # its text: the payload is damaged" and never starts the kernel
+            # (which looks exactly like a 0-byte USBCDC capture).  The kernel
+            # also stops parsing at the first NUL, so the entry is: text + one
+            # trailing NUL, no embedded NULs.
+            raw = open(a.cmdline_file, 'rb').read().rstrip(b'\0\n')
+            if b'\0' in raw:
+                raise SystemExit('cmdline file has an embedded NUL byte: %s' % a.cmdline_file)
+            data = raw + b'\0'
         if name in (b'checkpoint',):
             continue  # re-added at end
         new_entries.append([name, data])
