@@ -9,6 +9,35 @@
 
 ## 2. 版本
 
+### v0.5.0-touchid-v8–v18（2026-12-31，**设置页 Touch ID 文案已实现；添加指纹仍失败，v18 诊断待验证**）
+
+**改动**
+
+- **QTEE / Goodix 基础层**：新增 `drivers/board/onyx_qtee.c`、`onyx_qtee_compat.inc`、`onyx_qtee_fs.inc`、`onyx_qtee_persist.inc` 与 `onyx_fp.c`、`onyx_fp_abi.h`；实现 `/dev/xiaomi-fp`、`/dev/onyx-fp`、K90 兼容 `ANNIBALE_FP_IOC_*` ABI、Goodix `1000/1001/1002` 命令和触摸→FOD 坐标钩子；root 放入 `/fw-fp/gfonyx.*` 与 `/fw-fp/keymaster64.*`。
+- **KeyMint / Gatekeeper**：v13 打通 KeyMint 3 HMAC sharing（`0x220e`/`0x220f` → gfonyx `1000/10`，真机 `hm=0`）；v14 新增 `onyx_fp_gk.inc`，实现独立 uid=501 Gatekeeper、`/private/var/annibale/fingerprint/gk_ios_501.bin` 持久化结构、`preEnroll(1000/2) → verify(69 B token) → 1000/3 → postEnroll(1000/4)`；v17 修正 KeyMint 命令表映射（基址 `0x65578`，项 `{u32 cmd,u32 flags,u64 handler}`；`0x21001→0x5758 enroll`、`0x21002→0x620c verify`、`0x21003→0x6588 delete_user`、`0x21004→0x6640 delete_all`）。
+- **用户态与 UI**：`userland/bkdm1/` 构建 `libBKDM1.dylib`；`components/fingerprint/fod_hud.m` 构建 `libhakios-fod.dylib`（`com.annibale.fp.hud` 0/1/2 白色指示圆盘 + 亮度 1.0 + `[fp-ui]`/`[ui2]` HUD）；`faceid.m` 在 `/arm-io/mesa` 存在时让位 Touch ID；v15 改 `mg_extra.c`，`mesa=1` 时移除 `PearlIDCapability`，设置首页标题变为「触控 ID 与密码」。
+- **v18 诊断（仅诊断，不改逻辑）**：`onyx_qtee_fs.inc` 记录 `gk_sfs_file` open/O_CREAT/get_errno 及 fs/rpmb/time/gpfs 调用增量；`fp_gk_load_or_enroll()` 在 `0x21001` 发送前清零并快照，返回后打包进现有 HUD 字段，不重编 root。
+
+**产物**
+
+| 产物 | 大小 | sha256 |
+|---|---:|---|
+| `out-v18-gkdiag/boot-ios-avb.img`（已刷 `boot_b`，待验证） | 100,663,296 B | `05edb767765380b60928c4395e3e34309f4db3ab68f03cc0aa00f5664b4c9f80` |
+| `out-v18-gkdiag/boot-ios.img` | 66,568,192 B | `31524bde8ae50f65b3df46fba634860fb44270820e1a181842098cc04027d731` |
+| v18 内核 `mach.development.bcm2837` | 22,363,048 B | `cea61212c6e0135939f24a071bd33715391de9daea35d6b8ff0bd10e8f486e2c` |
+| `root26-darwin-v15.apfs`（v15–v18 复用） | 31,617,024 B | `4bb5b2fc474feba87c5262f6a67dd4bd49e5cc25cea91cc4a2328af51d493178` |
+| `bin/mg_extra`（v15 标题修复） | — | `4b56a004917c9b7b8309e4b05e6983180f0a9a4164886b23ab13026ddb7e5786` |
+| `lib/libhakios-fod.dylib` | — | `51bb94289014f33af3c78d492b7e96b1188757a7da509c12baa5e589d9cb60f0` |
+| `out-v17-gkcmd/boot-ios-avb.img` | 100,663,296 B | `96997f61e7dfd5ab3f0412720220ef1a1a720199ffb38109a3c5f5053c411841` |
+
+**真机结论**
+
+- v9：设置二级页出现「触控 ID 与密码」「添加指纹…」，点击立即失败（`errno=100` 失败页）。
+- v13：Goodix HMAC handoff `hm=0` 成功；v15：设置首页标题由「面容 ID 与密码」变为「触控 ID 与密码」。
+- v17：已进入 KeyMint Gatekeeper enroll handler `0x5758`，返回 `-30`：`[ui2] k=-30/1016/3 hm=0 g=-30`，`enroll begin errno=100 ta=0 stage=0 derr=0`；失败点收敛到 `gk_get_user_data_uid → gk_storage_init → gk_is_sfs_file_present / qsee_get_uptime / qsee_kdf`，第一嫌疑是 FS listener 返回 POSIX `ENOENT=2` 而 TA 期望 `4`。
+- v18：2026-12-31 13:25 刷入 `boot_b` 并回读一致，**尚无真机结果（未验证）**。
+- **未做到**：指纹未录入成功、无模板/持久化验证、无匹配与锁屏解锁、无真实局部 HBM；Wi‑Fi/蓝牙仍未修好。逐轮细节与下一步见[当前总体进展与 Touch ID v8–v18 状态](docs/progress/2026-12-31-touchid-v8-v18-status.md)。
+
 ### v0.4.0-v7-touch2（2026-12-30，**已真机进系统；Wi‑Fi/蓝牙/指纹未完成**）
 
 **改动**

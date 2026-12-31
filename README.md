@@ -10,25 +10,25 @@
 
 ![status](https://img.shields.io/badge/status-bring--up-orange) ![iOS](https://img.shields.io/badge/iOS-26.6.2%20(23G90)-lightgrey) ![kernel](https://img.shields.io/badge/XNU-12377.121.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[现状](#1-现状2026-12-30) · [支持状态](#2-支持状态) · [在别人的手机上复现](#3-在别人的手机上复现) · [常见问题](#4-常见问题) · [工作原理](#5-工作原理) · [开发与仓库](#6-开发与仓库) · [免责声明](#7-免责声明)
+[现状](#1-现状2026-12-31) · [支持状态](#2-支持状态) · [在别人的手机上复现](#3-在别人的手机上复现) · [常见问题](#4-常见问题) · [工作原理](#5-工作原理) · [开发与仓库](#6-开发与仓库) · [免责声明](#7-免责声明)
 
 </div>
 
-> **这一版还不是能日常用的系统。** 目前能做到：把 v7-touch2 镜像写入 B 槽 `boot_b`，真机出现双系统菜单并进入 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报、SIM 卡可在系统内显示；**Wi‑Fi 能开关但搜不到/连不上，蓝牙打不开，指纹只有取证与方案、尚未写适配代码；第三方 App 可用性、音频、相机、传感器仍未验收**。A 槽 Android 保持不动，iOS 走 B 槽；回滚可刷回 `boot_b-current-backup.img`。
+> **这一版还不是能日常用的系统。** 目前能做到：把 v7-touch2 基线之上的 Touch ID 诊断镜像写入 B 槽 `boot_b`，真机出现双系统菜单并进入 iOS 26，SpringBoard 起来、桌面图标和壁纸画出来、BootUI 覆盖层正常退出、Metal 纹理/命令缓冲连续分配并执行成功、触摸事件持续上报、SIM 卡可在系统内显示；设置页已显示「触控 ID 与密码」和「添加指纹…」，Touch ID 已推进到 KeyMint Gatekeeper enroll handler，但点击后仍立即失败（返回 `-30`）。**Wi‑Fi 能开关但搜不到/连不上，蓝牙打不开，指纹尚未录入成功、无模板与解锁，第三方 App 可用性、音频、相机、传感器仍未验收**。A 槽 Android 保持不动，iOS 走 B 槽；回滚可刷回 `boot_b-current-backup.img`。
 
-## 1. 现状（2026-12-30）
+## 1. 现状（2026-12-31）
 
-双系统引导链已打通，v7-touch2 真机可进 iOS；当前主线转向 Wi‑Fi / 蓝牙修复与 Goodix 光学指纹适配：
+双系统引导链已打通，v7-touch2 基线真机可进 iOS；截至 12-31 的主线是 Touch ID 适配与 KeyMint Gatekeeper enroll 诊断，其余无线问题仍待修：
 
-- **双系统引导可用**：`boot_b` 写入 v7-touch2 镜像（SHA-256 `4d4a82d0…`）并把活动槽设为 `b`，真机出现 Mi8 风格菜单（Android / iOS / 高级）并进入 iOS；修复了活动槽仍在 `_a`、loader 漏传 `PAYLOAD_BASE=0xA8000000` 导致 `no XNUP payload`、菜单触控校准只读 12 帧即放弃、点卡片直接启动等问题。HyperOS 启动 8 秒后由 root 脚本自动把活动槽切回 `b`，见 [`tools/dual-boot/ios-hyper-service-onyx.sh`](tools/dual-boot/ios-hyper-service-onyx.sh)。
-- **内核已链接 Wi‑Fi `wlfw.o`**：`wlfw_ath11k.h` 从 ath11k 的 QMI 消息表生成，连同 `lx` / `ath12k` 目标文件编入 12-30 14:47 的内核；但只证明编译打包成功，**Wi‑Fi 仍未通过真机验收**。
-- **Wi‑Fi 现状**：开关可开/关、`en0` 存在，但搜不到网络、连不上；旧日志只有 `wifi: the radio is being brought up` 和 `apple80211 ... error 6 / REFUSED 102`，且旧日志来自 v7 之前的启动，需加 `wifi_loud=1` 取本次 `IOSHLOG2` 才能定位 `whole_thread` 卡点。
+- **双系统引导可用**：`boot_b` 写入 v7-touch2 基线镜像（SHA-256 `4d4a82d0…`）并把活动槽设为 `b`，真机出现 Mi8 风格菜单（Android / iOS / 高级）并进入 iOS；修复了活动槽仍在 `_a`、loader 漏传 `PAYLOAD_BASE=0xA8000000` 导致 `no XNUP payload`、菜单触控校准只读 12 帧即放弃、点卡片直接启动等问题。HyperOS 启动 8 秒后由 root 脚本自动把活动槽切回 `b`，见 [`tools/dual-boot/ios-hyper-service-onyx.sh`](tools/dual-boot/ios-hyper-service-onyx.sh)。
+- **当前刷入镜像**：`out-v18-gkdiag/boot-ios-avb.img`（100,663,296 B，SHA-256 `05edb767765380b60928c4395e3e34309f4db3ab68f03cc0aa00f5664b4c9f80`）于 2026-12-31 13:25 写入 `boot_b` 并回读一致，**v18 真机结果待反馈（未验证）**；v18 只增加 QTEE SFS listener / enroll 诊断，不改业务逻辑。最后一个有明确真机失败结论的是 v17：`[ui2] gd=10 ist=7/0 en=21/100 k=-30/1016/3 hm=0 g=-30`，说明已进入 KeyMint Gatekeeper enroll handler `0x5758`，返回 `-30`。
+- **Touch ID 当前进展**：已落地 QTEE 兼容层、Goodix 光学 FOD 内核驱动（`/dev/xiaomi-fp`、`/dev/onyx-fp`）、Goodix `1000/1001/1002` 命令、KeyMint 3 HMAC sharing（真机 `hm=0`）、独立 uid=501 Gatekeeper 与 pre/post enroll 框架、`libBKDM1.dylib` / `libhakios-fod.dylib` 用户态注入；设置首页与二级页标题已改为「触控 ID 与密码」，二级页有「添加指纹…」。**点「添加指纹…」仍立即提示失败**，尚未生成模板、未验证/解锁。根因已收敛到 `gk_get_user_data_uid` → `gk_storage_init` → `gk_is_sfs_file_present`/`qsee_get_uptime`/`getDerivedKey(3)`；第一嫌疑是 FS listener 返回的 POSIX `ENOENT=2` 未被 TA 的 `qsee_sfs_error(0)==4` 创建分支接受。逐轮记录见[当前总体进展与 Touch ID v8–v18 状态](docs/progress/2026-12-31-touchid-v8-v18-status.md)，反汇编见 [KeyMint Gatekeeper enroll 路径](docs/analysis/2026-12-31-onyx-keymint-gatekeeper-enroll-path.md)。
+- **Wi‑Fi 现状**：内核已链接 `wlfw.o`；开关可开/关、`en0` 存在，但搜不到网络、连不上；旧日志只有 `wifi: the radio is being brought up` 和 `apple80211 ... error 6 / REFUSED 102`，且旧日志来自 v7 之前的启动，需加 `wifi_loud=1` 取本次 `IOSHLOG2` 才能定位 `whole_thread` 卡点。
 - **蓝牙现状**：系统里打不开；旧日志停在 `sending /fw/ornbtfw10.tlv ... 506 segments` 后，静态定位到 `receive_event()` 的 deadline 漏洞和 download mode 3 末段等待语义问题，修复代码尚未落地。
 - **SIM 已显示**（用户反馈）；通话/数据/短信未验收。
-- **指纹取证完成，适配未开始**：onyx 是 Goodix 光学 FOD（GPIO130 复位、GPIO131 中断、L16B 3.3 V），HAL 为 `mfp-daemon` + `libgf_hal.so`，TA 为 `fpapp` + `gfonyx`（QTEE）；KeyMint TA 在 `keymaster_a.img`。K90 的 QFS4008 超声代码不能照搬，只能复用 QTEE / KeyMint / 持久化架构。详见[只读取证](docs/analysis/2026-12-30-onyx-goodix-fod-forensics.md)与[实施计划](docs/plan/2026-12-30-onyx-fingerprint-keymint-plan.md)。
-- **GPU 与显示基线**：零地址解映射修复后 `diag35` / `diag36g` PASS（`BO_FAIL=0`、`wrc=0`）；当前 v7 镜像沿用该基线。完整记录见[持久双系统引导与无线/指纹现状](docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)。
+- **GPU 与显示基线**：零地址解映射修复后 `diag35` / `diag36g` PASS（`BO_FAIL=0`、`wrc=0`）；当前 v7/v18 镜像沿用该基线。完整记录见[持久双系统引导与无线/指纹现状](docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)。
 
-一句话：**现在能从双系统菜单持久进 iOS，但无线（Wi‑Fi/蓝牙）还没修好，指纹只有取证和方案；下一步先取 v7 新日志修 Wi‑Fi/蓝牙，再按 QTEE → Goodix HAL → KeyMint 顺序落实指纹。**
+一句话：**现在能从双系统菜单持久进 iOS，Touch ID 已推进到 KeyMint Gatekeeper enroll（v17 返回 -30，v18 诊断待测），但指纹仍未录入成功；Wi‑Fi/蓝牙也还没修好，下一步先看 v18 结果定位 -30，再取新日志修 Wi‑Fi/蓝牙。**
 
 ## 2. 支持状态
 
@@ -64,7 +64,7 @@
 | 🟡 | 蜂窝 / 基带 | SIM 已能在系统内显示（用户反馈）；通话/数据/短信未验收 |
 | 🟡 | 相机 | B8 QTI Chromatix/sensormodule 寄存器真值已取证，驱动未移植 |
 | 🟡 | 传感器（IMU / ALS / 接近） | B4 四芯片驱动 `annibale_sensors_onyx.c` 已编译落地；`sensors_onyx=1` 臂 0 字节，未验收 |
-| 🟡 | 指纹（Goodix 光学 FOD） | Android 侧只读取证与 onyx KeyMint/HAL 方案完成；QTEE 基础层、`/dev/xiaomi-fp` 等价驱动与 Goodix HAL 尚未写码，未验收 |
+| 🟡 | 指纹（Goodix 光学 FOD） | QTEE 兼容层、`/dev/xiaomi-fp`/`/dev/onyx-fp`、Goodix 命令与 KeyMint HMAC sharing 已落地，`hm=0`；设置页已显示「触控 ID 与密码」「添加指纹…」。v17 真机进入 KeyMint Gatekeeper enroll handler `0x5758` 但返回 `-30`，**尚未录入成功、无模板与解锁**；v18 诊断镜像已刷待测 |
 | 🟡 | USB | USBCDC 调试串口与 SXNU1 控制通道可用（`qcom-usb-debug=1` / `qcom-usb-control=1`）；`usbmux` 与原生 USB 设备模式未做 |
 
 ## 3. 在别人的手机上复现
@@ -87,7 +87,7 @@
 ## 4. 常见问题
 
 - **现在能当主力机用吗？** 不能。能进桌面、SIM 能显示，但应用仍打不开，Wi‑Fi 搜不到网络、蓝牙打不开，音频、相机、指纹都还没好。
-- **会不会把 Android 弄坏？** 当前 v7 镜像只写入 B 槽 `boot_b`，A 槽 Android 未改动；开机菜单选 Android 会进入原系统，HyperOS 启动后脚本自动切回 B 槽。回滚用 `boot_b-current-backup.img` 刷回 B 槽即可；分区写入只动 `darwin*` 与 `boot_b`。
+- **会不会把 Android 弄坏？** 当前 Touch ID 轮次（v18 及 v7-touch2 基线）只写入 B 槽 `boot_b`，A 槽 Android 未改动；开机菜单选 Android 会进入原系统，HyperOS 启动后脚本自动切回 B 槽。回滚用 `boot_b-current-backup.img` 刷回 B 槽即可；分区写入只动 `darwin*` 与 `boot_b`。
 - **为什么仓库里没有 IPSW、固件和成品镜像？** 不分发 Apple 系统文件与厂商固件；仓库只放脚本、补丁、日志结论与校验值。
 - **为什么每个版本号都叫 `diagN`？** 这是 bring-up 阶段的诊断轮次编号，`diag12pad` 是第一个能稳定进桌面的基线，之后每个 `diagN` 只改一件事并留日志。
 - **K90 已经能日常用了，为什么 onyx 这么慢？** K90（SM8750 / Adreno 830）有完整的上游移植和两年积累；onyx 是 SM8735 / Adreno 825（A8XX 描述符代际不同），GPU 描述符布局、内核页大小、GMU 固件都要重新对。差异清单见[K90 逆向分析](docs/analysis/2026-12-28-k90-v039-codebase-review.md)。

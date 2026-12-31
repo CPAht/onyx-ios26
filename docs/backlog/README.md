@@ -21,10 +21,10 @@
 
 | 编号 | 事项 | 现状 | 判据 |
 |---|---|---|---|
-| S1 | `/private/var` 可写链路 | 未验收 | 写入文件后重启仍在 |
+| S1 | `/private/var` 可写链路 | 部分验证：v14 起 Gatekeeper 记录路径为 `/private/var/annibale/fingerprint/gk_ios_501.bin`，但 enroll 尚未成功，落盘与重启保留未验收 | 写入文件后重启仍在 |
 | S2 | APFS clonefile / 回滚 | 已移植 K90 v0.3.9 | clone 后再写不影响源文件 |
-| S3 | 持久启动（B 槽） | 未做 | 断电重启可进 iOS |
-| S4 | 开机菜单与安全模式 | 未做 | 菜单可选 Android / iOS / fastboot |
+| S3 | 持久启动（B 槽） | 已做：v7-touch2 写入 `boot_b`，真机菜单可进 iOS（见 `docs/progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md`） | 断电重启可进 iOS |
+| S4 | 开机菜单与安全模式 | 🟡 Mi8 风格菜单已做（Android / iOS / 高级、Restart / Shut Down）；安全模式未做 | 菜单可选 Android / iOS / 安全模式 |
 | S5 | NVRAM 持久化 | 分区已建 | 写入后重启可读 |
 | S6 | `xnu26/patches/42` EL0 计时器同步 | 未覆盖 | clean rebuild 后时钟正常 |
 
@@ -41,6 +41,7 @@
 | P7 | 基带 | MHI/IPA/QMI 真值 |
 | P8 | 相机 / 视频编解码 | sensor、Iris 固件 |
 | P9 | 传感器（IMU / ALS / 接近） | SSC 订阅、HID 上报 |
+| P10 | 屏下指纹（Goodix 光学 FOD） | 已推进到 KeyMint Gatekeeper enroll（v17 返回 `-30`，v18 诊断待测）；待修 SFS 错误码映射、录入/模板/验证/局部 HBM，见 [progress/2026-12-31](../progress/2026-12-31-touchid-v8-v18-status.md) |
 
 ## 4. 工程
 

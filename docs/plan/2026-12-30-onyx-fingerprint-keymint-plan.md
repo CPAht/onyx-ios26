@@ -1,6 +1,8 @@
 # onyx Goodix 光学指纹 + KeyMint onyx 适配计划（2026-12-30）
 
-适用：`onyx`（Redmi Turbo 4 Pro / POCO F7，SM8735），目标是在 B 槽 HackiOS 上实现 Goodix 光学屏下指纹与 KeyMint/Gatekeeper 鉴权。本文是待执行计划，**当前尚未写任何适配代码，全部未上机验证**。取证依据见[指纹栈只读取证](../analysis/2026-12-30-onyx-goodix-fod-forensics.md)。
+适用：`onyx`（Redmi Turbo 4 Pro / POCO F7，SM8735），目标是在 B 槽 HackiOS 上实现 Goodix 光学屏下指纹与 KeyMint/Gatekeeper 鉴权。本文写于 2026-12-30，是原始计划与验收门；取证依据见[指纹栈只读取证](../analysis/2026-12-30-onyx-goodix-fod-forensics.md)。
+
+> **2026-12-31 状态更新**：本计划中的 P0/P1 已有实际代码与真机进展，不再“全部未开始”。QTEE 兼容层、`/dev/xiaomi-fp`/`/dev/onyx-fp`、Goodix HAL 命令、KeyMint HMAC sharing、Gatekeeper pre/post enroll 框架已落地；设置页已显示「触控 ID 与密码」「添加指纹…」，v17 真机已进入 KeyMint Gatekeeper enroll handler `0x5758` 但返回 `-30`，录入仍未成功。详见[Touch ID v8–v18 进展](../progress/2026-12-31-touchid-v8-v18-status.md)与[Gatekeeper enroll 路径分析](../analysis/2026-12-31-onyx-keymint-gatekeeper-enroll-path.md)。下文“全部未上机验证”等表述为 2026-12-30 原始计划口径。
 
 ## 1. 总路线
 
@@ -62,4 +64,14 @@
 
 - onyx 与 K90 的指纹传感器原理不同，任何超声专用逻辑（BGE/TEAV、`fingerpr_ann`）都不适用；
 - KeyMint TA 在 `keymaster_a.img`，不是独立 `keymaster64` 服务，CBOR/命令族必须以本机 TA 为准；
-- 本计划所有阶段均未开始写码、未上机、未验收；每阶段完成离线编译后，再按真机手册做单变量验证。
+- 本计划原始版本所有阶段均未开始写码；2026-12-31 的执行进展见下节，每阶段完成离线编译后再按真机手册做单变量验证。
+
+## 8. 执行进展对照（2026-12-31）
+
+| 计划阶段 | 当前状态 | 证据 / 说明 |
+| --- | --- | --- |
+| P0 QTEE 基础层 | 🟡 已落地并跑通到 TA 调用链 | `onyx_qtee.c`、`onyx_qtee_compat.inc`、`onyx_qtee_fs.inc`、`onyx_qtee_persist.inc`；root `/fw-fp/gfonyx.*` 与 `keymaster64.*`；v10–v13 真机 HUD 显示 `fw=1 km=1`、`hm=0` |
+| P0 `/dev/xiaomi-fp` 等价驱动 | 🟡 驱动与 ABI 已落地，HBM 仅用户态白色覆盖层 | `onyx_fp.c` + `onyx_fp_abi.h`；`/dev/xiaomi-fp`、`/dev/onyx-fp`、触摸坐标钩子、`libhakios-fod.dylib`；真实局部 HBM/采集未验收 |
+| P1 Goodix HAL 协议与裸数据 | 🟡 命令通道与录入流程已实现，录入未成功 | Goodix `1000/1001/1002`、KeyMint HMAC sharing `hm=0`、pre/post enroll 框架；v17 停在 Gatekeeper enroll `-30` |
+| P1 KeyMint 3 + Gatekeeper | 🟡 已进入 enroll handler `0x5758`，返回 `-30` | 命令表已校正（`0x65578` / `{u32 cmd,u32 flags,u64 handler}`）；SFS 错误码映射待 v18 实证，详见[进展](../progress/2026-12-31-touchid-v8-v18-status.md) |
+| P2 iOS 集成（锁屏/HUD/解锁） | 🟡 仅设置页与 HUD 层 | 设置首页/二级页文案与「添加指纹…」已出现；录入、模板匹配、锁屏解锁未开始验收 |

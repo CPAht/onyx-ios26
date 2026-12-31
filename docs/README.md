@@ -4,9 +4,11 @@
 
 ## 1. 当前进展与任务
 
-- [持久双系统引导修复、v7 镜像与无线/指纹现状（2026-12-30）](progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)：v7-touch2 写入 `boot_b` 后真机菜单可进 iOS；Wi‑Fi/蓝牙尚未修好（新日志待取）；指纹仅完成取证与方案。
+- [当前总体进展与 Touch ID v8–v18 状态（2026-12-31）](progress/2026-12-31-touchid-v8-v18-status.md)：全项目「做到/没做到」总表；Touch ID 从 v9 设置页入口推进到 v17 真机进入 KeyMint Gatekeeper enroll handler `0x5758` 返回 `-30`，v18 诊断镜像已刷 `boot_b` 待验证；附各版本 sha256 与下一步。
+- [onyx KeyMint Gatekeeper enroll 路径反汇编与 SFS 错误码嫌疑（2026-12-31）](analysis/2026-12-31-onyx-keymint-gatekeeper-enroll-path.md)：命令表基址 `0x65578` 与正确布局、`0x5758` enroll → `0x19044 gk_storage_init` → `gk_is_sfs_file_present`/`qsee_get_uptime`/`qsee_kdf` 路径、FS listener `ENOENT=2` 与 TA 期望 `4` 的嫌疑。
+- [持久双系统引导修复、v7 镜像与无线/指纹现状（2026-12-30）](progress/2026-12-30-persistent-dualboot-v7-and-peripheral-status.md)：v7-touch2 写入 `boot_b` 后真机菜单可进 iOS；Wi‑Fi/蓝牙尚未修好（新日志待取）；指纹当时仅完成取证与方案（2026-12-31 后续见上）。
 - [onyx Goodix 光学 FOD 与 QTEE KeyMint 只读取证（2026-12-30）](analysis/2026-12-30-onyx-goodix-fod-forensics.md)：GPIO130/131、L16B、`/dev/xiaomi-fp`、`mfp-daemon`/`libgf_hal.so`、`fpapp`+`gfonyx`、`keymaster_a.img` 与 K90 差异。
-- [onyx 光学指纹 + KeyMint 适配计划（2026-12-30）](plan/2026-12-30-onyx-fingerprint-keymint-plan.md)：P0 QTEE/`/dev/xiaomi-fp` → P1 Goodix HAL/KeyMint → P2 iOS 集成；全部未开始写码。
+- [onyx 光学指纹 + KeyMint 适配计划（2026-12-30）](plan/2026-12-30-onyx-fingerprint-keymint-plan.md)：P0 QTEE/`/dev/xiaomi-fp` → P1 Goodix HAL/KeyMint → P2 iOS 集成；文首与 §8 已补 2026-12-31 执行进展对照。
 - [diag27 A/B 与 B2/B3 外设批上机（2026-12-29）](progress/2026-12-29-gpu-ab-and-b2-b3-ondevice.md)：`adreno8_tlbiva=0` 清除 SMMU 写权限故障但转出 `unmap range` BO 故障；diag29/30 GPU 判据 PASS；B2/B3 外设判据未取得日志证据。
 - [unmap range 根因 + diag31 B3 probe 移位复跑（2026-12-29）](progress/2026-12-29-unmap-range-and-b3-probe.md)：根因是 `reap()` 把 `address=0` 未映射 buffer 送入 `gpuReleaseMapping()`；AW8697 日志移位后在 USBCDC 抓到 `no ACK at 0x5a on GPIO12/13`。根因分析见 [GPU unmap range 取证](analysis/2026-12-29-gpu-unmap-range-rootcause.md)。
 - [AW8697 I2C 分步失败、供电/复位真值与屏幕文字解读（2026-12-29）](analysis/2026-12-29-aw8697-i2c-step-diagnosis-and-screen.md)：diag32 定位 `addr_w 0xb4` NACK 并修 `aw_line()`/GPIO38/5 µs 时序；Android 只读补采证实 `5-005a` AW8697 正常，剩余嫌疑为 iOS 侧 VDD 未使能；附 diag26 复跑 PASS 与 loader 自动重启画面释义。
