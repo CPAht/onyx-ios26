@@ -59,3 +59,13 @@
 - v3 重打包：`out-ref-onyx-27.2-v3/boot-ios-avb.img`（100,663,296 B，sha256 `f6fb1a5fb78d73a516e41f6cfc6ee02a0bd5979325e4b9b68ef16345bd653468`，label `ref-onyx-27.2-drivers-v3`）；cmdline 为 471 字符真实参数串，payload entry size 0x1d8（含 NUL 472 B），加 loader 前缀 119 B 共 590 B ≤ 607 B。
 - 已通过 Android root ADB 刷入 `boot_b` 并回读整分区 sha256 一致；未执行重启，等待用户手动重启后选 iOS 真机验证。
 - 参考：v2 失败日志 `/tmp/logkeep_ref_v2.txt`；loader 设备树补丁 `docs/progress/patches/2026-12-31-menu-loader-reference-kernel-dt-props.patch`。
+
+## v3 真机日志分析与 v4 调试镜像（2026-12-31 16:10）
+- 从 Android 侧读回 v3 启动日志 `/tmp/logkeep_ref_v3.txt`（4570 B）：loader 菜单、触摸、分区、UFS 服务、identity、设备树、cmdline 全部正常。
+- v3 关键日志：`payload entry 'cmdline' size 1d8`；完整 cmdline 为真实参数串（含 `root_apfs=ufs_ios ufs=2 ufs_native=1 ...`）；`device tree 8c8400000 len 4c2c, boot_args 8c8410000, top 8c8414000`；`the kernel will run on core 100 (this is core 0)`；`jumping to 8c35864a8`。
+- 现象：`jumping to 8c35864a8` 之后日志没有 `kernel returned`、没有 `THE KERNEL HUNG`、没有早期异常记录；手机黑屏无 USB。说明 v3 已修好 loader 传参/设备树/结构体问题，内核成功被跳转执行，但在参考内核早期（显示初始化之前或期间）挂死/异常，未能返回 loader。
+- 未捕获内核日志的原因：loader 的 hung 检测 `SILENCE_SECONDS=50`，黑屏后没等到 50 秒就强制重启，loader 没机会把内核日志写入 `boot_b` 的 `IOSHLOG2`。
+- v4 调试镜像：将当前菜单 loader `refs/ios-onyx/arch/arm64/boot/src/othercore.c` 的 `SILENCE_SECONDS` 从 50 改为 8，重编 loader/payload/镜像，使内核无心跳 8 秒后 loader 自动抓取内核日志并写入 `boot_b`。
+  - 镜像：`deploy27/out-ref-onyx-27.2-v4/boot-ios-avb.img`，sha256 `b2122f8b061a4ed9ec061d64c1b9cefa733a4e9991232523712d025a1ed31679`，label `ref-onyx-27.2-drivers-v4-hung8`。
+  - 已刷入 `boot_b` 并回读 sha256 一致；未执行重启。
+  - 下一步：用户重启选 iOS 后黑屏保持约 20 秒，等 loader 的 8 秒 hung 检测把内核日志落到 `boot_b`，再回 Android 读取内核日志定位参考内核早期挂点。
