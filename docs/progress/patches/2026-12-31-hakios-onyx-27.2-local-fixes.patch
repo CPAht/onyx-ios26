@@ -1,0 +1,81 @@
+diff --git a/arch/arm64/boot/dts/onyx/board.dts b/arch/arm64/boot/dts/onyx/board.dts
+index 60832d3..31510b2 100755
+--- a/arch/arm64/boot/dts/onyx/board.dts
++++ b/arch/arm64/boot/dts/onyx/board.dts
+@@ -133,9 +133,9 @@
+ 	storage {
+ 		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
+ 		unique-guid = "c67aee34-5369-4a56-82fa-a6450b4eaa03";
+-		first-lba = <45691392>;
+-		last-lba = <64041978>;
+-		write-first = <2042368>;
++		first-lba = <190671872>;
++		last-lba = <257780728>;
++		write-first = <4194304>;
+ 	};
+ 
+ 	boot {
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 3245f76..34fc1cc 100755
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -61,7 +61,7 @@
+ /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
+ #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
+ #define BLOCK_VERSION      3
+-#define BLOCK_MAX_PARTS    160
++#define BLOCK_MAX_PARTS    192     /* onyx: loader page v3 carries 132 partitions + 6 units; keep struct size in step */
+ #define BLOCK_MAX_UNITS    16
+ #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+ #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
+@@ -87,7 +87,7 @@
+  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
+  * /dev/rufs_darwin's do.
+  */
+-#define UFS_VAR_FIRST      3145728ULL
++#define UFS_VAR_FIRST      4194304ULL  /* 16 GiB: system image in the first 16 GiB, Data volume 16 GiB..end */
+ 
+ /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
+ extern int hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor);
+diff --git a/kernel/build.sh b/kernel/build.sh
+index e80c536..eaf6e77 100755
+--- a/kernel/build.sh
++++ b/kernel/build.sh
+@@ -248,7 +248,7 @@ if [ ! -f $LIB/libfirehose_kernel.a ] || [ ! -f $LIB/libpthread_kext.a ] || [ "$
+ 	# setup.sh's -DXNU_KERNEL_PRIVATE=0 trips xnu-12377's headers (they test it both with #if and
+ 	# #ifdef: upsi.h, lock_rw.h), so it is left undefined; TargetConditionals.h comes from kernel/deps
+ 	log "building libfirehose_kernel.a"
+-	XNU_KERNEL_BUILD=1 xnu-clang -arch $XNU_ARCH -c -Os -mkernel -nostdinc -fno-builtin \
++	XNU_KERNEL_BUILD=1 xnu-clang -arch $XNU_ARCH -c -Os -mkernel -nostdinc -I$XNUDEPS/sdkinc -fno-builtin \
+ 		-DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
+ 		-DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
+ 		-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \
+@@ -260,7 +260,7 @@ if [ ! -f $LIB/libfirehose_kernel.a ] || [ ! -f $LIB/libpthread_kext.a ] || [ "$
+ 	log "building libpthread_kext.a"
+ 	P=$XNUDEPS/libpthread
+ 	for f in kern_init kern_support kern_synch; do
+-		XNU_KERNEL_BUILD=1 xnu-clang -arch $XNU_ARCH -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
++		XNU_KERNEL_BUILD=1 xnu-clang -arch $XNU_ARCH -c -Os -mkernel -nostdinc -I$XNUDEPS/sdkinc -fno-builtin -fno-common -Wno-int-conversion \
+ 			-DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 -Dpthread_kern=pthread_kext_kern \
+ 			-Dcurrent_uthread=pthread_kext_current_uthread -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \
+ 			-I$BD/build/pthread/inc -I$P -I$E/osfmk -I$E/bsd -I$E/libkern -I$E/pexpert -I$E/iokit -I$E/security \
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 8ce2659..bc56264 100755
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -2551,10 +2551,11 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+  #include <pexpert/arm/protos.h>
+  
+ +/*
+-+ * hakios: 1024, xnu-12377's own, as the loader (arch/arm64/boot/src/xnu.h) fills it in: the two must agree, or the
+-+ * kernel reads bootFlags and memSizeActual where the loader wrote none and sizes everything from garbage (thread_max < 0,
+-+ * sys_ulock.c assertion). 608 before, the older loader's layout: a run's arguments outgrew it.
+++ * hakios: 608 to match the current loader (arch/arm64/boot/src/xnu.h BOOT_LINE_LENGTH 608), as onyx's loader
+++ * page v3. The two must agree, or the kernel reads bootFlags and memSizeActual at the wrong offsets and sizes
+++ * everything from garbage (thread_max < 0, sys_ulock.c assertion).
+ + */
+- #define BOOT_LINE_LENGTH 1024
++-#define BOOT_LINE_LENGTH 1024
+++#define BOOT_LINE_LENGTH 608
+  
+  /*
