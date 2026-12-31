@@ -49,3 +49,13 @@
   4. 已通过 Android root ADB 刷入 `boot_b` 并回读整分区 sha256 一致；未改 `boot_a`，未执行重启，等待用户从双系统菜单手动选择 iOS 真机验证。
 - v2 尚未验证：真机是否进入 iOS、参考内核板级驱动（Wi‑Fi/蓝牙/ADSP/摄像头/SSC/触感/充电等）是否工作、参考 root 的 29 个用户态库是否足够，均待本轮真机结果确认。
 - 回退镜像不变：`deploy27/out-v18-gkdiag/boot-ios-avb.img`（sha256 `05edb767765380b60928c4395e3e34309f4db3ab68f03cc0aa00f5664b4c9f80`）。
+
+## v2 黑屏真因与 v3 修复（2026-12-31 16:05）
+- v2 真机现象：选 iOS 后直接黑屏，无 Apple Logo，USB 不枚举。
+- 从 Android 侧读回 v2 启动日志 `/tmp/logkeep_ref_v2.txt`（2702 B）：loader 正常显示菜单、加载内核并 `jumping to 8c35864a8`，但 `payload entry 'cmdline' size 19`（0x19=25 字节），日志原文为 `cmdline: debug=0x8 lowdma=0xca28d000 lowdma_mb=128 cpus=1 rd=md0 /tmp/ref-onyx-v3.cmdline`。
+- 根因：`mkrecovery.py --cmdline` 接收的是字面 cmdline 字符串而不是文件路径；v2 打包时误传了 `/tmp/ref-onyx-v3.cmdline` 路径字符串（25 B），内核因此没有 `root_apfs=ufs_ios`、`ufs=2`、`ufs_native=1`、`display/gpu/touch` 等参数，loader 也只加了 `cpus=1`、`rd=md0`，内核跳转后找不到根和存储直接黑屏。
+- 同时排查到参考内核/root 与当前旧菜单 loader 的兼容缺口：参考 loader 在设备树里写 `crypto-hash-method=sha2-384`、`security-domain=1`、空 `/chosen/manifest-properties`、CPU `cluster-type`（E/P）；旧菜单 loader 没写这些，参考 root 的 libimage4/cryptexd 会启动即挂。已在当前菜单 loader `refs/ios-onyx/arch/arm64/boot/src/run.c` 补齐这 4 项并重编（`LOADER_CFLAGS="-DPAYLOAD_BASE=0xA8000000ULL"`）：
+  - `loader.efi` 3,635,712 B；`loader-menu-mi8-v8-dt.bin` 3,635,848 B，sha256 `8d5cbf9717b7c4d8c522c478e22c46d3b668b3020e563d2891ca97d3239e9c4f`，仍带 `--menu 0f100000:101:8 --autoboot boot_b`。
+- v3 重打包：`out-ref-onyx-27.2-v3/boot-ios-avb.img`（100,663,296 B，sha256 `f6fb1a5fb78d73a516e41f6cfc6ee02a0bd5979325e4b9b68ef16345bd653468`，label `ref-onyx-27.2-drivers-v3`）；cmdline 为 471 字符真实参数串，payload entry size 0x1d8（含 NUL 472 B），加 loader 前缀 119 B 共 590 B ≤ 607 B。
+- 已通过 Android root ADB 刷入 `boot_b` 并回读整分区 sha256 一致；未执行重启，等待用户手动重启后选 iOS 真机验证。
+- 参考：v2 失败日志 `/tmp/logkeep_ref_v2.txt`；loader 设备树补丁 `docs/progress/patches/2026-12-31-menu-loader-reference-kernel-dt-props.patch`。

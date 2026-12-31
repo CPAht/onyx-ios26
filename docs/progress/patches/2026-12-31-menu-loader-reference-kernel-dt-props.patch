@@ -1,0 +1,63 @@
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index 8326328..e751b12 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -438,8 +438,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		entropy((uint8_t *)&unit_seed, sizeof(unit_seed));
+ 	}
+ 	unit_from_seed(unit_seed, &unit);
++	{
++		uint8_t arg_address[6];
++
++		if (unit_address_from_args(pi.cmdline, "wifi_mac=", arg_address)) {
++			memcpy(unit.wifi_address, arg_address, 6);
++			/* onyx factory pair: Wi-Fi 20:99:52:2f:ed:f3, Bluetooth 20:99:52:2f:ed:f2 (last bit differs) */
++			memcpy(unit.bluetooth_address, arg_address, 6);
++			unit.bluetooth_address[5] ^= 1;
++		}
++	}
+ 	print("identity: serial number %s, ECID %x%s\n", unit.serial, unit.ecid,
+ 	    unit_given ? "" : " (a random one: another device at every boot; identity= keeps one, tools/identity.py)");
++	print("identity: Wi-Fi %x:%x:%x:%x:%x:%x, Bluetooth %x:%x:%x:%x:%x:%x\n",
++	    unit.wifi_address[0], unit.wifi_address[1], unit.wifi_address[2], unit.wifi_address[3], unit.wifi_address[4],
++	    unit.wifi_address[5], unit.bluetooth_address[0], unit.bluetooth_address[1], unit.bluetooth_address[2],
++	    unit.bluetooth_address[3], unit.bluetooth_address[4], unit.bluetooth_address[5]);
+ 	struct identity_view id;
+ 
+ 	identity_choose(pi.identity, pi.identity_size, &id);
+@@ -524,6 +538,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_prop_u32(&w, "effective-production-status-ap", 1);
+ 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
+ 	dt_prop_u32(&w, "secure-boot", 1);
++	/*
++	 * libimage4 selects its chip by these: without the method every program linked with it (cryptexd first)
++	 * stops with SIGTRAP before main and launchd restarts it forever.
++	 */
++	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
++	dt_prop_u32(&w, "security-domain", 1);
+ 	dt_prop_u32(&w, "production-cert", 1);
+ 	dt_prop_u32(&w, "development-cert", 0);
+ 	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+@@ -534,6 +554,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_prop_u32(&w, "nvram-bank-count", 1);
+ 	dt_prop_u32(&w, "nvram-current-bank", 0);
+ 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
++	/*
++	 * libimage4 opens /chosen/manifest-properties at start and panics when the node is missing; it is
++	 * empty because there is no boot manifest here.
++	 */
++	dt_begin(&w, "manifest-properties");
++	dt_end(&w);
+ 	dt_begin(&w, "memory-map");
+ 	/*
+ 	 * "RAMDisk" becomes /dev/md0, the root (the kernel and launchd treat
+@@ -672,6 +698,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+ 		if (plat_core_of(plat, cpu_mpidr[i]) >= 0 && (plat->small_cores & (1u << (plat_core_of(plat, cpu_mpidr[i]) & 31)))) {
+ 			dt_prop_u32(&w, "small-core", 1);
++			dt_prop_u32(&w, "cluster-type", 'E');
++		} else {
++			dt_prop_u32(&w, "cluster-type", 'P');
+ 		}
+ 		dt_end(&w);
+ 	}
